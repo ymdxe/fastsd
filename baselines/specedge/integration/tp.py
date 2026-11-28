@@ -17,7 +17,7 @@ def check_tp(config, size):
     if size == 1:
         return
     if size != 2 or config.model_type != "qwen3" or getattr(config, "use_sliding_window", False):
-        raise ValueError("adapted TP supports two CUDA devices and dense Qwen3 only")
+        raise ValueError("adapted TP supports two accelerator devices and dense Qwen3 only")
     if any(getattr(config, name) % size for name in (
         "num_attention_heads", "num_key_value_heads", "intermediate_size",
     )):
@@ -112,7 +112,7 @@ class ShardedSlots:
         layers, slot, *rest = key
         if isinstance(slot, torch.Tensor):
             slot = int(slot.item())
-        return ShardedSlots(tensor[layers, slot, *rest] for tensor in self.tensors)
+        return ShardedSlots(tensor[(layers, slot, *rest)] for tensor in self.tensors)
 
     def copy_(self, source):
         for dest, origin in zip(self.tensors, source.tensors, strict=True):

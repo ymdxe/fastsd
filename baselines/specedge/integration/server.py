@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -21,6 +22,10 @@ SPECEDGE_ROOT = INTEGRATION_ROOT.parent / "official"
 sys.path.insert(0, str(SPECEDGE_ROOT / "src"))
 sys.path.insert(0, str(SPECEDGE_ROOT / "src" / "script"))
 
+from python_compat import load_official_compat
+
+load_official_compat(SPECEDGE_ROOT / "src")
+
 import batch_server as official_server
 import log
 import util
@@ -28,6 +33,7 @@ from strategy.server_verify.specexec import grpc as verifier
 
 from memory import BudgetExceeded, DeviceBudget, cache_bytes, plan_budget
 from modeling import load_model, load_tokenizer, model_class, model_config
+from npu_adapter import EagerBatchEngine, check_npu_peer_copy, load_npu_runtime, npu_sampling_device, npu_timing
 from sampling import probabilities, rejection_selection, select_tokens
 from offload import BatchResponses, LRUSlots, SlotView
 from settings import OFFICIAL, OFFICIAL_OOM, OFFICIAL_REVISION, apply_runtime_options, check_official_checkout, gpu_slots, result_metadata, validate_config, verify_method_for
@@ -42,9 +48,11 @@ def budget_for(config, architecture, devices):
         estimates = parameter_bytes(model_class(architecture)(architecture), 2, size)
     rows = []
     for rank, device in enumerate(devices):
-        with torch.cuda.device(device):
-            free, total = torch.cuda.mem_get_info(device)
-            if base["dtype"] == "bf16" and not torch.cuda.is_bf16_supported():
+        backend = load_npu_runtime() if str(device).startswith("npu:") else torch.cuda
+        with backend.device(device):
+            free, total = backend.mem_get_info(device)
+            supports_bf16 = getattr(backend, "is_bf16_supported", None)
+            if base["dtype"] == "bf16" and supports_bf16 is not None and not supports_bf16():
                 raise ValueError(f"bf16 unsupported on {device}")
         logits_bytes = (int(client["max_budget"]) + 1) * architecture.vocab_size * 16 if rank == 0 else 0
         rows.append(DeviceBudget(str(device), total, free, estimates[rank], cache_bytes(architecture, int(base["max_len"]), 2, size), logits_bytes))
@@ -58,7 +66,7 @@ def budget_for(config, architecture, devices):
 
 
 class AdaptedController(verifier.InferenceController):
-    def __init__(self, config, recv_queue, resp_queue):
+    def __init__(self, config, recv_queue, resp_queue, npu_runtime=None):
         server = config["server"]
         instances = int(server["num_clients"])
         self.verify_method = verify_method_for(config, validate_config(config)[0])
@@ -69,9 +77,13 @@ class AdaptedController(verifier.InferenceController):
         self.slots = None
         self.responses = BatchResponses(resp_queue) if server.get("offload") else None
         super().__init__(0 if self.responses else instances, recv_queue, self.responses or resp_queue)
+        self.sampling_device = self._device
+        if npu_runtime is not None and self.verify_method in {"rejection", "target_only"}:
+            self.sampling_device = npu_sampling_device(self._device)
         if self.responses:
             sample = self.k_cache.new_empty((self.k_cache.shape[0], *self.k_cache.shape[2:]))
-            self.slots = LRUSlots(sample, gpu_slots(config), synchronize=lambda: torch.cuda.current_stream(self._device).synchronize())
+            backend = npu_runtime if npu_runtime is not None else torch.cuda
+            self.slots = LRUSlots(sample, gpu_slots(config), synchronize=lambda: backend.current_stream(self._device).synchronize())
             self.k_cache, self.v_cache = SlotView(self.slots, 0), SlotView(self.slots, 1)
             self._num_clients = instances
             self._iter_idx = torch.zeros(instances, device=self._device, dtype=torch.long)
@@ -81,7 +93,7 @@ class AdaptedController(verifier.InferenceController):
             self.slots.begin(batch)
         for row, request in enumerate(batch):
             if self.verify_method in {"rejection", "target_only"} and request.prefill:
-                self.generators[request.client_idx] = torch.Generator(device=self._device).manual_seed(self.seed + request.req_idx)
+                self.generators[request.client_idx] = torch.Generator(device=self.sampling_device).manual_seed(self.seed + request.req_idx)
             if self.verify_method == "rejection":
                 parent_bytes = self._max_budget * 8
                 payload = request.parent_indices[parent_bytes:]
@@ -89,7 +101,7 @@ class AdaptedController(verifier.InferenceController):
                 if len(payload) != expected:
                     raise ValueError("missing or incompatible single-chain proposal probabilities")
                 self.proposals[row] = (request.client_idx, torch.frombuffer(bytearray(payload), dtype=torch.float32)
-                                       .reshape(self._max_budget, -1).to(self._device))
+                                       .reshape(self._max_budget, -1).to(self.sampling_device))
                 request.parent_indices = request.parent_indices[:parent_bytes]
         result = super()._inference(batch)
         self.proposals.clear()
@@ -101,15 +113,16 @@ class AdaptedController(verifier.InferenceController):
         if self.verify_method == "rejection":
             selections = torch.zeros_like(self._input_ids)
             for row, (client, draft) in self.proposals.items():
-                target = probabilities(logits[row], *self.sampling)
-                selections[row] = rejection_selection(target, draft, self._input_ids[row, 1:], self.generators[client])
+                target = probabilities(logits[row], *self.sampling).to(self.sampling_device)
+                proposed = self._input_ids[row, 1:].to(self.sampling_device)
+                selections[row].copy_(rejection_selection(target, draft, proposed, self.generators[client]))
             return selections
         if self.verify_method == "target_only":
             selections = torch.zeros_like(self._input_ids)
             for row, client in enumerate(self._client_indices.tolist()):
                 if client >= 0:
-                    probs = probabilities(logits[row], *self.sampling)
-                    selections[row] = torch.multinomial(probs, 1, generator=self.generators[client]).squeeze(-1)
+                    probs = probabilities(logits[row], *self.sampling).to(self.sampling_device)
+                    selections[row].copy_(torch.multinomial(probs, 1, generator=self.generators[client]).squeeze(-1))
             return selections
         return select_tokens(logits, *self.sampling)
 
@@ -126,7 +139,7 @@ class AdaptedController(verifier.InferenceController):
             self.v_cache[:, client_idx, ...].copy_(cache.v_cache[:, batch_idx, ...])
 
 
-def init_adapted(config, architecture, devices, recv_queue, resp_queue):
+def init_adapted(config, architecture, devices, recv_queue, resp_queue, npu_runtime=None):
     server = config["server"]
     dtype = official_server.config.dtype
     chat = architecture.model_type == "qwen3" or config["integration"].get("dataset") == "mt_bench"
@@ -134,9 +147,13 @@ def init_adapted(config, architecture, devices, recv_queue, resp_queue):
     model = load_model(server["target_model"], architecture, devices[0] if len(devices) == 1 else "cpu", dtype)
     original_engine = verifier.BatchGraphEngine
     original_heads = model.config.num_key_value_heads
-    if server.get("offload"):
+    if npu_runtime is not None:
+        verifier.BatchGraphEngine = EagerBatchEngine
+    elif server.get("offload"):
         verifier.BatchGraphEngine = lambda **kwargs: original_engine(**kwargs, use_cuda_graph=False)
     if len(devices) == 2:
+        if npu_runtime is not None:
+            check_npu_peer_copy(devices, dtype)
         shard_model(model, devices)
 
         def engine(**kwargs):
@@ -151,7 +168,7 @@ def init_adapted(config, architecture, devices, recv_queue, resp_queue):
     util.load_tokenizer = lambda _path: tokenizer
     util.load_graph_model = lambda **_kwargs: model
     try:
-        controller = AdaptedController(config, recv_queue, resp_queue)
+        controller = AdaptedController(config, recv_queue, resp_queue, npu_runtime=npu_runtime)
     finally:
         util.load_dataset, util.load_tokenizer, util.load_graph_model = original_loaders
         verifier.BatchGraphEngine = original_engine
@@ -175,6 +192,9 @@ def inference_worker(config_path, config, devices, method, recv_queue, resp_queu
         path = Path(config["base"]["result_path"]) / config["base"]["exp_name"] / "specedge_run.json"
         if path.exists():
             raise FileExistsError(f"result directory already contains {path.name}: {path.parent}")
+        npu_runtime = load_npu_runtime() if devices[0].startswith("npu:") else None
+        if npu_runtime is not None:
+            npu_runtime.set_device(devices[0])
         official_server._load_config(Path(config_path))
         os.environ["SPECEDGE_MAX_BUDGET"] = str(config["client"]["max_budget"])
         os.environ["SPECEDGE_MAX_N_BEAMS"] = str(config["client"]["max_n_beams"])
@@ -201,13 +221,19 @@ def inference_worker(config_path, config, devices, method, recv_queue, resp_queu
             finally:
                 util.load_dataset, util.load_tokenizer, util.load_graph_model = original_loaders
         else:
-            controller, handshake = init_adapted(config, architecture, devices, recv_queue, resp_queue)
+            controller, handshake = init_adapted(config, architecture, devices, recv_queue, resp_queue, npu_runtime=npu_runtime)
         metadata = result_metadata(config, budget)
         metadata["official_revision"] = OFFICIAL_REVISION
         metadata["dataset"] = config.get("integration", {}).get("dataset", config["client"]["dataset"])
         metadata["target_runtime"] = ("eager_lru" if server.get("offload") else
+                                      "eager_npu_tp" if len(devices) == 2 and npu_runtime is not None else
+                                      "eager_npu" if npu_runtime is not None else
                                       "eager_tp" if len(devices) == 2 else "official_graph_engine")
-        metadata["target_gpu_uuids"] = [str(getattr(torch.cuda.get_device_properties(device), "uuid", "")) or None for device in devices]
+        if npu_runtime is not None:
+            metadata["sampling_device"] = str(controller.sampling_device)
+            metadata["target_gpu_uuids"] = []
+        else:
+            metadata["target_gpu_uuids"] = [str(getattr(torch.cuda.get_device_properties(device), "uuid", "")) or None for device in devices]
         logger.info("SpecEdge target: %s", json.dumps(metadata))
         with path.open("x", encoding="utf-8") as output:
             json.dump({**metadata, "memory_budget": budget}, output, indent=2)
@@ -222,7 +248,8 @@ def inference_worker(config_path, config, devices, method, recv_queue, resp_queu
         startup.put((f"{type(error).__name__}: {error}", None))
         raise
     try:
-        controller.loop()
+        with npu_timing(npu_runtime, devices) if npu_runtime is not None else nullcontext():
+            controller.loop()
     except torch.cuda.OutOfMemoryError as error:
         if method == OFFICIAL:
             temporary = path.with_suffix(".tmp")

@@ -10,9 +10,11 @@ falls back to a duplicated full model.
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 from typing import Any
 
 import torch
+from .runtime import accelerator_runtime, device_type
 
 
 def configured_tp(args: Any) -> tuple[int, list[int]]:
@@ -26,6 +28,11 @@ def configured_tp(args: Any) -> tuple[int, list[int]]:
             f"explicit TP configuration invalid: TARGET_TP_SIZE={size}, "
             f"TARGET_TP_GPUS={raw!r}"
         )
+    target_device = getattr(args, "target_device", None)
+    if target_device in (None, "cuda:0"):
+        target_device = os.environ.get("FASTSD_TARGET_DEVICE", "cuda:0")
+    if size > 1 and device_type(target_device) == "npu":
+        raise ValueError("NPU TP requires a rank-aware target executor and HCCL; use TARGET_TP_SIZE=1")
     if size > 1 and not torch.cuda.is_available():
         raise RuntimeError("TARGET_TP_SIZE>1 requires CUDA/NCCL; CPU TP is unsupported")
     if size > 1 and any(gpu < 0 or gpu >= torch.cuda.device_count() for gpu in gpus):
@@ -36,8 +43,8 @@ def configured_tp(args: Any) -> tuple[int, list[int]]:
     return size, gpus
 
 
-def init_process_group_if_needed(size: int, gpus: list[int]) -> int:
-    """Initialize NCCL for an externally-launched rank and return local rank."""
+def init_process_group_if_needed(size: int, gpus: list[int], *, device="cuda:0") -> int:
+    """Bind an externally launched rank and initialize its accelerator collective."""
 
     rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
@@ -45,34 +52,46 @@ def init_process_group_if_needed(size: int, gpus: list[int]) -> int:
         return 0
     if not torch.distributed.is_available():
         raise RuntimeError("torch.distributed is unavailable; cannot run explicit TP")
+    backend = {"cuda": "nccl", "npu": "hccl"}.get(device_type(device))
+    if backend is None:
+        raise ValueError(f"TP collective unsupported on {device}")
+    runtime = accelerator_runtime(device)
+    if len(gpus) != size or len(set(gpus)) != size or not 0 <= local_rank < size:
+        raise ValueError(f"Invalid TP device list {gpus} or local rank {local_rank} for size {size}")
     if not torch.distributed.is_initialized():
-        if "MASTER_ADDR" not in os.environ or "MASTER_PORT" not in os.environ:
+        needed = ("MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK", "WORLD_SIZE")
+        if any(name not in os.environ for name in needed) or int(os.environ["WORLD_SIZE"]) != size:
             raise RuntimeError(
-                "TP=2 requires torchrun-style MASTER_ADDR/MASTER_PORT/RANK/LOCAL_RANK "
-                "environment; refusing to run two full replicas"
+                "TP requires a torchrun environment whose WORLD_SIZE matches TARGET_TP_SIZE"
             )
-        torch.cuda.set_device(gpus[local_rank])
+        runtime.set_device(gpus[local_rank])
         torch.distributed.init_process_group(
-            backend="nccl", rank=rank, world_size=size
+            backend=backend, rank=rank, world_size=size, timeout=timedelta(minutes=3),
         )
-    if torch.distributed.get_world_size() != size:
+    if (torch.distributed.get_world_size() != size
+            or torch.distributed.get_backend() != backend):
         raise RuntimeError(
-            f"NCCL world size {torch.distributed.get_world_size()} != TARGET_TP_SIZE {size}"
+            f"Process group must use {backend} with world size {size}"
         )
     return local_rank
 
 
-def memory_snapshot(gpus: list[int]) -> dict[str, Any]:
+def memory_snapshot(gpus: list[int], *, device="cuda:0") -> dict[str, Any]:
     result: dict[str, Any] = {}
-    if not torch.cuda.is_available():
+    runtime = accelerator_runtime(device)
+    if runtime is None or not runtime.is_available():
         return result
+    backend = device_type(device)
+    if backend == "npu":
+        ordinal = getattr(device, "index", None)
+        gpus = [runtime.current_device() if ordinal is None else ordinal]
     for gpu in gpus:
-        stats = torch.cuda.memory_stats(gpu)
+        stats = runtime.memory_stats(gpu)
         result[str(gpu)] = {
-            "max_memory_allocated": int(torch.cuda.max_memory_allocated(gpu)),
-            "max_memory_reserved": int(torch.cuda.max_memory_reserved(gpu)),
-            "cuda_allocated_bytes_peak": int(stats.get("allocated_bytes.all.peak", 0)),
-            "cuda_reserved_bytes_peak": int(stats.get("reserved_bytes.all.peak", 0)),
+            "max_memory_allocated": int(runtime.max_memory_allocated(gpu)),
+            "max_memory_reserved": int(runtime.max_memory_reserved(gpu)),
+            f"{backend}_allocated_bytes_peak": int(stats.get("allocated_bytes.all.peak", 0)),
+            f"{backend}_reserved_bytes_peak": int(stats.get("reserved_bytes.all.peak", 0)),
         }
     return result
 

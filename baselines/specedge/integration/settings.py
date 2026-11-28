@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -18,7 +19,9 @@ RESULT_FIELDS = (
     "method", "instances", "model_pair", "dataset", "draft_structure", "gamma",
     "max_n_beams", "max_len", "batch_size", "prealloc_kv_bytes", "prealloc_clamped",
     "temperature", "top_p", "top_k", "seed", "ttft_fallback_to_e2e", "target_tp_size",
-    "target_devices", "target_gpu_uuids", "target_model", "draft_model", "tokenizer", "draft_tokenizer",
+    "target_backend", "target_devices", "target_gpu_uuids", "target_runtime", "sampling_device",
+    "tp_collective_strategy",
+    "target_model", "draft_model", "tokenizer", "draft_tokenizer",
     "target_dtype", "draft_dtype", "draft_device", "accept_rate", "accept_length",
     "draft_tokens", "accepted_tokens", "verify_steps", "acceptance_rate", "verify_method",
     "client_count", "arrival_distribution", "arrival_rate", "arrival_seed", "workload_hash",
@@ -120,15 +123,19 @@ def validate_config(config):
     check_sampling(float(server["temperature"]), float(server.get("top_p", 0.8)), int(server.get("top_k", 0)))
     devices = list(server.get("target_devices", [server["device"]]))
     if len(devices) not in {1, 2} or len(set(devices)) != len(devices) or devices[0] != server["device"]:
-        raise ValueError("target_devices must contain one or two distinct CUDA devices, primary first")
-    if any(not str(device).startswith("cuda:") or not str(device)[5:].isdigit()
-           or str(device) != f"cuda:{int(str(device)[5:])}" for device in devices):
-        raise ValueError("SpecEdge target requires explicit cuda:N devices")
+        raise ValueError("target_devices must contain one or two distinct devices, primary first")
+    if any(re.fullmatch(r"(?:cuda|npu):(?:0|[1-9][0-9]*)", str(device)) is None for device in devices):
+        raise ValueError("SpecEdge target requires explicit cuda:N or npu:N devices")
+    backend = devices[0].split(":", 1)[0]
+    if any(device.split(":", 1)[0] != backend for device in devices):
+        raise ValueError("SpecEdge TP devices must use the same backend")
+    if backend == "npu" and expected == OFFICIAL:
+        raise ValueError("SpecEdge NPU target requires an adapted method")
     if expected == OFFICIAL and (len(devices) != 1 or server.get("allow_memory_clamp", False)
                                  or (float(server['temperature']), float(server.get("top_p", 0.8)), int(server.get("top_k", 0))) != SAMPLING):
         raise ValueError("native SpecEdge uses one GPU, official sampling, and no memory clamp")
     if offload and (len(devices) != 1 or server.get("allow_memory_clamp", False)):
-        raise ValueError("SpecEdge LRU requires a single GPU and a fixed requested batch")
+        raise ValueError("SpecEdge LRU requires one target device and a fixed requested batch")
     if offload and not 1 <= gpu_slots(config) <= int(server["num_clients"]):
         raise ValueError("gpu_slots must be between 1 and num_clients")
     if isinstance(server.get("allow_memory_clamp", False), bool) is False:
@@ -175,12 +182,14 @@ def result_metadata(config, budget):
     server, client, base = (config[name] for name in ("server", "client", "base"))
     method, devices = validate_config(config)
     integration = config.get("integration", {})
+    backend = devices[0].split(":", 1)[0]
     return {
         "method": method,
         "status": "ok", "oom": False,
         "requested_batch": budget["requested_batch_size"], "effective_batch": budget["batch_size"],
         "offload": server.get("offload", False),
-        "cuda_graph": not server.get("offload", False) and len(devices) == 1,
+        "cuda_graph": backend == "cuda" and not server.get("offload", False) and len(devices) == 1,
+        "target_backend": backend,
         "gpu_slots": gpu_slots(config),
         "instances": int(server["num_clients"]),
         "client_count": int(server["num_clients"]),
@@ -209,6 +218,7 @@ def result_metadata(config, budget):
         "seed": int(base["seed"]),
         "target_tp_size": len(devices),
         "target_devices": devices,
+        "tp_collective_strategy": "peer_copy_add" if len(devices) > 1 else None,
         "target_model": server["target_model"],
         "draft_model": client["draft_model"],
         "tokenizer": server.get("tokenizer", server["target_model"]),

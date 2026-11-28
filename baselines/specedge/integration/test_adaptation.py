@@ -1,9 +1,11 @@
 import os
+import subprocess
 import sys
 import unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -12,8 +14,9 @@ from .linear import TargetOnlyClient, grow_single_chain
 from .memory import BudgetExceeded, DeviceBudget, cache_bytes, plan_budget
 from .modeling import compare_token_signatures, token_signature
 from .offload import LRUSlots
+from .python_compat import load_official_compat
 from .sampling import select_tokens
-from .settings import ADAPTED, OFFICIAL, OFFLOAD, SINGLE_CHAIN, check_comparison_sampling, method_for, runtime_options, validate_config
+from .settings import ADAPTED, OFFICIAL, OFFLOAD, SINGLE_CHAIN, check_comparison_sampling, method_for, result_metadata, runtime_options, validate_config
 from .tp import TPBatchEngine, ShardedCache, check_tp, parameter_bytes, shard_model
 from src.common_metrics import IOStall
 from src.metrics import request_latency
@@ -111,7 +114,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(validate_config(config), (SINGLE_CHAIN, ["cuda:0", "cuda:1"]))
         config["server"]["offload"] = True
         config["integration"]["method"] = OFFLOAD
-        with self.assertRaisesRegex(ValueError, "single GPU"):
+        with self.assertRaisesRegex(ValueError, "one target device"):
             validate_config(config)
         config["server"]["target_devices"] = ["cuda:0"]
         self.assertEqual(validate_config(config), (OFFLOAD, ["cuda:0"]))
@@ -132,6 +135,36 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_comparison_sampling(*sampling)
 
+    def test_npu_uses_adapted_method_with_graphs_disabled(self):
+        config = {
+            "base": dict(dtype="bf16", max_len=64, seed=12),
+            "server": dict(device="npu:0", batch_type="dynamic", temperature=0.7,
+                           num_clients=2, max_batch_size=1, target_model="target"),
+            "client": dict(draft_model="draft", draft_structure="single_chain", draft_tokens=4, max_beam_len=4,
+                           max_n_beams=1, max_branch_width=1, max_budget=4, max_new_tokens=8,
+                           proactive=dict(type="disabled")),
+            "integration": dict(method=f"{SINGLE_CHAIN}_draft4"),
+        }
+        budget = plan_budget([DeviceBudget("npu:0", 50000, 50000, 1000, 128)], instances=2,
+                             batch_size=1, max_len=64, max_n_beams=1, verifier_width=5,
+                             reserve_bytes=1024, element_size=2)
+        metadata = result_metadata(config, budget)
+        self.assertEqual(metadata["method"], f"{SINGLE_CHAIN}_draft4")
+        self.assertEqual(metadata["target_backend"], "npu")
+        self.assertFalse(metadata["cuda_graph"])
+
+        config["server"]["target_devices"] = ["npu:0", "npu:1"]
+        self.assertEqual(validate_config(config)[1], ["npu:0", "npu:1"])
+        self.assertEqual(result_metadata(config, budget)["tp_collective_strategy"], "peer_copy_add")
+        config["server"]["target_devices"] = ["npu:0", "cuda:1"]
+        with self.assertRaisesRegex(ValueError, "same backend"):
+            validate_config(config)
+        config["server"]["target_devices"] = ["npu:0"]
+        config["client"]["draft_structure"] = "tree"
+        config["integration"]["method"] = OFFICIAL
+        with self.assertRaisesRegex(ValueError, "requires an adapted method"):
+            validate_config(config)
+
     def test_native_oom_uses_requested_batch(self):
         device = DeviceBudget("cuda:0", 10_000, 10_000, 3000, 2000)
         with self.assertRaises(BudgetExceeded) as failure:
@@ -146,6 +179,13 @@ class ConfigTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("SPECEDGE_TEST_CUDA") == "1" and torch.cuda.is_available(), "requires CUDA")
     def test_lru_transfers_both_kv_tensors_over_cuda(self):
         self._exercise_lru(torch.device("cuda:0"), lambda: torch.cuda.current_stream().synchronize())
+
+    @unittest.skipUnless(os.environ.get("SPECEDGE_TEST_NPU") == "1", "enable NPU smoke")
+    def test_lru_transfers_both_kv_tensors_over_npu(self):
+        from torch_npu import npu
+
+        device = torch.device("npu:0")
+        self._exercise_lru(device, lambda: npu.current_stream(device).synchronize())
 
     def _exercise_lru(self, device, synchronize):
         slots = LRUSlots(torch.empty(2, 3, device=device), 1, synchronize=synchronize)
@@ -208,6 +248,111 @@ class OfficialRuntimeTests(unittest.TestCase):
         cls.source = str(Path(__file__).resolve().parents[1] / "official" / "src")
         sys.path.insert(0, cls.source)
         cls.addClassCleanup(sys.path.remove, cls.source)
+        load_official_compat(Path(cls.source))
+
+    def test_npu_timer_synchronizes_and_restores_official_timer(self):
+        import util
+        from .npu_adapter import npu_timing
+
+        runtime = Mock()
+        original = util.Timing
+        with npu_timing(runtime):
+            with util.Timing(device="npu:0", mode="event") as timer:
+                pass
+            self.assertGreater(timer.elapsed, 0)
+            with util.Timing(device="npu:0", mode="no-sync"):
+                pass
+        self.assertEqual(runtime.synchronize.call_count, 2)
+        runtime.synchronize.assert_called_with("npu:0")
+        self.assertIs(util.Timing, original)
+
+    def test_npu_seeded_sampling_fallback_preserves_allocation_errors(self):
+        from .npu_adapter import npu_sampling_device
+
+        with patch.object(torch, "Generator", side_effect=RuntimeError("Generator unavailable")):
+            self.assertEqual(npu_sampling_device("npu:0"), torch.device("cpu"))
+        with patch.object(torch, "Generator", side_effect=RuntimeError("NPU out of memory")):
+            with self.assertRaisesRegex(RuntimeError, "NPU out of memory"):
+                npu_sampling_device("npu:0")
+
+    @torch.inference_mode()
+    def test_eager_verifier_reuses_official_qwen_forward_and_cache(self):
+        from model.qwen3 import Qwen3ForCausalLM
+        from transformers import Qwen3Config
+        from .npu_adapter import EagerBatchEngine
+
+        device = torch.device("cpu")
+        if os.environ.get("SPECEDGE_TEST_NPU") == "1":
+            from .npu_adapter import load_npu_runtime, npu_sampling_device
+            load_npu_runtime()
+            device = torch.device("npu:0")
+            sampling_device = npu_sampling_device(device)
+            generator = torch.Generator(device=sampling_device).manual_seed(12)
+            probs = torch.tensor([0.0, 1.0], device=sampling_device)
+            self.assertEqual(torch.multinomial(probs, 1, generator=generator).item(), 1)
+        dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
+        config = Qwen3Config(vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                             num_attention_heads=2, num_key_value_heads=1, head_dim=16)
+        reference = Qwen3ForCausalLM(config).eval()
+        model = deepcopy(reference).to(device=device, dtype=dtype)
+        reference_engine = EagerBatchEngine(reference, max_len=8, max_batch_size=1, max_n_beams=2)
+        with patch.object(torch.cuda.graphs, "graph_pool_handle", side_effect=AssertionError("CUDA pool accessed")):
+            engine = EagerBatchEngine(model, max_len=8, max_batch_size=1, max_n_beams=2)
+
+        def verify(candidate, candidate_device, candidate_dtype):
+            prefix = torch.tensor([[1, 2]], device=candidate_device)
+            positions = torch.arange(2, device=candidate_device)
+            mask = torch.ones((1, 1, 2, 8), dtype=candidate_dtype, device=candidate_device)
+            mask[..., 2:] = 0
+            mask[..., 0, 1] = 0
+            candidate.prefill(prefix, positions.unsqueeze(0), 0, positions, mask)
+            mask[..., 2:4] = 1
+            mask[..., 0, 3] = 0
+            return candidate.forward(prefix, (positions + 2).unsqueeze(0), torch.zeros_like(positions), positions + 2, mask)
+
+        torch.testing.assert_close(verify(engine, device, dtype).cpu().float(),
+                                   verify(reference_engine, torch.device("cpu"), torch.float32), rtol=0.03, atol=0.01)
+
+    @unittest.skipUnless(sys.version_info[:2] in {(3, 10), (3, 11)}, "legacy Python only")
+    def test_legacy_util_and_queue_logging(self):
+        script = """
+import json
+import logging
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+source = Path(sys.argv[1])
+sys.path[:0] = [str(source.parents[1] / 'integration'), str(source)]
+from python_compat import load_official_compat
+
+load_official_compat(source)
+import log
+import util
+
+with patch.object(util.subprocess, 'run') as run, patch('builtins.input', return_value='y'), patch('builtins.print') as notice:
+    run.return_value.stdout = 'first\\nsecond\\n'
+    util.warn_not_commit()
+    assert 'first\\n  second\\n  ' in notice.call_args.args[0]
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory)
+    log.configure_logging(log.get_default_log_config(path, 'compat'))
+    log.get_logger().info('queued message')
+    log.get_result_logger().log({'queued_result': True})
+    for logger in (logging.getLogger(), logging.getLogger('custom_log_result')):
+        for handler in logger.handlers:
+            handler.listener._cleanup()
+            for destination in handler.listener.handlers:
+                destination.close()
+            handler.queue.close()
+            handler.queue.join_thread()
+    assert 'queued message' in (path / 'compat.log').read_text()
+    assert json.loads((path / 'compat.jsonl').read_text())['queued_result'] is True
+"""
+        result = subprocess.run([sys.executable, "-c", script, self.source], capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_official_tree_has_a_single_contiguous_path(self):
         from specedge.tree import Tree
@@ -288,6 +433,18 @@ class OfficialRuntimeTests(unittest.TestCase):
         if torch.cuda.device_count() < 2:
             self.skipTest("two visible CUDA GPUs required")
         self._exercise_tp([torch.device("cuda:0"), torch.device("cuda:1")], torch.bfloat16)
+
+    @unittest.skipUnless(os.environ.get("SPECEDGE_TEST_NPU_TP") == "1", "requires two NPUs")
+    @torch.inference_mode()
+    def test_two_npu_cards(self):
+        from .npu_adapter import check_npu_peer_copy, load_npu_runtime
+
+        runtime = load_npu_runtime()
+        self.assertGreaterEqual(runtime.device_count(), 2)
+        devices = [torch.device("npu:0"), torch.device("npu:1")]
+        runtime.set_device(devices[0])
+        check_npu_peer_copy(devices, torch.bfloat16)
+        self._exercise_tp(devices, torch.bfloat16)
 
     @unittest.skipUnless(os.environ.get("SPECEDGE_TEST_CUDA") == "1", "enable CUDA smoke")
     @torch.inference_mode()

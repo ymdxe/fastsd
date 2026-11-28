@@ -24,6 +24,21 @@ data_tri_node*/
 tmp/
 *.pdf
 config1-14b-full4-p60-*
+analysis_*.json
+analysis_*.jsonl
+
+# ---- formal run artifacts ----
+runs/
+result/
+results/
+raw/
+outputs/
+formal*/
+formal_*/
+logs/
+*.tar.gz
+*.tar
+*.zip
 
 # ---- generated power / benchmark artifacts ----
 **/power_summary.json
@@ -41,6 +56,32 @@ config1-14b-full4-p60-*
 **/report.json
 **/report.txt
 
+# ---- scripts: keep only active runner/tooling ----
+scripts/benchmark_*.py
+scripts/check_tokenizer_consistency.py
+scripts/cpu_draft_worker.py
+scripts/infer_qwen32b.py
+scripts/launch_cpu_draft_workers.py
+scripts/make_evaluation_matrix.py
+scripts/prepare_32worker_experiment.py
+scripts/probe_wrr_prefetch_model.py
+scripts/replay_prefetch_pair.py
+scripts/round2_experiment.py
+scripts/run_specedge_scheduler.py
+scripts/test_*.py
+
+scripts/zjh_ab/run_25g_compare.sh
+scripts/zjh_ab/run_ablation*.sh
+scripts/zjh_ab/run_budget_sweep.sh
+scripts/zjh_ab/run_final_128.sh
+scripts/zjh_ab/run_lookahead_rounds.sh
+scripts/zjh_ab/run_queue*.sh
+scripts/zjh_ab/run_specedge.sh
+scripts/zjh_ab/runall.sh
+scripts/zjh_ab/runall_fastsd_abba.sh
+scripts/zjh_ab/runall_final.sh
+scripts/zjh_ab/runall_two.sh
+
 # ---- local-only comparison runners ----
 scripts/zjh_ab/runall_no_ar.sh
 scripts/zjh_ab/runall_resume.sh
@@ -48,11 +89,28 @@ scripts/zjh_ab/runall_ar_direct.sh
 scripts/zjh_ab/runall_bypass_only.sh
 scripts/zjh_ab/runall_bypass_huge.sh
 
-# ---- local-only paths (untracked from index) ----
+# ---- local-only paths ----
 .vscode/
+scripts/zjh_ab/params.env
+*.job.json
+runner.exit
+run_plan.txt
+runtime.sha256
+
+# ---- documentation: keep only the top-level README ----
+*.md
+!/README.md
+
+# ---- Python / editor caches ----
+.venv/
+**/.venv/
+*.egg-info/
+**/*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- submission: keep source only ----
 scripts/
-docs/
-configs/
 tests/
-fastsd/
-diagnostic_trace.py
+docs/

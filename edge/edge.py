@@ -1068,8 +1068,9 @@ class EdgeRunner(Decoding):
         self._comparison_tokenizer, target_signature = load_tokenizer(
             self.args.target_model, target_path, architecture, chat=self._comparison_chat,
         )
-        _, draft_signature = load_tokenizer(self.args.draft_model, draft_path, model_config(self.args.draft_model))
-        compare_token_signatures(target_signature, draft_signature)
+        if not getattr(self, "is_target_only_ar", False):
+            _, draft_signature = load_tokenizer(self.args.draft_model, draft_path, model_config(self.args.draft_model))
+            compare_token_signatures(target_signature, draft_signature)
         self.args.eos_token_ids = target_signature["eos"]["effective"]
         self.args.canonical_tokenizer_model = target_path
         self.args.canonical_inputs = True
@@ -1753,6 +1754,12 @@ class EdgeRunner(Decoding):
                         time.sleep(remaining_s)
                     actual_arrival_s = time.monotonic() - arrival_origin
                 prompt, task_id = self._sample_prompt(sample, proc_id, local_idx)
+                if getattr(self.args, "specedge_comparison", False):
+                    from baselines.specedge.integration.dataset_adapter import ADAPTERS
+
+                    prompt = ADAPTERS[self.args.dataset].build_prompt(
+                        sample, self._comparison_tokenizer, chat=self._comparison_chat,
+                    )
                 started = time.monotonic()
                 started_epoch = time.time()
                 if actual_arrival_s is not None:
@@ -1825,6 +1832,8 @@ class EdgeRunner(Decoding):
         with open(data_file, encoding="utf-8") as stream:
             samples = [json.loads(line) for line in stream if line.strip()]
         samples = self._expand_mt_bench_samples(samples)
+        if getattr(self.args, "specedge_comparison", False):
+            self._prepare_comparison_tokenizer()
         num_workers = max(1, int(getattr(self.args, "num_drafts", 1)))
         run_started_epoch = time.time()
         run_started = time.monotonic()
@@ -2074,9 +2083,10 @@ class EdgeRunner(Decoding):
             request_start_epoch = time.time()
             DIAG.emit("request_start", task_id=sample.get("sample_id"), index=idx, scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s, arrival_lag_ms=arrival_lag_ms, pending_arrived=diag_backlog(arrival_offsets or [], actual_arrival_s, global_idx), local_t0=arrival_origin)
             transport_before = client.snapshot_transport_stats()
-            session_id = client.init_session()
+            session_id = None
             session_released = None
             try:
+                session_id = client.init_session()
                 sampling_seed = int(self.args.seed) + int(global_idx)
                 verify_method = str(getattr(self.args, "verify_method", "rejection")).lower()
                 draft_top_k = int(getattr(self.args, "draft_top_k", 64))
@@ -2212,6 +2222,9 @@ class EdgeRunner(Decoding):
                     "forward_gpu_ms", "batch_start_delay_ms")}
                 io_stall = IOStall()
                 io_stall.add(prefill_resp, allow_unmarked=True)
+                queue_wait_ms = prefill_queue_wait_ms = prefill_resp.get("target_queue_wait_ms")
+                target_arrival_ns = prefill_resp.get("cloud_arrival_time_ns")
+                target_completion_ns = prefill_resp.get("cloud_send_time_ns")
                 sum_transport_rtt_ms = 0.0
                 sum_push_ms = 0.0
                 sum_pull_ms = 0.0
@@ -2493,6 +2506,10 @@ class EdgeRunner(Decoding):
                     for key in target_components:
                         target_components[key] += float(verify_resp.get(key, 0.0))
                     io_stall.add(verify_resp, allow_unmarked=True)
+                    verify_queue_wait_ms = verify_resp.get("target_queue_wait_ms")
+                    if queue_wait_ms is not None:
+                        queue_wait_ms = None if verify_queue_wait_ms is None else queue_wait_ms + verify_queue_wait_ms
+                    target_completion_ns = verify_resp.get("cloud_send_time_ns")
                     sum_transport_rtt_ms += last_transport_rtt * 1000.0
                     sum_push_ms += push_s * 1000.0
                     sum_pull_ms += pull_s * 1000.0
@@ -2674,7 +2691,7 @@ class EdgeRunner(Decoding):
 
                 generated_tokens = int(prefix.shape[1] - input_ids.shape[1])
                 input_ids_hash = sample.get("input_ids_sha256")
-                if getattr(self.args, "specedge_comparison", False):
+                if getattr(self.args, "specedge_comparison", False) or os.environ.get("FASTSD_COMPARISON_METHOD"):
                     from src.evaluation import token_ids_hash
 
                     input_ids_hash = token_ids_hash(input_ids[0].tolist())
@@ -2762,6 +2779,10 @@ class EdgeRunner(Decoding):
                     "decode_e2e_ms": decode_e2e_ms,
                     **target_components,
                     **io_stall.fields(),
+                    "queue_wait_ms": queue_wait_ms,
+                    "target_prefill_queue_wait_ms": prefill_queue_wait_ms,
+                    "target_arrival_epoch_ns": target_arrival_ns,
+                    "target_completion_epoch_ns": target_completion_ns,
                     "ttft_ms": ttft_value,
                     "ttft_fallback_to_e2e": ttft_fallback,
                     "decode_ttft_ms": decode_ttft_value,
@@ -2820,10 +2841,29 @@ class EdgeRunner(Decoding):
                         "TCP/IP, and SSH encapsulation"
                     ),
                 }
+                if self.args.server_sched_mode == "specedge":
+                    per_task.update(
+                        method="specedge_sched",
+                        baseline_scope="server_scheduler_only",
+                        implementation="fastsd_shared_backend",
+                        draft_structure="single_chain",
+                    )
+                elif comparison_method := os.environ.get("FASTSD_COMPARISON_METHOD"):
+                    per_task["method"] = comparison_method
                 with open(self._metrics_path(proc_id), "a") as f:
                     f.write(json.dumps(per_task, ensure_ascii=True) + "\n")
+            except Exception as exc:
+                if self.args.server_sched_mode == "specedge" or os.environ.get("FASTSD_COMPARISON_METHOD"):
+                    failure = dict(
+                        global_sample_index=global_idx, sample_id=sample.get("sample_id", sample.get("task_id", str(global_idx))),
+                        error_type=type(exc).__name__, error=str(exc), arrival_lag_ms=arrival_lag_ms,
+                    )
+                    path = os.path.join(self.args.exp_name, f"failed_requests_proc{proc_id}.jsonl")
+                    with open(path, "a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(failure) + "\n")
+                raise
             finally:
-                if session_released is None:
+                if session_id is not None and session_released is None:
                     self._release_target_session(client, session_id)
 
 

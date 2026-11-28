@@ -128,7 +128,7 @@ def write_canonical_jsonl(records: Iterable[EvaluationRecord], path: str | Path)
     return output
 
 
-def fixed_history_workload(records, histories, *, arrival_rate, arrival_seed):
+def fixed_history_workload(records, histories, *, arrival_rate, arrival_seed, arrival_distribution="poisson"):
     """Materialize each MT-Bench turn using shared assistant history."""
     expanded = []
     for record in records:
@@ -144,7 +144,10 @@ def fixed_history_workload(records, histories, *, arrival_rate, arrival_seed):
                                     prompt=turn, reference=reference, turn_index=index))
             if index < len(answers):
                 messages.append(dict(role="assistant", content=answers[index]))
-    offsets = poisson_arrival_offsets(len(expanded), arrival_rate, arrival_seed)
+    offsets = (
+        poisson_arrival_offsets(len(expanded), arrival_rate, arrival_seed)
+        if arrival_distribution == "poisson" else [0.0] * len(expanded)
+    )
     return [replace(record, scheduled_arrival_s=offset) for record, offset in zip(expanded, offsets)]
 
 

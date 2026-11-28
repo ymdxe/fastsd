@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 from typing import Any, Mapping, Sequence
 
 
@@ -16,6 +18,29 @@ def _logical_index(device: Any) -> int:
     if ":" not in value:
         return 0
     return int(value.rsplit(":", 1)[1])
+
+
+def resolve_npu_indices(compute_device: Any, *, env=None) -> tuple[int, ...]:
+    if _device_type(compute_device) != "npu":
+        return ()
+    environ = os.environ if env is None else env
+    logical = _logical_index(compute_device)
+    visible = environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    physical = [int(token) for token in visible.split(",")] if visible else None
+    if logical < 0 or physical is not None and logical >= len(physical):
+        raise ValueError(f"{compute_device} outside ASCEND_RT_VISIBLE_DEVICES={visible!r}")
+    return (logical if physical is None else physical[logical],)
+
+
+def npu_smi_chip_map(*, binary="npu-smi", timeout_s=3.0) -> dict[int, tuple[int, int]]:
+    result = subprocess.run([binary, "info", "-m"], capture_output=True, text=True,
+                            check=True, timeout=timeout_s)
+    chips = {}
+    for card, chip, index in re.findall(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+\S+", result.stdout, re.MULTILINE):
+        chips[int(index)] = (int(card), int(chip))
+    if not chips:
+        raise ValueError("npu-smi info -m did not expose a card/chip/logic mapping")
+    return chips
 
 
 def _visible_tokens(env: Mapping[str, str]) -> list[str]:

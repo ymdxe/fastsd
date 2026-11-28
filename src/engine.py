@@ -28,6 +28,7 @@ from .cache_residency import (
     ResidencyManager,
     resident_kv_bytes,
 )
+from .specedge_scheduler import WorkerInbox, run_dynamic_fifo
 from .session_lifecycle import SessionLifecycle
 from .cache_transfer import CacheTransferManager
 from .cache_protocol import PrefetchTarget
@@ -35,12 +36,14 @@ from .common_metrics import IO_STALL_NOT_APPLICABLE, IOStall
 from .minimal_prefetch import CudaH1Copy, H1Prefetcher
 from .progress_control import AcceptanceProfile, BatchCostModel, GammaController, choose_gamma, draft_seconds_per_token
 from .util import seed_everything, norm_logits, sample, max_fn
-from .runtime import resolve_dtype, synchronize
+from .runtime import accelerator_runtime, check_npu_kv_transport, device_type, is_accelerator, resolve_dtype, synchronize
+from .run_artifacts import replace_json
 from .speculative_sampling import (
     decode_sparse_block,
     greedy_accept_count,
     make_generator,
     rejection_sample,
+    seeded_sampling_device,
     slice_sparse_block,
     sparse_block_from_dense,
     validate_candidate_support,
@@ -56,7 +59,7 @@ import threading
 import requests
 
 from .energy_meter import EnergyControlService, EnergyServiceConfig
-from .gpu_device_mapping import resolve_target_nvml_gpu_indices
+from .gpu_device_mapping import resolve_npu_indices, resolve_target_nvml_gpu_indices
 from .tp_runtime import configured_tp, init_process_group_if_needed, memory_snapshot
 from .fastsd_scheduler import (
     AdmissionPlan,
@@ -154,8 +157,13 @@ class Decoding(ABC):
         device: str,
         dtype: str | torch.dtype | None = None,
     ):
+        runtime = accelerator_runtime(device)
+        if runtime is not None:
+            runtime.set_device(device)
         quant_config = os.path.join(model_path, "quantize_config.json")
         if os.path.exists(quant_config):
+            if device_type(device) == "npu":
+                raise ValueError("AutoGPTQ target loading is unavailable on NPU")
             if AutoGPTQForCausalLM is None:
                 raise RuntimeError(
                     f"auto_gptq is required for quantized model loading: {model_path}"
@@ -213,8 +221,13 @@ class Decoding(ABC):
         self.vocab_size = self.args.vocab_size
 
     def _load_target_model_for_service(self, model_path: str, device: str):
+        runtime = accelerator_runtime(device)
+        if runtime is not None:
+            runtime.set_device(device)
         quant_config = os.path.join(model_path, "quantize_config.json")
         if os.path.exists(quant_config):
+            if device_type(device) == "npu":
+                raise ValueError("AutoGPTQ target loading is unavailable on NPU")
             if AutoGPTQForCausalLM is None:
                 raise RuntimeError(
                     f"auto_gptq is required for quantized model loading: {model_path}"
@@ -229,7 +242,7 @@ class Decoding(ABC):
 
         tp_size, tp_gpus = configured_tp(self.args)
         if tp_size > 1:
-            local_rank = init_process_group_if_needed(tp_size, tp_gpus)
+            local_rank = init_process_group_if_needed(tp_size, tp_gpus, device=device)
             # Transformers' native TP plan shards attention Q/K/V, MLP and KV
             # heads and inserts the required collectives.  Unsupported model
             # implementations fail here instead of silently duplicating a full
@@ -283,6 +296,19 @@ class Decoding(ABC):
 
         AR target-only requests must not load or depend on a draft checkpoint.
         """
+        comparison_path = os.environ.get("FASTSD_COMPARISON_TOKENIZER")
+        if comparison_path:
+            from baselines.specedge.integration.modeling import load_tokenizer, model_config
+
+            architecture = model_config(self.args.target_model)
+            chat = architecture.model_type == "qwen3" or self.args.dataset == "mt_bench"
+            prompt_tokenizer, signature = load_tokenizer(
+                self.args.target_model, comparison_path, architecture, chat=chat,
+            )
+            self.tokenizer = prompt_tokenizer.tokenizer
+            self.args.eos_token_ids = signature["eos"]["effective"]
+            self.args.ar_add_special_tokens = prompt_tokenizer.add_special_tokens
+            return
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.args.target_model, trust_remote_code=True
         )
@@ -316,6 +342,9 @@ class Decoding(ABC):
         if not getattr(self.args, "measure_energy", False):
             return None
 
+        if device_type(self._service_target_device()) == "npu":
+            self.color_print("[ENERGY] NPU campaign sampling uses scripts/monitor_gpu_power.py --backend npu", 2)
+            return None
         target_tp_size, target_tp_gpus = configured_tp(self.args)
         raw_tp_gpus = getattr(self.args, "target_tp_gpus", "")
         gpu_indices = resolve_target_nvml_gpu_indices(
@@ -710,6 +739,7 @@ class Decoding(ABC):
         gamma_control = self._gamma_controller()
         target_model_caches = {}
         sampling_generators = {}
+        sampling_device = seeded_sampling_device(target_model.device)
         accept_stats = defaultdict(lambda: [0, 1])  # [accepted_sum, total_sum], avoid div0
 
         def move_dynamic_cache_to(cache, device, *, io_stall=None):
@@ -719,7 +749,7 @@ class Decoding(ABC):
                 return cache
 
             measure_restore = (io_stall is not None and current_device.type == "cpu"
-                               and torch.device(device).type == "cuda")
+                               and is_accelerator(device))
             started = time.perf_counter() if measure_restore else None
             new_cache = []
             for k, v in legacy_cache:
@@ -820,7 +850,7 @@ class Decoding(ABC):
                 if generator is None:
                     generator = make_generator(
                         int(request.get("sampling_seed", getattr(self, "seed", 0))),
-                        target_model.device,
+                        sampling_device,
                     )
                     sampling_generators[proc_id] = generator
                 accepted_cnt, new_token = rejection_sample(
@@ -948,6 +978,22 @@ class Decoding(ABC):
     # ----------------------------------------------------------------------
     # Target-side process – batch prefill / verify 版本
     # ----------------------------------------------------------------------
+    def persist_target_metrics(self, status, *, error=None):
+        metrics_dir = getattr(self.args, "exp_name", None)
+        if not metrics_dir:
+            return
+        payload = dict(self.last_generation_metrics)
+        scheduler = dict(payload.get("fastsd_scheduler", {}))
+        device = self._service_target_device()
+        scheduler.update(target_backend=device_type(device), metrics_status=status)
+        if error is not None:
+            scheduler["worker_error"] = f"{type(error).__name__}: {error}"
+        payload["fastsd_scheduler"] = scheduler
+        try:
+            replace_json(os.path.join(metrics_dir, "scheduler_metrics.json"), payload)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.color_print(f"[FASTSD] failed to persist scheduler metrics: {exc}", 2)
+
     @torch.no_grad()
     def run_target_process_autoregressive(self, tokenizer, request_queue, response_queues):
         """Serve real target-only autoregressive generation requests.
@@ -961,18 +1007,27 @@ class Decoding(ABC):
         target_model = self._load_target_model_for_service(
             self.args.target_model, self._service_target_device()
         )
-        ready_callback = getattr(self, "_service_ready_callback", None)
-        if ready_callback is not None:
-            ready_callback()
         model_device = next(target_model.parameters()).device
         max_default = int(self.args.max_tokens)
-        eos_ids = tokenizer.eos_token_id
+        eos_ids = getattr(self.args, "eos_token_ids", None) or tokenizer.eos_token_id
         eos_set = {int(eos_ids)} if isinstance(eos_ids, int) else set(eos_ids or [])
+        tokenize_options = {}
+        if hasattr(self.args, "ar_add_special_tokens"):
+            tokenize_options["add_special_tokens"] = self.args.ar_add_special_tokens
         tp_size, tp_gpus = configured_tp(self.args)
         energy_service = self._maybe_start_energy_service()
         energy_campaign_started = self._start_energy_campaign(
             energy_service, metadata={"worker_mode": "autoregressive_target"}
         )
+        self.last_generation_metrics["fastsd_scheduler"] = {
+            "target_mode": "ar", "campaign_start_monotonic_s": time.monotonic(),
+            "target_device": str(model_device), "target_dtype": str(target_model.dtype),
+            "target_npu_indices": list(resolve_npu_indices(model_device)),
+        }
+        self.persist_target_metrics("running")
+        ready_callback = getattr(self, "_service_ready_callback", None)
+        if ready_callback is not None:
+            ready_callback()
 
         while True:
             request = request_queue.get()
@@ -989,7 +1044,7 @@ class Decoding(ABC):
                 prompt = str(request.get("prompt", ""))
                 requested = max(1, int(request.get("max_tokens", max_default)))
                 limit = min(requested, max_default) if max_default > 0 else requested
-                encoded = tokenizer(prompt, return_tensors="pt")
+                encoded = tokenizer(prompt, return_tensors="pt", **tokenize_options)
                 input_ids = encoded["input_ids"].to(model_device)
                 attention_mask = encoded.get("attention_mask")
                 if attention_mask is not None:
@@ -1058,51 +1113,49 @@ class Decoding(ABC):
         )
         if energy_service is not None:
             energy_service.shutdown()
-        metrics_dir = getattr(self.args, "exp_name", None)
-        if metrics_dir:
-            os.makedirs(metrics_dir, exist_ok=True)
-            with open(os.path.join(metrics_dir, "scheduler_metrics.json"), "w", encoding="utf-8") as stream:
-                json.dump({
-                    "fastsd_scheduler": {
-                        "target_mode": "ar",
-                        "target_tp": {
-                            "size": tp_size,
-                            "gpus": tp_gpus,
-                            "max_memory": memory_snapshot(tp_gpus),
-                            "nccl_peak_bytes": None,
-                            "collective_strategy": "transformers_tp_plan_auto" if tp_size > 1 else "single_gpu",
-                            "partitioned_components": ["q_proj", "k_proj", "v_proj", "mlp", "kv_heads"] if tp_size > 1 else [],
-                            "layer_collective": "all_reduce" if tp_size > 1 else None,
-                            "embedding_lm_head": "native_tp_plan" if tp_size > 1 else "single_gpu",
-                        },
-                        "kv_residency": {"mode": "bypass", "residency_evictions": 0},
-                        "cache_transfers": {},
-                    }
-                }, stream, indent=2)
+        self.last_generation_metrics["fastsd_scheduler"].update(
+            campaign_end_monotonic_s=time.monotonic(),
+            target_tp={
+                "size": tp_size,
+                "gpus": tp_gpus,
+                "max_memory": memory_snapshot(tp_gpus, device=model_device),
+                "nccl_peak_bytes": None,
+                "collective_strategy": "transformers_tp_plan_auto" if tp_size > 1 else "single_device",
+                "partitioned_components": ["q_proj", "k_proj", "v_proj", "mlp", "kv_heads"] if tp_size > 1 else [],
+                "layer_collective": "all_reduce" if tp_size > 1 else None,
+                "embedding_lm_head": "native_tp_plan" if tp_size > 1 else "single_device",
+            },
+            kv_residency={"mode": "bypass", "residency_evictions": 0}, cache_transfers={},
+        )
+        self.persist_target_metrics("complete")
 
     @torch.no_grad()
     def run_target_process_batching(self, tokenizer,
                                     request_queue,  # Draft → Target 公共队列
                                     response_queues):  # proc_id → Queue
 
+        sched_mode = getattr(self.args, "server_sched_mode", "fastsd")
+        if sched_mode not in {"fastsd", "specedge", "pipeline", "vanilla"}:
+            raise ValueError(f"unknown server scheduler: {sched_mode}")
+        specedge_inbox = WorkerInbox() if sched_mode == "specedge" else None
         self.color_print(f"Loading target model: {self.args.target_model}", 3)
         target_model = self._load_target_model_for_service(
             self.args.target_model, self._service_target_device()
         )
-        ready_callback = getattr(self, "_service_ready_callback", None)
-        if ready_callback is not None:
-            ready_callback()
         require_full_attention(target_model)
         tp_size, tp_gpus = configured_tp(self.args)
         compute_stream = None
+        target_runtime = accelerator_runtime(target_model.device)
         from .attention_backend import require_attention_backend
         attention_backend = getattr(self.args, "target_attention_backend", "sdpa_per_sequence")
         if attention_backend == "flash_attn_varlen" and getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
             raise ValueError("flash_attn_varlen requires --kv_batch_mode varlen")
         require_attention_backend(attention_backend, device=target_model.device, dtype=target_model.dtype)
-        if target_model.device.type == "cuda":
-            compute_stream = torch.cuda.Stream(device=target_model.device)
-            compute_stream.wait_stream(torch.cuda.current_stream(target_model.device))
+        if target_model.device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
+            check_npu_kv_transport(target_model.device)
+        if target_runtime is not None:
+            compute_stream = target_runtime.Stream(device=target_model.device)
+            compute_stream.wait_stream(target_runtime.current_stream(target_model.device))
         self.vocab_size = self.args.vocab_size
         energy_service = self._maybe_start_energy_service()
         energy_campaign_started = False
@@ -1240,6 +1293,14 @@ class Decoding(ABC):
             "shadow_live_kv_bytes": 0,
             "shadow_live_kv_bytes_max": 0,
         }
+        self.last_generation_metrics["fastsd_scheduler"] = scheduler_metrics
+        sampling_device = seeded_sampling_device(target_model.device)
+        scheduler_metrics["sampling_device"] = str(sampling_device)
+        scheduler_metrics["target_device"] = str(target_model.device)
+        scheduler_metrics["target_dtype"] = str(target_model.dtype)
+        scheduler_metrics["target_attention_backend"] = attention_backend
+        scheduler_metrics["target_npu_indices"] = list(resolve_npu_indices(target_model.device))
+        scheduler_metrics["target_model"] = str(self.args.target_model)
         task_queues = SchedulerQueues(scheduler_metrics)
         work_items = {}
         pending_prefill_timing = {}
@@ -1251,11 +1312,10 @@ class Decoding(ABC):
         accept_stats_version = [0]
         committed_prefix_tokens = {}  # {proc_id: List[int]} for debug context display
         sampling_generators = {}  # session/proc id -> target-side rejection RNG
-        gamma_control = self._gamma_controller()
-        progress_profiles = gamma_control.profiles
+        gamma_control = None if specedge_inbox is not None else self._gamma_controller()
         batch_cost = BatchCostModel()
         batch_cost_lock = threading.RLock()
-        length_classifier = TaskLengthClassifier()
+        length_classifier = TaskLengthClassifier() if sched_mode == "fastsd" else None
         residency = CacheResidency()
         # Explicit-budget placement policy.  budget_bytes == 0 keeps every
         # cache on the GPU and never runs the transfer machinery at all.
@@ -1264,7 +1324,7 @@ class Decoding(ABC):
             high_ratio=float(getattr(self.args, "kv_residency_high_ratio", 0.90)),
             low_ratio=float(getattr(self.args, "kv_residency_low_ratio", 0.75)),
             headroom_bytes=int(float(getattr(self.args, "kv_headroom_mb", 512.0)) * 1024 ** 2),
-            victim_policy=getattr(
+            victim_policy="lru" if specedge_inbox is not None else getattr(
                 self.args, "kv_residency_victim_policy", "cost_minus_idle_descending"
             ),
             activation_mode=(
@@ -1275,11 +1335,13 @@ class Decoding(ABC):
         scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
         plan_sequence = {"tick": 0}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
+        fastsd_prefetch = sched_mode == "fastsd" and prefetch_requested
+        scheduler_metrics["kv_prefetch_requested"] = prefetch_requested
         prefetch_implementation = (
             getattr(self.args, "kv_prefetch_implementation", "h1")
-            if prefetch_requested else "disabled"
+            if fastsd_prefetch else "disabled"
         )
-        use_h1_prefetch = prefetch_requested and prefetch_implementation == "h1"
+        use_h1_prefetch = fastsd_prefetch and prefetch_implementation == "h1"
         h1_prefetch = None
         prefetch_reclaim = {"required_free": 0}
         # A triggering SHADOW sample is reused by the executor boundary.  This
@@ -1307,7 +1369,8 @@ class Decoding(ABC):
                 removed.add(work_id)
                 work_items.pop(work_id, None)
                 response_queues[item.response_key or pid].put({"error": "session released"})
-            task_queues.remove_work_ids(removed)
+            if removed:
+                task_queues.remove_work_ids(removed)
 
         def cleanup_session(pid):
             """Discard a terminal session without copying its KV to the CPU."""
@@ -1325,13 +1388,14 @@ class Decoding(ABC):
                 accept_stats.pop(pid, None)
             for store in (committed_prefix_tokens, sampling_generators, pending_prefill_timing):
                 store.pop(pid, None)
-            gamma_control.forget(pid)
+            if gamma_control is not None:
+                gamma_control.forget(pid)
             pending_prefill_cancel.discard(pid)
 
         lifecycle = SessionLifecycle(
             cleanup=cleanup_session, cancel=cancel_session,
             protected=residency.protected_snapshot,
-            busy=lambda: {item.proc_id for item in work_items.values() if not item.finished},
+            busy=lambda: specedge_inbox.busy() if specedge_inbox is not None else {item.proc_id for item in work_items.values() if not item.finished},
             reply=lambda key, payload: response_queues[key].put(payload),
             idle_timeout=float(getattr(self.args, "session_idle_timeout", 300.0)),
         )
@@ -1380,7 +1444,7 @@ class Decoding(ABC):
 
             generator = sampling_generators.get(pid)
             if generator is None:
-                generator = make_generator(int(seed), target_model.device)
+                generator = make_generator(int(seed), sampling_device)
                 sampling_generators[pid] = generator
             return generator
 
@@ -1509,7 +1573,9 @@ class Decoding(ABC):
         # The prefetch arena, pinned pool and copy streams are created only
         # when the residency manager enters ACTIVE; BYPASS allocates nothing.
         calibration_path = getattr(self.args, "kv_prefetch_calibration", None)
-        if calibration_path and not use_h1_prefetch:
+        if calibration_path and specedge_inbox is None and not use_h1_prefetch:
+            if target_model.device.type != "cuda":
+                raise ValueError("legacy CUDA transfer calibration requires a CUDA target")
             gpu_uuid = (str(torch.cuda.get_device_properties(target_model.device).uuid)
                         if target_model.device.type == "cuda" else "cpu")
             transfers.load_calibration(calibration_path, context={
@@ -1626,7 +1692,7 @@ class Decoding(ABC):
                 # Event timing requires a host/device rendezvous.  It is opt-in
                 # because the synchronize itself serializes the control loop.
                 compute_stream.synchronize()
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start, end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
                 start.record(compute_stream)
             launched = time.monotonic()
             diag_forward_id = time.monotonic_ns()
@@ -1706,8 +1772,7 @@ class Decoding(ABC):
                     pid, valid_len=length, bytes_per_token=per_token,
                     cache=cache, version=residency.version(pid),
                     epoch=getattr(residency, "epochs", {}).get(pid, 0))
-            if (not use_strict_fcfs and prefetch_enabled
-                    and getattr(self.args, "kv_prefetch", True)):
+            if prefetch_enabled:
                 if not use_h1_prefetch:
                     transfers.warmup_prefetch_pool()
                     prefetch_worker.start()
@@ -1723,8 +1788,8 @@ class Decoding(ABC):
             if not residency_manager.active:
                 return False
             guard_free = None
-            if target_model.device.type == "cuda":
-                guard_free, _ = torch.cuda.mem_get_info(target_model.device)
+            if is_accelerator(target_model.device):
+                guard_free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
             used = residency_manager.used_bytes()
             pressure = residency_manager.update_pressure(
                 used, guard_free_bytes=guard_free)
@@ -1742,10 +1807,10 @@ class Decoding(ABC):
         def _sample_free_memory():
             """Read target-device free memory once at a plan boundary."""
 
-            if target_model.device.type != "cuda":
+            if not is_accelerator(target_model.device):
                 return None
             try:
-                free, _ = torch.cuda.mem_get_info(target_model.device)
+                free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
             except BaseException as exc:
                 raise RuntimeError(
                     "KV residency activation could not sample CUDA free memory"
@@ -1777,7 +1842,7 @@ class Decoding(ABC):
             # A lazy CPU test/deployment has no CUDA memory API to observe.
             # Preserve the established CPU residency path while keeping CUDA
             # startup fully lazy.
-            if target_model.device.type != "cuda":
+            if not is_accelerator(target_model.device):
                 if residency_manager.activate():
                     ensure_cache_management()
                     scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
@@ -1858,7 +1923,7 @@ class Decoding(ABC):
                 # Register their recency after creation as well, so new KV
                 # does not appear older than every previously used session.
                 residency_manager.note_used(pid, plan_sequence["tick"])
-                if req.get("task_type") in {"prefill", "verify"}:
+                if specedge_inbox is None and req.get("task_type") in {"prefill", "verify"}:
                     with accept_stats_lock:
                         accepted, proposed = accept_stats.get(pid, (0, 0))
                     # Match the scheduler's smoothed acceptance estimate.
@@ -1868,7 +1933,7 @@ class Decoding(ABC):
                         pid, draft_total_time=req.get("lag", 0.0),
                         transport_rtt=req.get("transport_rtt", 0.0),
                         accept_prob=probability)
-                if target_model.device.type == "cuda":
+                if is_accelerator(target_model.device):
                     preloaded_gpu_pids.add(pid)
             scheduler_metrics["max_gpu_resident_kv_bytes"] = max(
                 scheduler_metrics.get("max_gpu_resident_kv_bytes", 0),
@@ -1897,7 +1962,7 @@ class Decoding(ABC):
             if not residency_manager.active:
                 return 0
             guard_free = None
-            if target_model.device.type == "cuda":
+            if is_accelerator(target_model.device):
                 try:
                     boundary_free = plan_boundary_free
                 except NameError:  # lightweight AST-based boundary tests
@@ -1905,7 +1970,7 @@ class Decoding(ABC):
                 guard_free = (boundary_free.pop("value", None)
                               if boundary_free is not None else None)
                 if guard_free is None:
-                    guard_free, _ = torch.cuda.mem_get_info(target_model.device)
+                    guard_free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
             restore_bytes = sum(
                 record.nbytes for record in (
                     residency_manager.get(pid) for pid in batch_pids)
@@ -2015,6 +2080,8 @@ class Decoding(ABC):
             forward_measurements.clear()
             current_batch[:] = batch
             try:
+                launch_ns = time.monotonic_ns()
+                launched_at = launch_ns / 1_000_000_000
                 started = time.perf_counter()
                 # Evict before touching this batch: victims are chosen outside
                 # the active/reserved set and never include a batch pid.
@@ -2035,7 +2102,7 @@ class Decoding(ABC):
                             and (req["task_type"] != "prefill" or req.get("_prefill_continuation", False)) else 0)
                 if residency_manager.active:
                     transfers.begin_execution(shape=forward_shape(batch))
-                with torch.cuda.stream(compute_stream) if compute_stream is not None else nullcontext():
+                with target_runtime.stream(compute_stream) if compute_stream is not None else nullcontext():
                     result = _handle_request_batch_inner(batch, True, requested_kv_batch_mode, proc_ids)
                     gpu_ms = sum(forward_measurements)
                     for req in batch:
@@ -2050,24 +2117,34 @@ class Decoding(ABC):
                             payload.update(forward_gpu_ms=gpu_ms,
                                 batch_start_delay_ms=req.get("_batch_start_delay_ms", 0.0))
                             payload.update(io_stall.fields())
-                    rows = [cost_features(req) for req in batch]
-                    with batch_cost_lock:
-                        batch_cost.observe(batch[0]["task_type"], rows,
-                            gpu_ms / 1000 if compute_stream is not None else time.perf_counter() - started)
+                            if specedge_inbox is not None:
+                                queued_ns = req.get("_diag_http_queue_mono_ns")
+                                if queued_ns is None:
+                                    queued_ns = round(req["worker_enqueue_monotonic"] * 1_000_000_000)
+                                payload["target_queue_wait_ms"] = max(0, launch_ns - queued_ns) / 1_000_000
+                                scheduler_metrics["demand_restore_stall_ms"] += io_stall.total_ms
+                    if specedge_inbox is None:
+                        rows = [cost_features(req) for req in batch]
+                        with batch_cost_lock:
+                            batch_cost.observe(batch[0]["task_type"], rows,
+                                gpu_ms / 1000 if compute_stream is not None else time.perf_counter() - started)
                 if not return_responses:
                     for req in batch:
                         payload = result.get(req["proc_id"])
                         if payload is not None:
                             if req["task_type"] == "verify":
-                                elapsed = max(0.0, time.monotonic() - req.get("server_enqueue_monotonic", started))
+                                enqueued = (req["worker_enqueue_monotonic"] if specedge_inbox is not None
+                                            else req.get("server_enqueue_monotonic", launched_at))
+                                elapsed = max(0.0, time.monotonic() - enqueued)
                                 service = float(payload.get("forward_gpu_ms", 0) if compute_stream is not None
                                                 else payload.get("verify_ms", 0)) / 1000.0
-                                payload.update(gamma_control.finish(req["proc_id"],
-                                    accepted=int(payload["accepted"]) - int(req["prefix_len"]),
-                                    proposed=int(req["gamma"]), request=req,
-                                    verify_s=service, queue_s=max(0, elapsed - service)))
+                                if gamma_control is not None:
+                                    payload.update(gamma_control.finish(req["proc_id"],
+                                        accepted=int(payload["accepted"]) - int(req["prefix_len"]),
+                                        proposed=int(req["gamma"]), request=req,
+                                        verify_s=service, queue_s=max(0, elapsed - service)))
+                                    scheduler_metrics["gamma_rounds"] = gamma_control.rounds
                                 payload["request_e2e_ms"] = elapsed * 1000.0
-                                scheduler_metrics["gamma_rounds"] = gamma_control.rounds
                             response_queues[req.get("response_key", req["proc_id"])].put(payload)
                 return result if return_responses else None
             finally:
@@ -2180,8 +2257,8 @@ class Decoding(ABC):
 
                 verify_compute_start = time.perf_counter()
                 gpu_start = gpu_end = None
-                if target_model.device.type == "cuda":
-                    gpu_start, gpu_end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                if is_accelerator(target_model.device):
+                    gpu_start, gpu_end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
                     gpu_start.record()
                 if kv_batch_mode == "varlen":
                     # Padding-free path: tail_only rows pass the received tail
@@ -2433,7 +2510,7 @@ class Decoding(ABC):
         # daemon worker performs the copies.  Execution re-derives
         # stale/load sets and refuses to touch active or reserved pids.
         prefetch_enabled = (
-            prefetch_requested
+            fastsd_prefetch
             and os.environ.get("FASTSD_DISABLE_TARGET_CACHE_OFFLOAD", "").lower()
             not in {"1", "true", "yes", "on"}
         )
@@ -2457,6 +2534,7 @@ class Decoding(ABC):
                 prefetch_reclaim["required_free"] = max(
                     prefetch_reclaim["required_free"], required_free)
 
+        prefetch_worker = None
         if use_h1_prefetch:
             h1_prefetch = H1Prefetcher(
                 residency=residency, manager=residency_manager, get_cache=_cache_get,
@@ -2465,7 +2543,7 @@ class Decoding(ABC):
                 tick=lambda: plan_sequence["tick"], reclaim=request_prefetch_reclaim,
                 thread_setup=_bind_target_device)
             prefetch_worker = prefetch_coordinator = h1_prefetch
-        else:
+        elif sched_mode == "fastsd":
             prefetch_worker = KVPrefetchWorker(
                 residency=residency,
                 get_cache=_cache_get,
@@ -2578,7 +2656,7 @@ class Decoding(ABC):
             if item.task_type == "prefill":
                 wait = max(0.0, time.monotonic() - item.request.get("server_enqueue_monotonic", time.monotonic()))
                 return (1.0 + wait) / max(1e-6, marginal * item.remaining_tokens / max(1, sl.draft_token_count))
-            profile = progress_profiles.get(item.proc_id, default_profile)
+            profile = gamma_control.profiles.get(item.proc_id, default_profile)
             final = sl.offset + sl.draft_token_count >= item.total_tokens
             return profile.slice_progress(item.accepted_so_far, sl.draft_token_count, final) / marginal
 
@@ -2886,6 +2964,11 @@ class Decoding(ABC):
             ready_at = getattr(plan, "ready_at", time.monotonic())
             DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in verify_batch+prefill_batch])
             reserve_admission_plan(plan)
+            dispatched_ns = time.monotonic_ns()
+            for item in item_by_id.values():
+                enqueued_ns = item.request.get("_diag_http_queue_mono_ns")
+                if enqueued_ns is not None and not hasattr(item, "target_queue_wait_ms"):
+                    item.target_queue_wait_ms = max(0, dispatched_ns - enqueued_ns) / 1_000_000
             plan_sequence["tick"] += 1
             tickets = {}
             if residency_manager.active:
@@ -3016,6 +3099,8 @@ class Decoding(ABC):
             for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                 response[metric] = getattr(item, metric + "_total", 0.0)
             response.update(item.io_stall.fields())
+            if hasattr(item, "target_queue_wait_ms"):
+                response["target_queue_wait_ms"] = item.target_queue_wait_ms
             response["request_e2e_ms"] = elapsed * 1000.0
             scheduler_metrics["gamma_rounds"] = gamma_control.rounds
             return response
@@ -3101,6 +3186,8 @@ class Decoding(ABC):
                     for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                         response[metric] = getattr(item, metric + "_total", 0.0)
                     response.update(item.io_stall.fields())
+                    if hasattr(item, "target_queue_wait_ms"):
+                        response["target_queue_wait_ms"] = item.target_queue_wait_ms
                     response_queues[item.response_key or item.proc_id].put(response)
                 else:
                     scheduler_metrics["partial_prefill"] += 1
@@ -3170,8 +3257,6 @@ class Decoding(ABC):
                             transfers.retire(ticket)
 
         # ---------------------- 主循环 -------------------------------
-        sched_mode = getattr(self.args, "server_sched_mode", "fastsd")
-        use_strict_fcfs = sched_mode in {"pipeline", "vanilla"}
 
         def tensorize_draft_output(req: dict) -> dict:
             draft_output = req.get("draft_output")
@@ -3355,6 +3440,22 @@ class Decoding(ABC):
         executor = None
         ingress_relay = None
         wake_event = threading.Event()
+        last_snapshot_at = 0.0
+        runtime_error = None
+
+        def snapshot_scheduler(status="running", *, force=False):
+            nonlocal last_snapshot_at
+            now = time.monotonic()
+            if force or now - last_snapshot_at >= 15.0:
+                last_snapshot_at = now
+                scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
+                scheduler_metrics["kv_residency"] = residency_manager.stats()
+                self.persist_target_metrics(status)
+
+        def maintain_scheduler():
+            flush_session_releases()
+            snapshot_scheduler()
+
         try:
             energy_campaign_started = self._start_energy_campaign(
                 energy_service,
@@ -3363,8 +3464,93 @@ class Decoding(ABC):
                     "scheduler_mode": getattr(self.args, "server_sched_mode", None),
                 },
             )
-            if use_strict_fcfs:
+            scheduler_metrics["campaign_start_monotonic_s"] = time.monotonic()
+            snapshot_scheduler(force=True)
+            ready_callback = getattr(self, "_service_ready_callback", None)
+            if ready_callback is not None:
+                ready_callback()
+            if specedge_inbox is not None:
+                effective = dict(method="specedge_sched", scheduler="dynamic_fifo", batch_wait_ms=0,
+                    implementation="fastsd_shared_backend", baseline_scope="server_scheduler_only",
+                    admission_limit="batch_size_only", effective_token_budget=None,
+                    prefill_protocol="fastsd_separate_rpc", phase_order="serial_prefill_then_batched_verify",
+                    draft_structure="single_chain", gamma_adaptation=False, gamma=self.args.gamma,
+                    batch_size=self.args.batch_size, kv_prefetch_requested=prefetch_requested,
+                    predictive_kv_prefetch=False, device=str(target_model.device), dtype=str(target_model.dtype),
+                    memory_adaptation="lru_demand" if residency_manager.enabled else "resident")
+                self.color_print(json.dumps(effective), 3)
+                scheduler_metrics.update(effective)
+                scheduler_metrics.update(prefetch_lookahead_rounds=0, prefetch_horizon_limit=0,
+                    admission_batches=0, admitted_requests=0, prefill_forwards=0, verify_forwards=0,
+                    verify_rows=0, query_tokens=0, demand_restore_stall_ms=0.0)
+
+                def reply_error(req, error):
+                    response_queues[req.get("response_key", req["proc_id"])].put({"error": error})
+
+                def admit(req):
+                    lifecycle.touch(req["proc_id"])
+                    req = canonicalize_ingress(req)
+                    if req and req["task_type"] == "verify" and req["proc_id"] not in kv_cache_manager._past_key_values:
+                        reply_error(req, "session has no target cache; prefill required")
+                        return None
+                    return req
+
+                def control(msg):
+                    if msg["control_type"] in {"session_release", "prefill_cancel"}:
+                        lifecycle.release(msg["proc_id"], msg.get("response_key"))
+                        flush_session_releases()
+                    elif msg["control_type"] != "prefill_timing":
+                        reply_error(msg, "unknown control message")
+
+                def execute(phase):
+                    if energy_service is not None:
+                        energy_service.enter_active()
+                    try:
+                        plan_sequence["tick"] += 1
+                        prepare_plan_boundary()
+                        handle_request_batch(phase)
+                        for req in phase:
+                            lifecycle.touch(req["proc_id"])
+                    finally:
+                        if energy_service is not None:
+                            energy_service.exit_active()
+
+                def sealed(batch_id, requests, reason, at):
+                    scheduler_metrics["admission_batches"] += 1
+                    scheduler_metrics["admitted_requests"] += len(requests)
+                    if DIAG.enabled:
+                        DIAG.emit("specedge_seal", batch_id=batch_id, reason=reason, at=at,
+                            requests=[{**diag_req(r), "response_key": r.get("response_key"),
+                                "worker_enqueue_seq": r["worker_enqueue_seq"],
+                                "worker_enqueue_monotonic": r["worker_enqueue_monotonic"],
+                                "queue_wait_ms": (at-r["worker_enqueue_monotonic"]) * 1000} for r in requests])
+
+                def phase_done(batch_id, phase, started, ended):
+                    kind = phase[0]["task_type"]
+                    tokens = sum(r["draft_output"].shape[1] - (0 if r.get("tail_only") else r["_cached_context"])
+                                 for r in phase)
+                    scheduler_metrics[kind + "_forwards"] += 1
+                    scheduler_metrics["query_tokens"] += tokens
+                    if kind == "verify":
+                        scheduler_metrics["verify_rows"] += len(phase)
+                    if DIAG.enabled:
+                        DIAG.emit("specedge_phase", batch_id=batch_id, phase=kind, query_tokens=tokens,
+                            enqueue_seq=[r["worker_enqueue_seq"] for r in phase], started=started, ended=ended)
+
+                def maintain_specedge():
+                    flush_session_releases()
+                    snapshot_scheduler()
+
+                snapshot_scheduler(force=True)
+                ingress_relay = IngressRelay(request_queue, wake_event, destination=specedge_inbox)
+                ingress_relay.start()
+                run_dynamic_fifo(specedge_inbox, self.args.batch_size, admit=admit, execute=execute,
+                    reserve=residency.reserve, release=residency.release, reject=reply_error,
+                    control=control, maintenance=maintain_specedge, sealed=sealed, phase_done=phase_done)
+                return
+            if sched_mode in {"pipeline", "vanilla"}:
                 while True:
+                    snapshot_scheduler()
                     try:
                         req = request_queue.get(timeout=0.01)
                         if req is None:
@@ -3439,10 +3625,15 @@ class Decoding(ABC):
                 metrics=scheduler_metrics,
                 terminate_unrunnable=terminate_pending_work,
                 wake_event=wake_event,
-                maintenance=flush_session_releases,
+                maintenance=maintain_scheduler,
             )
             runtime.run()
+        except BaseException as error:
+            runtime_error = error
+            raise
         finally:
+            scheduler_metrics["campaign_end_monotonic_s"] = time.monotonic()
+            snapshot_scheduler("draining", force=True)
             # Stop worker threads before declaring cleanup complete.  A model
             # forward and a cache copy are not interruptible, so wait for the
             # actual call to return rather than releasing its cache leases
@@ -3452,8 +3643,9 @@ class Decoding(ABC):
             if executor is not None:
                 executor.stop()
                 executor.join()
-            prefetch_worker.stop()
-            prefetch_worker.join()
+            if prefetch_worker is not None:
+                prefetch_worker.stop()
+                prefetch_worker.join()
             if ingress_relay is not None:
                 ingress_relay.close()
             for pid in list(lifecycle.last_seen):
@@ -3481,6 +3673,9 @@ class Decoding(ABC):
                 transfers.metrics["kv_transfer_prefetch_avg_s"] = (
                     float(scheduler_metrics.get("prefetch_copy_ms", 0.0) or 0.0) / copies / 1000
                     if copies else 0.0)
+            if specedge_inbox is not None:
+                scheduler_metrics["prefetch_bytes"] = transfers.metrics["speculative_submitted_bytes"]
+                scheduler_metrics["demand_restore_bytes"] = transfers.metrics["h2d_bytes"]
             scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
             scheduler_metrics["prefetch_bytes_by_horizon"] = dict(transfers.metrics["prefetch_bytes_by_horizon"])
             scheduler_metrics["kv_residency"] = residency_manager.stats()
@@ -3493,7 +3688,7 @@ class Decoding(ABC):
             scheduler_metrics["prefetch_ready"] = scheduler_metrics.get("prefetch_ready_hit", 0)
             scheduler_metrics["prefetch_candidates"] = scheduler_metrics.get("prefetch_candidates", 0)
             scheduler_metrics["kv_overlap_controller"] = transfers.controller_status()
-            scheduler_metrics["kv_prefetch_effective_mode"] = transfers.mode
+            scheduler_metrics["kv_prefetch_effective_mode"] = ("disabled" if specedge_inbox is not None else transfers.mode)
             actual_plans = scheduler_metrics["actual_plans"]
             ready = scheduler_metrics["prefetch_ready_hit"]
             scheduler_metrics["ready_per_actual_plan"] = ready / actual_plans if actual_plans else None
@@ -3535,13 +3730,14 @@ class Decoding(ABC):
             scheduler_metrics["target_tp"] = {
                 "size": tp_size,
                 "gpus": tp_gpus,
-                "max_memory": memory_snapshot(tp_gpus),
+                "max_memory": memory_snapshot(tp_gpus, device=target_model.device),
                 "nccl_peak_bytes": None,
                 "collective_strategy": "transformers_tp_plan_auto" if tp_size > 1 else "single_gpu",
                 "partitioned_components": ["q_proj", "k_proj", "v_proj", "mlp", "kv_heads"] if tp_size > 1 else [],
                 "layer_collective": "all_reduce" if tp_size > 1 else None,
                 "embedding_lm_head": "native_tp_plan" if tp_size > 1 else "single_gpu",
             }
+            self.persist_target_metrics("draining")
             self._stop_energy_campaign(
                 energy_service,
                 energy_campaign_started,
@@ -3553,19 +3749,7 @@ class Decoding(ABC):
             if energy_service is not None:
                 energy_service.shutdown()
 
-            # Preserve scheduler evidence for the experiment report.  GPU
-            # runs may terminate through the worker's normal shutdown path,
-            # so best-effort persistence belongs in ``finally``.
-            self.last_generation_metrics["fastsd_scheduler"] = dict(scheduler_metrics)
-            metrics_dir = getattr(self.args, "exp_name", None)
-            if metrics_dir:
-                try:
-                    os.makedirs(metrics_dir, exist_ok=True)
-                    metrics_path = os.path.join(metrics_dir, "scheduler_metrics.json")
-                    with open(metrics_path, "w", encoding="utf-8") as metrics_file:
-                        json.dump(self.last_generation_metrics, metrics_file, indent=2, default=str)
-                except Exception as exc:  # pragma: no cover - diagnostics only
-                    self.color_print(f"[FASTSD] failed to persist scheduler metrics: {exc}", 2)
+            self.persist_target_metrics("complete" if runtime_error is None else "partial", error=runtime_error)
 
 
     @torch.no_grad()

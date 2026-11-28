@@ -51,8 +51,9 @@ python scripts/run_tests.py
 
 `doctor` 在 Windows 上会给出运行时警告，但只要官方源码、固定提交和六份配置正确，
 本地集成检查应通过。统一入口在 FastSD 的 Python 3.10 环境中会跳过官方源码编译，
-因为官方源码使用 Python 3.14 语法；GitHub CI 使用
-`python scripts/run_tests.py --strict-official` 在 Python 3.14 下执行严格检查。
+因为官方源码使用 Python 3.14 语法。GitHub CI 用 Linux 跑调度回归，并在 Python 3.14 下运行官方源码检查。
+通过 `python scripts/run_tests.py --strict-official --test-python <FastSD环境的Python路径>`
+指定装有 CPU 测试依赖的独立解释器。`--test-pattern` 可重复指定 CPU 测试范围，默认发现所有测试。
 `doctor --strict-runtime` 用于完整 Linux GPU 运行环境，会把缺少的运行时条件视为失败。
 
 ## 获取子模块

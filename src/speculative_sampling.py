@@ -197,7 +197,32 @@ def validate_candidate_support(
 
 
 def _random_uniform(device: torch.device, generator: torch.Generator | None) -> torch.Tensor:
+    if device.type == "npu" and generator is not None and generator.device.type == "cpu":
+        device = generator.device
     return torch.rand((), device=device, generator=generator)
+
+
+def sample_with_generator(probs, num_samples=1, generator=None):
+    device = probs.device
+    if device.type == "npu" and generator is not None and generator.device.type == "cpu":
+        probs = probs.cpu()
+    return torch.multinomial(probs, num_samples, generator=generator).to(device)
+
+
+def seeded_sampling_device(device):
+    if str(device).split(":", 1)[0] != "npu":
+        return device
+    try:
+        generator = torch.Generator(device=device).manual_seed(0)
+        torch.rand((), device=device, generator=generator)
+        sample_with_generator(torch.ones(2, device=device), generator=generator)
+        return device
+    except (RuntimeError, TypeError, NotImplementedError) as exc:
+        from .runtime import is_device_oom
+
+        if is_device_oom(exc, device):
+            raise
+        return torch.device("cpu")
 
 
 def rejection_sample(
@@ -270,7 +295,7 @@ def rejection_sample(
         if not torch.isfinite(residual_mass) or float(residual_mass.item()) <= 0.0:
             raise ValueError("rejection residual distribution has zero probability mass")
         residual = residual / residual_mass
-        token_out = torch.multinomial(residual, 1, generator=generator)
+        token_out = sample_with_generator(residual, generator=generator)
         return index, token_out.reshape(1)
 
     if not sample_correction:
@@ -280,7 +305,7 @@ def rejection_sample(
         # provisional correction would consume a random number and insert a
         # token that is immediately discarded.
         return gamma, None
-    token_out = torch.multinomial(target_prob_rows[gamma], 1, generator=generator)
+    token_out = sample_with_generator(target_prob_rows[gamma], generator=generator)
     return gamma, token_out.reshape(1)
 
 

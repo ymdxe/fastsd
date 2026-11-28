@@ -23,6 +23,7 @@ from src.common_metrics import io_stall_fields
 from src.util import parse_arguments
 from src.request_validation import canonicalize_request
 from src.idempotency import IdempotencyCache, IdempotencyConflict
+from src.run_artifacts import replace_json
 import uvicorn
 import time
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
@@ -334,6 +335,7 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
     Worker 进程入口（必须是模块级函数，便于 spawn 模式 pickle）。
     """
     mode = os.environ.get("FASTSD_TARGET_MODE", "speculative").lower()
+    worker = None
     try:
         # The controller owns worker shutdown through the queue sentinel.  A
         # terminal SIGINT delivered to the parent must not make the AR child
@@ -344,6 +346,9 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
         lifecycle_dir = getattr(args, "exp_name", None)
         if lifecycle_dir:
             os.makedirs(lifecycle_dir, exist_ok=True)
+            replace_json(os.path.join(lifecycle_dir, "scheduler_metrics.json"), {
+                "fastsd_scheduler": {"metrics_status": "starting", "target_mode": mode},
+            })
             with open(os.path.join(lifecycle_dir, "worker_lifecycle.jsonl"), "a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"event": "worker_start", "time_epoch_s": time.time(),
                                          "pid": os.getpid(), "mode": mode}) + "\n")
@@ -359,9 +364,16 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
         else:
             worker.run_target_process_batching(worker.tokenizer, req_q, response_queues)
     except BaseException as exc:
+        if worker is not None:
+            worker.persist_target_metrics("partial", error=exc)
         lifecycle_dir = getattr(args, "exp_name", None)
         if lifecycle_dir:
             try:
+                if worker is None:
+                    replace_json(os.path.join(lifecycle_dir, "scheduler_metrics.json"), {
+                        "fastsd_scheduler": {"metrics_status": "partial", "target_mode": mode,
+                                             "worker_error": f"{type(exc).__name__}: {exc}"},
+                    })
                 os.makedirs(lifecycle_dir, exist_ok=True)
                 with open(os.path.join(lifecycle_dir, "worker_lifecycle.jsonl"), "a", encoding="utf-8") as stream:
                     stream.write(json.dumps({"event": "worker_error", "time_epoch_s": time.time(),
@@ -787,7 +799,7 @@ async def prefill(req: PrefillRequest) -> dict:
         out = {"session_id": req_id, "status": resp["status"]}
     else:
         out = {"session_id": req_id, "status": "prefill_ok"}
-    for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
+    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "target_queue_wait_ms"):
         if metric in resp:
             out[metric] = float(resp[metric])
     out.update(io_stall_fields(resp, allow_unmarked=True))
@@ -1020,7 +1032,7 @@ async def verify(req: VerifyRequest) -> dict:
         out["verify_ms"] = float(resp["verify_ms"])
     if resp.get("verify_gpu_ms") is not None:
         out["verify_gpu_ms"] = float(resp["verify_gpu_ms"])
-    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "expected_progress"):
+    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "expected_progress", "target_queue_wait_ms"):
         if metric in resp:
             out[metric] = float(resp[metric])
     out.update(io_stall_fields(resp, allow_unmarked=True))
