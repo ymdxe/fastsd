@@ -8,6 +8,7 @@ import math
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
 import weakref
 import torch
+from .runtime import accelerator_runtime, is_accelerator, is_pinned_for, pinned_buffer_like
 from .cache_views import dynamic_cache_from_views
 from .cache_protocol import CacheSnapshot, CacheLease, KVTransferTicket
 
@@ -257,7 +258,8 @@ class _Lease:
 
 
 class PinnedBufferPool:
-    def __init__(self, max_bytes=128 * 1024 ** 2):
+    def __init__(self, max_bytes=128 * 1024 ** 2, *, device="cuda"):
+        self.device = device
         self.max_bytes = int(max_bytes)
         self.free, self.pending = defaultdict(list), []
         self.bytes, self.closed = 0, False
@@ -290,7 +292,7 @@ class PinnedBufferPool:
                     self.free.pop(self._key(like), None)
                 self.bytes -= tensor.numel() * tensor.element_size()
                 return tensor
-        return torch.empty_like(like, device="cpu", pin_memory=True) if allocate else None
+        return pinned_buffer_like(like, self.device) if allocate else None
 
     def release(self, lease, *, collect=True):
         with self.lock:
@@ -335,13 +337,14 @@ class CacheTransferManager:
                     rate_bytes_per_second, idle_rate_bytes_per_second))
                 or event_pool_size < 2):
             raise ValueError("invalid KV transfer budget")
+        self.runtime = accelerator_runtime(device)
         self.device = torch.device(device)
-        self.enabled = bool(enabled and self.device.type == "cuda")
+        self.enabled = bool(enabled and self.runtime is not None)
         self.mode = self.requested_mode = mode
         self.prefetch_limit, self.chunk_bytes = int(prefetch_bytes), int(chunk_bytes)
         self.speculative_chunk_bytes = int(speculative_chunk_bytes)
         self.headroom_bytes = int(headroom_bytes)
-        self.pool = PinnedBufferPool(pinned_pool_bytes)
+        self.pool = PinnedBufferPool(pinned_pool_bytes, device=self.device)
         self.lock = threading.RLock()  # metadata only, never allocation/copy/wait
         self.collect_lock = threading.RLock()
         self.gate = threading.Condition(threading.RLock())
@@ -391,7 +394,7 @@ class CacheTransferManager:
         attribute = "_" + name
         stream = getattr(self, attribute)
         if stream is None and self.enabled:
-            stream = torch.cuda.Stream(device=self.device)
+            stream = self.runtime.Stream(device=self.device)
             setattr(self, attribute, stream)
         return stream
 
@@ -414,14 +417,14 @@ class CacheTransferManager:
         with self.gate:
             if self.executing or self.admitted or self.submitting:
                 raise RuntimeError("prefetch pool warmup requires an idle executor")
-            free, _ = torch.cuda.mem_get_info(self.device)
+            free, _ = self.runtime.mem_get_info(self.device)
             capacity = min(self.prefetch_limit, max(0, free - self.headroom_bytes))
             if capacity <= 0:
                 self.metrics["prefetch_pool_unavailable"] += 1
                 return
-            with torch.cuda.stream(self.prefetch_stream):
+            with self.runtime.stream(self.prefetch_stream):
                 gpu = torch.empty(capacity, dtype=torch.uint8, device=self.device)
-                events = [torch.cuda.Event(enable_timing=self.timeline is not None)
+                events = [self.runtime.Event(enable_timing=self.timeline is not None)
                           for _ in range(self.event_pool_size)]
                 for event in events:
                     event.record(self.prefetch_stream)
@@ -526,10 +529,10 @@ class CacheTransferManager:
     @staticmethod
     def mark_computed(cache, *, producer_stream):
         legacy = cache.to_legacy_cache()
-        if legacy and legacy[0][0].is_cuda:
+        if legacy and is_accelerator(legacy[0][0].device):
             if producer_stream is None:
                 raise ValueError("CUDA KV requires its actual producer stream")
-            event = torch.cuda.Event()
+            event = accelerator_runtime(legacy[0][0].device).Event()
             event.record(producer_stream)
             cache._fastsd_ready_event = event
             return event
@@ -540,7 +543,7 @@ class CacheTransferManager:
         event = getattr(cache, "_fastsd_ready_event", None)
         if event is None:
             return
-        if torch.device(device).type == "cuda":
+        if is_accelerator(device):
             if compute_stream is None:
                 raise ValueError("consumer must specify compute_stream")
             compute_stream.wait_event(event)
@@ -598,7 +601,7 @@ class CacheTransferManager:
     def end_execution(self, *, compute_stream):
         event = None
         if compute_stream is not None:
-            event = torch.cuda.Event()
+            event = self.runtime.Event()
             event.record(compute_stream)
         with self.gate:
             self.last_compute = event
@@ -665,7 +668,7 @@ class CacheTransferManager:
                                   bytes_reserved=size,
                                   prepared_at=time.perf_counter(),
                                   producer_ready=getattr(cache, "_fastsd_ready_event", None),
-                                  direction="h2d" if device.type == "cuda" else "d2h")
+                                  direction="h2d" if is_accelerator(device) else "d2h")
         ticket._source_ranges = self._storage_ranges(cache)
         ticket._source_storage_leases = []
         with self.lock:
@@ -682,7 +685,7 @@ class CacheTransferManager:
             return ticket
         speculative = purpose == "prefetch"
         sources = [source for layer in legacy for source in layer]
-        if speculative and any(not source.is_pinned() for source in sources):
+        if speculative and any(not is_pinned_for(source, self.device) for source in sources):
             # A check for GPU idleness cannot serialize a subsequent CPU copy
             # with admission. Pageable sources therefore use normal demand;
             # offloaded production KV is already pinned for asynchronous H2D.
@@ -703,7 +706,7 @@ class CacheTransferManager:
                 ticket.destination_cache = dynamic_cache_from_views(copied)
                 ticket.copy_state = "ready"
             else:
-                if legacy[0][0].is_cuda and ticket.producer_ready is None:
+                if is_accelerator(legacy[0][0].device) and ticket.producer_ready is None:
                     raise ValueError("GPU KV must be marked by its producer before transfer")
                 gpu_targets = None
                 if speculative:
@@ -728,7 +731,7 @@ class CacheTransferManager:
                         else:
                             if speculative:
                                 target = gpu_targets[tensor_index]
-                            elif not source.is_pinned():
+                            elif not is_pinned_for(source, self.device):
                                 if ticket.producer_ready is not None:
                                     ticket.producer_ready.synchronize()
                                 staged = self.pool.acquire(source)
@@ -736,7 +739,7 @@ class CacheTransferManager:
                                 pinned.append(staged)
                                 source = staged
                             if not speculative:
-                                with torch.cuda.stream(self.h2d_stream):
+                                with self.runtime.stream(self.h2d_stream):
                                     target = torch.empty_like(source, device=device)
                         pair.append(target)
                         tensor_index += 1
@@ -829,13 +832,13 @@ class CacheTransferManager:
                     ticket._pooled_events.extend(e for e in (event, trace_start) if e is not None)
             if ticket.copy_started_at is None:
                 ticket.copy_started_at = time.perf_counter()
-            with torch.cuda.stream(stream):
+            with self.runtime.stream(stream):
                 dependency = ticket.last_copy or ticket.producer_ready
                 if dependency is not None:
                     stream.wait_event(dependency)
                 if self.timeline is not None:
                     if trace_start is None:
-                        trace_start = torch.cuda.Event(enable_timing=True)
+                        trace_start = self.runtime.Event(enable_timing=True)
                     trace_start.record(stream)
                 limit = len(ticket.chunks)
                 if not all_chunks:
@@ -853,9 +856,9 @@ class CacheTransferManager:
                 for index in range(ticket.next_chunk, limit):
                     source, target = ticket.chunks[index]
                     target.copy_(source, non_blocking=True)
-                    if source.is_cuda:
+                    if is_accelerator(source.device):
                         source.record_stream(stream)
-                    if target.is_cuda:
+                    if is_accelerator(target.device):
                         target.record_stream(stream)
                     size = source.numel() * source.element_size()
                     ticket.submitted_bytes += size
@@ -871,7 +874,7 @@ class CacheTransferManager:
                         counts[key] = counts.get(key, 0) + size
                 ticket.next_chunk = limit
                 if event is None:
-                    event = torch.cuda.Event(enable_timing=self.timeline is not None)
+                    event = self.runtime.Event(enable_timing=self.timeline is not None)
                 event.record(stream)
                 if self.timeline is not None:
                     if DIAG.enabled:
@@ -944,12 +947,12 @@ class CacheTransferManager:
             for storage in lease._storage_leases:
                 storage.owners.add(("consumer", id(lease)))
         copy_pending = ticket.copy_done is not None and not (prefetch and ticket.ready())
-        if self.device.type == "cuda" and compute_stream is not None and ticket.direction == "h2d":
+        if self.runtime is not None and compute_stream is not None and ticket.direction == "h2d":
             if ticket.bytes_reserved and needs_host_submission:
                 lease.host_setup_ms = (time.perf_counter() - started) * 1000.0
             if copy_pending:
-                lease.wait_start = torch.cuda.Event(enable_timing=True)
-                lease.wait_end = torch.cuda.Event(enable_timing=True)
+                lease.wait_start = self.runtime.Event(enable_timing=True)
+                lease.wait_end = self.runtime.Event(enable_timing=True)
                 lease.wait_start.record(compute_stream)
                 compute_stream.wait_event(ticket.copy_done)
                 lease.wait_end.record(compute_stream)
@@ -966,7 +969,7 @@ class CacheTransferManager:
     def release_consumer(self, lease, *, compute_stream):
         event = None
         if compute_stream is not None:
-            event = torch.cuda.Event()
+            event = self.runtime.Event()
             event.record(compute_stream)
             lease.ticket.consumer_done = event
         with self.lock:
@@ -1164,8 +1167,8 @@ class CacheTransferManager:
         if device.type == "cpu":
             return self.submit_d2h(cache).destination_cache
         ticket = self.submit_h2d(cache)
-        if compute_stream is None and device.type == "cuda":
-            compute_stream = torch.cuda.current_stream(device)
+        if compute_stream is None and is_accelerator(device):
+            compute_stream = self.runtime.current_stream(device)
         return self.bind_to_consumer(ticket, compute_stream=compute_stream).cache
 
     def close(self):

@@ -75,7 +75,7 @@ class SlotView:
 
     def __getitem__(self, key):
         layers, client, *dimensions = key
-        return self.slots.slot(int(client))[self.component, layers, *dimensions]
+        return self.slots.slot(int(client))[(self.component, layers, *dimensions)]
 
 
 class BatchResponses:

@@ -9,6 +9,9 @@ from pathlib import Path
 
 dataset_file = os.environ.get("FASTSD_EVAL_DATASET_FILE")
 if dataset_file and os.environ.get("FASTSD_EVAL_ROLE") == "server":
+    from python_compat import load_official_compat
+
+    load_official_compat(Path(__file__).resolve().parents[1] / "official" / "src")
     import util as _official_util
 
     _original_load_dataset = _official_util.load_dataset

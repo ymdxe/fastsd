@@ -1,13 +1,13 @@
-"""Small runtime adapters shared by CPU and CUDA evaluation paths.
+"""Small runtime adapters shared by CPU, CUDA and NPU evaluation paths.
 
 The project has several entry points that load the same draft model.  Keeping
-device, dtype, synchronization, and thread policy here prevents a CPU path
-from accidentally inheriting CUDA-only assumptions from the original
-benchmark scripts.
+device, dtype, synchronization, and thread policy here keeps accelerator
+selection consistent across model, executor and KV transfer workers.
 """
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import Any
 
@@ -28,6 +28,75 @@ def is_cpu_device(device: Any) -> bool:
     """Return whether *device* names a CPU device."""
 
     return str(device).split(":", 1)[0].lower() == "cpu"
+
+
+def device_type(device: Any) -> str:
+    return str(device).split(":", 1)[0].lower()
+
+
+def is_accelerator(device: Any) -> bool:
+    return device_type(device) in {"cuda", "npu"}
+
+
+def accelerator_runtime(device: Any):
+    backend = device_type(device)
+    if backend == "npu":
+        importlib.import_module("torch_npu")
+        return torch.npu
+    if backend == "cuda":
+        return torch.cuda
+    return None
+
+
+def is_device_oom(error: BaseException, device: Any) -> bool:
+    runtime = accelerator_runtime(device)
+    if isinstance(error, getattr(runtime, "OutOfMemoryError", ())) or isinstance(
+            error, getattr(torch, "OutOfMemoryError", ())):
+        return True
+    return device_type(device) == "npu" and isinstance(error, RuntimeError) and any(
+        marker in str(error).lower()
+        for marker in ("out of memory", "acl_error_rt_memory_allocation")
+    )
+
+
+def is_pinned_for(tensor, device: Any) -> bool:
+    if device_type(device) == "npu":
+        return tensor.is_pinned(device="npu")
+    return tensor.is_pinned()
+
+
+def pinned_buffer_like(tensor, device: Any):
+    if device_type(device) == "npu":
+        return torch.empty_like(tensor, device="cpu").pin_memory(device="npu")
+    return torch.empty_like(tensor, device="cpu", pin_memory=True)
+
+
+def check_npu_kv_transport(device):
+    runtime = accelerator_runtime(device)
+    copy_stream = runtime.Stream(device=device)
+    compute_stream = runtime.Stream(device=device)
+    try:
+        with runtime.stream(copy_stream):
+            source = torch.ones(16, device=device)
+            host = pinned_buffer_like(source, device)
+            if not is_pinned_for(host, device):
+                raise RuntimeError("KV backing tensor is not pinned for NPU")
+            start = runtime.Event(enable_timing=True)
+            done = runtime.Event(enable_timing=True)
+            start.record(copy_stream)
+            host.copy_(source, non_blocking=True)
+            restored = torch.empty_like(source)
+            restored.copy_(host, non_blocking=True)
+            done.record(copy_stream)
+        with runtime.stream(compute_stream):
+            compute_stream.wait_event(done)
+            restored.record_stream(compute_stream)
+            value = restored.sum().item()
+        if value != 16 or not done.query() or start.elapsed_time(done) < 0:
+            raise RuntimeError("NPU KV transfer probe failed value, fence or timing check")
+    finally:
+        compute_stream.synchronize()
+        copy_stream.synchronize()
 
 
 def resolve_dtype(dtype: str | torch.dtype | None, device: Any) -> torch.dtype:
@@ -84,13 +153,9 @@ def configure_torch_threads(num_threads: int | None) -> int | None:
 
 
 def synchronize(device: Any) -> None:
-    """Synchronize CUDA work when applicable; CPU execution is a no-op."""
-
-    if is_cpu_device(device):
-        return
-    if not torch.cuda.is_available():
-        return
-    torch.cuda.synchronize(device)
+    runtime = accelerator_runtime(device)
+    if runtime is not None and (device_type(device) == "npu" or runtime.is_available()):
+        runtime.synchronize(device)
 
 
 def thread_environment(num_threads: int) -> dict[str, str]:
@@ -116,6 +181,7 @@ def describe_runtime(device: Any, dtype: str | torch.dtype | None, threads: int 
         "dtype": str(resolved).removeprefix("torch."),
         "requested_dtype": "auto" if dtype is None else str(dtype),
         "threads": int(threads) if threads is not None else None,
-        "cuda_synchronize": not is_cpu_device(device),
+        "cuda_synchronize": device_type(device) == "cuda",
+        "accelerator_synchronize": is_accelerator(device),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
     }

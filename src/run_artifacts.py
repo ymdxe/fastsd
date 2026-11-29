@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -37,6 +38,21 @@ def write_text_once(path: str | Path, content: str, *, encoding: str = "utf-8") 
 def write_json_once(path: str | Path, payload: Any) -> Path:
     content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     return write_text_once(path, content)
+
+
+def replace_json(path: str | Path, payload: Any) -> None:
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent,
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, indent=2, default=str)
+        temporary.replace(output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def copy_file_once(source: str | Path, destination: str | Path) -> Path:

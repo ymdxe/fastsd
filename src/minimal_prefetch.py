@@ -47,40 +47,44 @@ class CudaH1Copy:
     def __init__(self, device):
         import torch
         from .cache_views import dynamic_cache_from_views
+        from .runtime import accelerator_runtime
+
         self.torch = torch
+        self.runtime = accelerator_runtime(device)
         self.make_cache = dynamic_cache_from_views
         self.device = torch.device(device)
         self.stream = None
 
     def _stream(self):
         if self.stream is None:
-            self.stream = self.torch.cuda.Stream(device=self.device)
+            self.stream = self.runtime.Stream(device=self.device)
         return self.stream
 
     def free_bytes(self):
-        return self.torch.cuda.mem_get_info(self.device)[0]
+        return self.runtime.mem_get_info(self.device)[0]
 
     @staticmethod
     def source_ready(cache):
         event = getattr(cache, "_fastsd_ready_event", None)
         return event is None or event.query()
 
-    @staticmethod
-    def describe(cache):
+    def describe(self, cache):
+        from .runtime import is_pinned_for
+
         tensors = [tensor for pair in cache.to_legacy_cache() for tensor in pair]
-        if not tensors or any(t.device.type != "cpu" or not t.is_pinned() for t in tensors):
+        if not tensors or any(t.device.type != "cpu" or not is_pinned_for(t, self.device) for t in tensors):
             return 0
         return sum(t.numel() * t.element_size() for t in tensors)
 
     def allocate(self, pid, snapshot, nbytes, prepared_at):
         torch = self.torch
         # No buffers/events are allocated after submit() starts the copy.
-        with torch.cuda.stream(self._stream()):
+        with self.runtime.stream(self._stream()):
             pairs = [tuple(torch.empty_like(t, device=self.device) for t in pair)
                      for pair in snapshot.cache.to_legacy_cache()]
             destination = self.make_cache(pairs)
-            start = torch.cuda.Event(enable_timing=True)
-            done = torch.cuda.Event(enable_timing=True)
+            start = self.runtime.Event(enable_timing=True)
+            done = self.runtime.Event(enable_timing=True)
             # PyTorch creates CUDA events lazily: materialize both before DMA
             # so recording the completion fence needs no new event allocation.
             start.record(self.stream)
@@ -88,7 +92,7 @@ class CudaH1Copy:
         return H1Ticket(pid, snapshot, destination, done, start, nbytes, prepared_at)
 
     def submit(self, ticket):
-        with self.torch.cuda.stream(self._stream()):
+        with self.runtime.stream(self._stream()):
             ticket.copy_start.record(self.stream)
             ticket.submitted = True
             try:
@@ -134,7 +138,9 @@ class CudaH1Copy:
         ticket.copy_done.synchronize()  # shutdown only
 
     def is_oom(self, error):
-        return isinstance(error, self.torch.cuda.OutOfMemoryError)
+        from .runtime import is_device_oom
+
+        return is_device_oom(error, self.device)
 
 
 class H1Prefetcher:

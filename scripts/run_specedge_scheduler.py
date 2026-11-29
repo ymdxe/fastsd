@@ -26,11 +26,16 @@ def main():
     p.add_argument('--bind', default='127.0.0.1')
     p.add_argument('--port', type=int, default=8001)
     p.add_argument('--gamma', type=int, choices=[4, 8])
-    p.add_argument('--clients', type=int)
+    p.add_argument('--instances', '--clients', type=int, dest='instances')
     p.add_argument('--kv-budget-mb', type=int)
+    p.add_argument('--target-device', help='override target_device in the shared config')
     p.add_argument('--print-only', action='store_true')
     a = p.parse_args()
     opts = json.loads(a.config.read_text(encoding='utf-8'))
+    if 'instances' in opts:
+        if 'num_drafts' in opts and opts['num_drafts'] != opts['instances']:
+            p.error('instances and num_drafts disagree')
+        opts['num_drafts'] = opts.pop('instances')
     baseline = a.method == 'specedge_sched'
     full = a.method == 'fastsd_full'
     directory = a.run_dir.resolve()/a.method/a.role
@@ -41,11 +46,17 @@ def main():
         p.error('supply canonical JSONL containing sample_id and prompt for every request')
     if len({r['sample_id'] for r in rows}) != len(rows):
         p.error('sample_id values must be unique')
-    for key, override in [('gamma', a.gamma), ('num_drafts', a.clients), ('kv_residency_budget_mb', a.kv_budget_mb)]:
+    for key, override in [('gamma', a.gamma), ('num_drafts', a.instances), ('kv_residency_budget_mb', a.kv_budget_mb)]:
         if override is not None:
             opts[key] = override
+    if a.target_device is not None:
+        opts['target_device'] = a.target_device
+    elif opts.get('target_device', 'cuda:0') == 'cuda:0':
+        opts['target_device'] = os.environ.get('FASTSD_TARGET_DEVICE', 'cuda:0')
     if opts['gamma'] not in (4, 8) or opts['num_drafts'] < 1:
         p.error('comparison requires gamma 4 or 8 and a positive client count')
+    if opts['kv_residency_budget_mb'] < 0:
+        p.error('KV budget must be nonnegative')
     if opts['kv_residency_budget_mb'] > 0 and opts['kv_residency_activation'] == 'bypass':
         p.error('positive KV budgets require lazy or eager activation')
     opts.update(target_model=str(a.target_model.resolve()), draft_model=str(a.draft_model.resolve()),
@@ -64,8 +75,11 @@ def main():
         else:
             command.extend(['--' + key, str(value)])
     env = dict(os.environ, CLOUD_SERVICE_HOST=a.bind, CLOUD_SERVICE_PORT=str(a.port),
-               FASTSD_TARGET_MODE='speculative', FASTSD_COMPARISON_METHOD=a.method)
-    print(json.dumps({'argv': command, 'bind': a.bind, 'port': a.port, 'method': a.method}, indent=2), flush=True)
+               FASTSD_TARGET_MODE='speculative', FASTSD_COMPARISON_METHOD=a.method,
+               FASTSD_TARGET_DEVICE=opts['target_device'])
+    print(json.dumps({'argv': command, 'bind': a.bind, 'port': a.port, 'method': a.method,
+        'workload_sha256': opts['workload_hash'], 'expected_requests': len(rows),
+        'instances': opts['num_drafts']}, indent=2), flush=True)
     if a.print_only:
         return 0
     import torch
@@ -75,9 +89,10 @@ def main():
         official_reference_commit=REFERENCE, draft_structure='single_chain', gamma_adaptation=False,
         prefill_protocol='fastsd_separate_rpc', predictive_kv_prefetch=full and opts['kv_residency_budget_mb'] > 0,
         effective_token_budget=None if baseline else opts['token_budget'], tokenizer=opts['draft_model'],
-        expected_requests=len(rows), effective_options=opts, argv=command, bind=a.bind, port=a.port,
+        expected_requests=len(rows), instances=opts['num_drafts'], effective_options=opts, argv=command, bind=a.bind, port=a.port,
         host=platform.node(), cpu=platform.processor(), torch_version=torch.__version__,
-        devices=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
+        requested_compute_device=opts['target_device'] if a.role == 'cloud' else (
+            'cpu' if opts.get('edge_use_cpu') else opts.get('draft_device', 'cuda:1')),
         diagnostics_dir=env.get('FASTSD_DIAGNOSTIC_DIR'), workload_sha256=opts['workload_hash'],
         arrival_seed=opts['arrival_seed'])
     if baseline:

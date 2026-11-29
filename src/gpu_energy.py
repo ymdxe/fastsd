@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import re
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -12,6 +14,21 @@ class GpuEnergySample:
     power_w: float | None = None
     counter_mj: int | None = None
     counter_unsupported: bool = False
+
+
+def read_npu_metric(card, chip, kind, *, binary="npu-smi", timeout_s=3.0):
+    labels = {"power": r"(?:board\s+|npu\s+real-time\s+)?power(?:\s+usage)?(?:\s*\(w\))?",
+              "usages": r"ai\s*core\s+usage(?:\s+rate)?(?:\s*\(%\))?"}
+    output = subprocess.run([binary, "info", "-t", kind, "-i", str(card), "-c", str(chip)],
+                            capture_output=True, text=True, check=True, timeout=timeout_s)
+    values = re.findall(rf"^\s*{labels[kind]}\s*:\s*(\d+(?:\.\d+)?)\s*(?:[w%])?\s*$",
+                        output.stdout, re.IGNORECASE | re.MULTILINE)
+    if len(values) != 1:
+        raise ValueError(f"npu-smi {kind} on card {card} chip {chip}: expected one reading, got {len(values)}")
+    value = float(values[0])
+    if not math.isfinite(value) or kind == "usages" and value > 100:
+        raise ValueError(f"invalid NPU {kind} reading: {value}")
+    return value
 
 
 class NvidiaPowerReader:

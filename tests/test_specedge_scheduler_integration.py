@@ -1,7 +1,10 @@
 """Run the production target with a seeded in-memory Llama, no weights download."""
 from collections import defaultdict
 from contextlib import ExitStack
+import json
+from pathlib import Path
 import queue
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +17,37 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from cloud.cloud_service import CloudTargetWorker
 from src import engine
 from src.util import parse_arguments
+
+
+class LauncherIntegration(unittest.TestCase):
+    def test_shared_plan_preserves_workload_sampling_and_instance_count(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            run_dir = Path(temp) / "run"
+            common = [
+                sys.executable, str(root / "scripts/run_specedge_scheduler.py"),
+                "--role", "cloud", "--target-model", "target", "--draft-model", "draft",
+                "--workload", str(root / "configs/baselines/specedge_smoke.jsonl"),
+                "--run-dir", str(run_dir), "--instances", "128", "--target-device", "npu:0",
+                "--print-only",
+            ]
+            plans = {}
+            for method in ("specedge_sched", "fastsd_full", "fastsd_sched_control"):
+                plan = json.loads(subprocess.check_output([*common, "--method", method], text=True))
+                plans[method] = plan
+            self.assertFalse(run_dir.exists())
+            inputs = set()
+            for method, plan in plans.items():
+                with patch.object(sys, "argv", ["test", *plan["argv"][3:]]):
+                    args = parse_arguments()
+                self.assertEqual((plan["instances"], args.num_drafts), (128, 128))
+                self.assertEqual(args.target_device, "npu:0")
+                self.assertEqual((args.verify_method, args.temp, args.top_p, args.top_k), ("rejection", 0.7, 0.8, 0))
+                self.assertEqual(args.kv_prefetch, method == "fastsd_full")
+                self.assertEqual(args.server_sched_mode, "specedge" if method == "specedge_sched" else "fastsd")
+                self.assertEqual(plan["workload_sha256"], args.workload_hash)
+                inputs.add((args.workload_hash, args.max_tokens, args.arrival_seed))
+            self.assertEqual(len(inputs), 1)
 
 
 class TargetIntegration(unittest.TestCase):
@@ -76,6 +110,10 @@ class TargetIntegration(unittest.TestCase):
                 result = replies[i][-1]
                 self.assertEqual((result['accepted'], result['final_token']), pair)
                 self.assertNotIn('suggested_gamma', result)
+                for response in replies[i]:
+                    self.assertGreaterEqual(response['target_queue_wait_ms'], 0)
+                    self.assertTrue(response['io_stall_available'])
+                    self.assertEqual(response['io_stall_ms_total'], 0)
             self.assertIn('error', replies['bad'][0])
             metrics = worker.last_generation_metrics['fastsd_scheduler']
             self.assertEqual(metrics['kv_residency']['victim_policy'], 'lru')

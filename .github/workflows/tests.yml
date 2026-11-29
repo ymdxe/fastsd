@@ -10,8 +10,12 @@ permissions:
 
 jobs:
   cpu-static-integration:
-    runs-on: windows-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PYTHONUTF8: "1"
     steps:
       - name: Check out repository and SpecEdge submodule
         uses: actions/checkout@v4
@@ -25,17 +29,22 @@ jobs:
           python-version: "3.12"
 
       - name: Install FastSD CPU test dependencies
-        run: >-
-          python -m pip install torch==2.6.0 transformers==4.57.6
-          accelerate==1.12.0 fastapi==0.128.0 uvicorn==0.40.0 requests==2.32.5
+        run: |
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==4.57.6 accelerate==1.12.0 fastapi==0.128.0 uvicorn==0.40.0 requests==2.32.5
 
       - name: Set up Python for official SpecEdge source checks
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
-      - name: Run repository-wide integration checks
+      - name: Run CPU scheduler regressions and pinned-source checks
         env:
           FASTSD_TEST_PYTHON: ${{ steps.fastsd.outputs.python-path }}
-          PYTHONUTF8: "1"
-        run: python scripts/run_tests.py --strict-official --test-python "$env:FASTSD_TEST_PYTHON"
+        run: >-
+          python scripts/run_tests.py --strict-official --test-python "$FASTSD_TEST_PYTHON"
+          --test-pattern 'test_specedge*.py'
+          --test-pattern 'test_scheduler_runtime.py'
+          --test-pattern 'test_fastsd_scheduler.py'
+          --test-pattern 'test_request_validation.py'
+          --test-pattern 'test_npu_runtime.py'

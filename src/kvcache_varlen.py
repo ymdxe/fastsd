@@ -200,7 +200,8 @@ def _varlen_generate(
     buffers_per_layer = []
     block_size = max(1, int(os.environ.get("FASTSD_KV_BLOCK_TOKENS", "128")))
     native_gqa = "enable_gqa" in (F.scaled_dot_product_attention.__doc__ or "")
-    native_gqa = native_gqa and os.environ.get("FASTSD_NATIVE_GQA", "1") != "0"
+    native_gqa = (native_gqa and hidden_states.device.type != "npu"
+                  and os.environ.get("FASTSD_NATIVE_GQA", "1") != "0")
 
     for layer_idx, layer in enumerate(model.model.layers):
         attn = layer.self_attn
@@ -254,7 +255,7 @@ def _varlen_generate(
             if workspace is None:
                 k_exp = k_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else k_full
                 v_exp = v_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else v_full
-                with timer.measure('attention'):
+                with timer.measure('attention', device=device):
                     o = F.scaled_dot_product_attention(
                         qi, k_exp, v_exp, attn_mask=masks[i],
                         is_causal=cached_len == 0,

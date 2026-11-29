@@ -18,7 +18,7 @@ FastSD 将 Prefill 和 Verify 拆成独立 RPC。先按 FIFO 确定本批成员�
 | `fastsd_full` | 原 FastSD 分类、优先级、WRR 及 token budget | 成本感知驻留，允许原预测预取；零预算时常驻 | 完整云端方法的综合收益 |
 | `fastsd_sched_control` | 同一 FastSD 调度器 | 与基线相同的预算、LRU、关闭预测预取 | 控制缓存策略后的调度差异 |
 
-三组都固定端侧 gamma，打开增量 tail/bridge 协议和首轮 Prefill/Draft 重叠，关闭 proactive。FastSD 保留为优先级提供输入的 timing 协议。目标模型、草稿模型、tokenizer、工作负载哈希、实际输入 token 哈希、物理 draft 数、线程、B、采样、诊断与停止条件应在对比记录中一致。示例配置使用 4 个 CPU draft、B=16。实际主实验请把双方统一设为经验证的资源配置。
+三组都固定端侧 gamma，打开增量 tail/bridge 协议和首轮 Prefill/Draft 重叠，关闭 proactive。FastSD 保留为优先级提供输入的 timing 协议。目标模型、草稿模型、tokenizer、工作负载哈希、实际输入 token 哈希、instances、线程、B、采样、诊断与停止条件应在对比记录中一致。示例配置使用 4 个 CPU instances、B=16，以及 rejection、`temperature=0.7`、`top_p=0.8`、`top_k=0`。实际主实验请把双方统一设为经验证的资源配置。
 
 ## 启动和结束一次比较
 
@@ -30,7 +30,7 @@ export WORKLOAD="$PWD/configs/baselines/specedge_smoke.jsonl"
 export SERVER_URL=http://127.0.0.1:8001
 METHOD=specedge_sched
 COMMON=(--method "$METHOD" --target-model "$TARGET_MODEL" --draft-model "$DRAFT_MODEL"
-        --workload "$WORKLOAD" --gamma 4 --clients 4 --kv-budget-mb 0
+        --workload "$WORKLOAD" --gamma 4 --instances 4 --kv-budget-mb 0
         --run-dir "$PWD/exp/smoke-g4-c4")
 ```
 
@@ -44,7 +44,7 @@ python scripts/run_specedge_scheduler.py --role edge "${COMMON[@]}" --server-url
 curl -fsS -X POST "$SERVER_URL/exit"
 ```
 
-`/exit` 先关闭接收，worker 执行已接受的尾批，写出 `scheduler_metrics.json`。此后可在云端终端用 Ctrl+C 退出 HTTP 服务。分别将 `METHOD` 置为 `fastsd_full`、`fastsd_sched_control` 并重建 `COMMON` 即可运行另两组。在固定 workload 上比较 `--gamma 8`、`--clients 16` 和正 KV 预算时，也要重建参数并更换运行目录。拒绝采样验收将配置中的 `verify_method` 改为 `rejection`，共同设定温度和 `draft_top_k`。
+`/exit` 先关闭接收，worker 执行已接受的尾批，写出 `scheduler_metrics.json`。此后可在云端终端用 Ctrl+C 退出 HTTP 服务。分别将 `METHOD` 置为 `fastsd_full`、`fastsd_sched_control` 并重建 `COMMON` 即可运行另两组。在固定 workload 上比较 `--gamma 8`、`--instances 16` 和正 KV 预算时，也要重建参数并更换运行目录。可以在两端的共享配置中设定 `target_device`，也可以通过 `--target-device npu:0` 选择 NPU。使用正式负载时应移除 smoke JSONL 自带的固定到达时刻，让共享入口根据 `arrival_rate` 和 `arrival_seed` 产生到达时间。
 
 ## 记录与验收
 

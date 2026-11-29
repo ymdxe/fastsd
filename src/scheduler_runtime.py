@@ -98,23 +98,13 @@ def invoke_no_grad(callback: Callable[[], Any]) -> Any:
 
 
 def set_thread_device(device: Any, set_device: Optional[Callable[[Any], None]] = None) -> bool:
-    """Bind a newly created worker thread to the target CUDA device.
-
-    CUDA's current device is thread-local.  Without this, a thread created by
-    the executor/prefetch pool would default to ``cuda:0`` even when the
-    target model lives on another device.  CPU-only deployments must not touch
-    the CUDA API at all.
-    """
-
-    if isinstance(device, str):
-        if not device.startswith("cuda"):
-            return False
-    elif getattr(device, "type", None) != "cuda":
+    """Bind a newly created worker thread to its accelerator device."""
+    if getattr(device, "type", str(device).split(":", 1)[0]) not in {"cuda", "npu"}:
         return False
     if set_device is None:
-        import torch
+        from .runtime import accelerator_runtime
 
-        set_device = torch.cuda.set_device
+        set_device = accelerator_runtime(device).set_device
     set_device(device)
     return True
 

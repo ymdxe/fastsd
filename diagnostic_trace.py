@@ -102,12 +102,16 @@ class DiagnosticTrace:
     def gpu_init(self, torch, device):
         if not self.enabled or self.origin is not None or str(device) == "cpu":
             return
-        # Called before warmup or measured requests, never in the forward loop.
-        origin = torch.cuda.Event(enable_timing=True)
-        origin.record(torch.cuda.current_stream(device))
+        from src.runtime import accelerator_runtime
+
+        runtime = accelerator_runtime(device)
+        if runtime is None:
+            return
+        origin = runtime.Event(enable_timing=True)
+        origin.record(runtime.current_stream(device))
         origin.synchronize()
         self.origin = origin
-        self.emit("gpu_clock_origin", device=str(device), scope="one CUDA device; intervals compare without cross-host clock conversion")
+        self.emit("gpu_clock_origin", device=str(device), scope="one accelerator device")
 
     def gpu_span(self, kind, start, end, **fields):
         if not self.enabled or self.origin is None:

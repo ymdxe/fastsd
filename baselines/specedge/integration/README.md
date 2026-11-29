@@ -11,6 +11,13 @@ environments for FastSD, adapted SpecEdge, and native SpecEdge. For native,
 run `UV_PROJECT_ENVIRONMENT=/path/to/native-venv uv sync --project baselines/specedge/official --python 3.14 --locked`
 with the pinned checkout. Point the native interpreter settings to that environment.
 
+Adapted server and client launchers also support Python 3.10 and 3.11. In
+the adapted environment, use a PyTorch build for your CUDA runtime,
+Transformers 4.57, `grpcio>=1.70`, `protobuf>=5.29`, `accelerate`, `numpy`,
+`PyYAML`, `rich`, and `typing_extensions` on Python 3.10. The launchers
+load the pinned source with compatibility for the `util.py` f-string,
+`typing.Self` and queue-based logging. Native runs use Python 3.14.
+
 | Label | Runtime |
 | --- | --- |
 | `specedge_official` | Native verifier, sampler, tree, wire format, and CUDA Graph. The formal suite supplies canonical prompts and observes request metrics. |
@@ -101,6 +108,34 @@ total and free bytes and is conservative, not an exact CUDA OOM predictor.
 Native failure exits nonzero and saves `specedge_run.json` with the requested
 and effective batch, workload hash, and OOM label. Pass that artifact to
 `normalize --method specedge_official_oom`.
+
+## NPU target
+
+Set `topology.specedge_target_device` to `npu:0` in the experiment config and
+render the SpecEdge YAML. The rendered server settings use `device: npu:0`
+and `target_devices: ["npu:0"]`. Use CPU draft workers and an adapted method
+such as `specedge_single_chain_adapted_draft4`. The server interpreter must
+have the matching PyTorch and `torch_npu` installation. With
+`ASCEND_RT_VISIBLE_DEVICES` set, use the NPU's ordinal within that selection.
+
+Run `--budget-only` on the NPU host before serving. The NPU path uses the
+official verifier's eager forward and KV cache, and saves `target_backend=npu`
+and `cuda_graph=false`. Set `SPECEDGE_KV_OFFLOAD=1` to use the adapted LRU
+slots. The `sampling_device` field records CPU fallback when the installed
+NPU runtime cannot perform seeded sampling.
+
+Adapted dense Qwen3 also accepts `server.target_devices: ["npu:0", "npu:1"]`
+with `server.offload: false`. The verifier shards projections and KV heads
+across both devices. It reports `target_runtime=eager_npu_tp` and
+`tp_collective_strategy=peer_copy_add`. Enable `SPECEDGE_TEST_NPU_TP=1` on the
+two-device host to validate the model and KV sharding before benchmarking.
+
+Run the small Qwen3 forward, seeded sampling and KV restore checks on an NPU
+host with the target interpreter.
+
+```bash
+SPECEDGE_TEST_NPU=1 OMP_NUM_THREADS=1 python -m unittest baselines.specedge.integration.test_adaptation -v
+```
 
 ## Pressure comparison
 

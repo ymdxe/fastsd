@@ -17,6 +17,10 @@ FASTSD_ROOT = INTEGRATION_ROOT.parents[2]
 sys.path.insert(0, str(FASTSD_ROOT))
 sys.path.insert(0, str(SPECEDGE_ROOT / "src"))
 
+from python_compat import load_official_compat
+
+load_official_compat(SPECEDGE_ROOT / "src")
+
 import grpc
 
 import log

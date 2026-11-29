@@ -4,6 +4,7 @@ import importlib
 import math
 import time
 import torch
+from .runtime import accelerator_runtime, device_type
 
 BACKENDS = ('sdpa_per_sequence', 'flash_attn_varlen')
 _flash_kernel = None
@@ -21,6 +22,8 @@ def require_attention_backend(name, *, device=None, dtype=None):
     validate_attention_backend(name)
     if name == 'sdpa_per_sequence':
         return {'target_attention_backend': name, 'flash_attn_version': None}
+    if device is not None and device_type(device) != "cuda":
+        raise ValueError('flash_attn_varlen requires CUDA')
     module = importlib.import_module('flash_attn')
     if module.__version__ != '2.8.3':
         raise RuntimeError('Expected flash-attn 2.8.3, found ' + module.__version__)
@@ -45,18 +48,22 @@ class PhaseTimer:
         self.events = []
 
     @contextmanager
-    def measure(self, phase):
+    def measure(self, phase, *, device="cuda"):
         if not self.enabled:
             yield
             return
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        runtime = accelerator_runtime(device)
+        start = runtime.Event(enable_timing=True) if runtime is not None else None
+        end = runtime.Event(enable_timing=True) if runtime is not None else None
         began = time.perf_counter()
-        start.record()
+        if start is not None:
+            start.record()
         try:
             yield
         finally:
-            end.record()
-            self.events.append((phase, start, end))
+            if end is not None:
+                end.record()
+                self.events.append((phase, start, end))
             self.wall_ms[phase] = self.wall_ms.get(phase, 0.0) + (time.perf_counter() - began) * 1000
 
     def collect(self):
