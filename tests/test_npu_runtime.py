@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch.nn import functional as F
 
 from scripts.monitor_gpu_power import write_npu_campaign_energy
 from src.gpu_device_mapping import npu_smi_chip_map, resolve_npu_indices, resolve_nvml_gpu_indices
@@ -15,6 +16,101 @@ from src.gpu_energy import read_npu_metric
 from src.runtime import accelerator_runtime, is_device_oom, synchronize
 from src.scheduler_runtime import set_thread_device
 from src.tp_runtime import configured_tp, init_process_group_if_needed
+
+
+class NPUAttentionContractTests(unittest.TestCase):
+    def test_packed_gqa_passes_cumulative_lengths_and_isolates_requests(self):
+        from src.attention_backend import PackedAttentionWorkspace
+
+        def fused(query, key, value, **options):
+            self.assertEqual(options['input_layout'], 'TND')
+            self.assertEqual((options['num_heads'], options['num_key_value_heads']), (4, 2))
+            self.assertEqual(options['sparse_mode'], 3)
+            self.assertEqual(options['actual_seq_lengths'], (2, 3))
+            self.assertEqual(options['actual_seq_lengths_kv'], (5, 7))
+            self.assertEqual(options['atten_mask'].shape, (2048, 2048))
+            self.assertEqual(options['atten_mask'][:2, :2].tolist(), [[False, True], [False, False]])
+            self.assertTrue(query.is_contiguous() and key.is_contiguous() and value.is_contiguous())
+            outputs = []
+            query_start = key_start = 0
+            for query_end, key_end in zip(options['actual_seq_lengths'], options['actual_seq_lengths_kv']):
+                query_len = query_end - query_start
+                key_len = key_end - key_start
+                mask = torch.arange(query_len)[:, None] + key_len - query_len >= torch.arange(key_len)[None, :]
+                query_rows = query[query_start:query_end].transpose(0, 1)
+                key_rows = key[key_start:key_end].transpose(0, 1).repeat_interleave(2, dim=0)
+                value_rows = value[key_start:key_end].transpose(0, 1).repeat_interleave(2, dim=0)
+                outputs.append(F.scaled_dot_product_attention(query_rows, key_rows, value_rows,
+                                                              attn_mask=mask, scale=options['scale']).transpose(0, 1))
+                query_start, key_start = query_end, key_end
+            return torch.cat(outputs), None
+
+        packed_query = torch.zeros(3, 4, 8)
+        query = packed_query.transpose(0, 1).unsqueeze(0)
+        caches = [
+            (torch.zeros(1, 2, 5, 8), torch.arange(1., 6.).view(1, 1, 5, 1).expand(1, 2, 5, 8)),
+            (torch.zeros(1, 2, 2, 8), torch.full((1, 2, 2, 8), 99.)),
+        ]
+        workspace = PackedAttentionWorkspace('npu_fused_varlen')
+        runtime = Mock()
+        with patch('src.attention_backend.device_type', return_value='npu'), \
+                patch('src.attention_backend.accelerator_runtime', return_value=runtime), \
+                patch('src.attention_backend._npu_kernel', side_effect=fused) as kernel, \
+                patch.object(torch.Tensor, 'record_stream'):
+            workspace.prepare([(0, 2, 3), (2, 3, 1)], device='cpu', dtype=query.dtype,
+                              query_heads=4, kv_heads=2, head_dim=8)
+            output = workspace.attend(query, caches, scale=8 ** -0.5)
+            workspace.record_consumed()
+        torch.testing.assert_close(output, torch.tensor([2.5, 3., 99.])[:, None].expand(3, 32))
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.args[0].data_ptr(), packed_query.data_ptr())
+        runtime.Event.return_value.record.assert_called_once_with(runtime.current_stream.return_value)
+        self.assertEqual(workspace.snapshot()['kv_pack_bytes'], 2 * 7 * 2 * 8 * 4)
+        self.assertIsNone(workspace.cu_q)
+        self.assertIsNone(workspace.q)
+
+    def test_fresh_prefill_reuses_projected_kv(self):
+        from src.attention_backend import PackedAttentionWorkspace
+
+        packed_query = torch.zeros(5, 4, 8)
+        key = torch.rand(5, 2, 8)
+        value = torch.rand_like(key)
+        caches = [(key[start:end].transpose(0, 1).unsqueeze(0),
+                   value[start:end].transpose(0, 1).unsqueeze(0)) for start, end in [(0, 2), (2, 5)]]
+        workspace = PackedAttentionWorkspace('npu_fused_varlen')
+        with patch('src.attention_backend.device_type', return_value='npu'), \
+                patch('src.attention_backend.accelerator_runtime', return_value=Mock()), \
+                patch('src.attention_backend._npu_kernel', return_value=(packed_query, None)) as kernel, \
+                patch.object(torch.Tensor, 'record_stream'):
+            workspace.prepare([(0, 2, 0), (2, 5, 0)], device='cpu', dtype=key.dtype,
+                              query_heads=4, kv_heads=2, head_dim=8)
+            workspace.attend(packed_query.transpose(0, 1).unsqueeze(0), caches,
+                             scale=8 ** -0.5, fresh_kv=(key, value))
+
+        self.assertEqual(kernel.call_args.kwargs['actual_seq_lengths_kv'], (2, 5))
+        self.assertIs(kernel.call_args.args[1], key)
+        self.assertIs(kernel.call_args.args[2], value)
+        self.assertEqual(workspace.snapshot()['kv_pack_bytes'], 0)
+        self.assertIsNone(workspace.k)
+
+    def test_preflight_rejects_incorrect_causal_output(self):
+        from src.attention_backend import PackedAttentionWorkspace, probe_npu_fused_attention
+
+        with patch.object(PackedAttentionWorkspace, 'prepare'), \
+                patch.object(PackedAttentionWorkspace, 'attend', return_value=torch.zeros(3, 32)):
+            with self.assertRaisesRegex(AssertionError, 'cached causal preflight'):
+                probe_npu_fused_attention(device='cpu', dtype=torch.float16, query_heads=4, kv_heads=2, head_dim=8)
+
+    def test_fused_backend_validates_device_dtype_and_operator(self):
+        from src.attention_backend import require_attention_backend
+
+        with self.assertRaisesRegex(ValueError, 'Ascend NPU'):
+            require_attention_backend('npu_fused_varlen', device='cpu', dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, 'FP16 or BF16'):
+            require_attention_backend('npu_fused_varlen', device='npu:0', dtype=torch.float32)
+        with patch('src.attention_backend.importlib.import_module', return_value=SimpleNamespace()):
+            with self.assertRaisesRegex(RuntimeError, 'npu_fused_infer_attention_score'):
+                require_attention_backend('npu_fused_varlen', device='npu:0', dtype=torch.float16)
 
 
 class NPURuntimeTests(unittest.TestCase):
@@ -190,3 +286,41 @@ class NPUHardwareTests(unittest.TestCase):
                 expected = model(seq).logits[:, size - 1:].float().softmax(-1)
                 actual = caches.probability_rows(pid, size - 1, seq.shape[-1])
                 torch.testing.assert_close(actual.float().cpu(), expected.cpu(), atol=3e-3, rtol=6e-2)
+
+    def test_fused_qwen3_matches_sdpa_after_chunked_prefill_and_verify_rollback(self):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from src.attention_backend import probe_npu_fused_attention, require_attention_backend
+        from src.kvcache_batching import KVCacheModel_batching
+        from src.kvcache_varlen import varlen_generate
+
+        device = 'npu:0'
+        accelerator_runtime(device).set_device(device)
+        config = Qwen3Config(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=1,
+                             num_attention_heads=32, num_key_value_heads=8, head_dim=128)
+        torch.manual_seed(37)
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype), torch.inference_mode():
+                require_attention_backend('npu_fused_varlen', device=device, dtype=dtype)
+                probe_npu_fused_attention(device=device, dtype=dtype, query_heads=32, kv_heads=8, head_dim=128)
+                model = Qwen3ForCausalLM(config).to(device=device, dtype=dtype).eval()
+                reference, fused = [KVCacheModel_batching(model, attention_backend=backend)
+                                    for backend in ('sdpa_per_sequence', 'npu_fused_varlen')]
+                for manager in (reference, fused):
+                    manager.vocab_size = config.vocab_size
+                pids = ['long', 'short']
+                for step, lengths in enumerate(((7, 4), (5, 2), (8, 4), (4, 8))):
+                    tokens = [torch.randint(0, config.vocab_size, (1, length)).to(device) for length in lengths]
+                    for manager in (reference, fused):
+                        varlen_generate(manager, model, tokens, pids, 0, is_prefill=step < 2, sample_next=False)
+                    for pid in pids:
+                        torch.testing.assert_close(fused._prob_history[pid].cpu(), reference._prob_history[pid].cpu(),
+                                                   atol=4e-3, rtol=8e-2)
+                    if step == 0:
+                        self.assertEqual(fused._attention_workspace.snapshot()['kv_pack_bytes'], 0)
+                    if step == 2:
+                        for manager in (reference, fused):
+                            manager.rollback('long', 14)
+                            manager.rollback('short', 7)
+                self.assertEqual(reference.attention_calls, 8)
+                self.assertEqual(fused.attention_calls, 4)
+                self.assertGreater(fused._attention_workspace.snapshot()['kv_pack_bytes'], 0)

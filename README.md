@@ -145,6 +145,18 @@ Draft 使用 `draft_top_k` 构建完整的稀疏支持集，并在该集合内�
 
 默认请求使用 `varlen`；模型结构不受支持时直接报错，避免无意中运行 padding 路径。只有显式指定 `--kv_batch_mode padded` 才使用旧的补齐实现。调度器把 Verify 和 Prefill 分批执行并优先处理 Verify；`token_budget` 是容量上限，不保证每轮恰好填满。
 
+昇腾 910B 可以通过 `--target_attention_backend npu_fused_varlen --kv_batch_mode varlen` 启用融合注意力，使用 BF16 或 FP16，并在 target 的 `torch_npu` 环境提供 `npu_fused_infer_attention_score`。启动时用模型实际的 head 配置检查 TND、GQA 和带缓存的因果掩码。以下命令只跑一轮 FastSD。
+
+运行四节点实验前，在控制节点准备 `scripts/zjh_ab/params.env`，并按集群配置设置 SSH 主机、模型路径和各节点的 Python 环境。可以先追加 `--plan` 检查拓扑和后端选择。
+
+```bash
+TARGET_BACKEND=npu TARGET_ATTENTION_BACKEND=npu_fused_varlen RUNALL_SUITE=arrival \
+  RUN_TAG="npu_fused_$(date +%Y%m%d_%H%M%S)" \
+  bash scripts/zjh_ab/runall_humaneval_128.sh
+```
+
+同卡 A/B 使用 `sdpa_per_sequence` 和 `npu_fused_varlen`。A5000 端在 CUDA 集群配置下选择 `flash_attn_varlen`，并固定模型、workload、请求到达计划、batch、token budget、KV 预算与采样。记录两边的 edge 分片和线程配置。使用不同 `RUN_TAG`，对比完整请求覆盖率、`tok/s` 和 `TPOT p95`。`scheduler_metrics.json` 记录实际配置、attention 调用数、packed KV 复制字节数和工作区显存。910B 算子及缓存回滚精度测试可用 `FASTSD_TEST_NPU=1 python -m unittest discover -s tests -p test_npu_runtime.py -v` 执行。
+
 缓存驻留由 `cache_offload_policy.py` 和云端执行循环共同控制：Prefill 后可以将缓存卸载到 CPU，Verify 在计算请求真正需要时恢复 CPU-resident KV。标准 SD 使用 vanilla/FCFS、超预算 LRU 淘汰和 demand restore，不启用预取、pipeline 或 proactive draft；FastSD 使用调度器预测下一批 Verify 会话，并由后台线程搬运缓存，使预加载与当前计算重叠。`FASTSD_DISABLE_TARGET_CACHE_OFFLOAD` 可以关闭卸载。
 
 **I/O 等待统计**：每个请求记录 `io_stall_available`、`io_stall_ms_total`、`io_stall_count`（实际阻塞次数）和 `exposed_h2d_stall_ms`（未被重叠掩盖的 H2D 等待）。SD 计完整按需恢复等待，FastSD 只计暴露等待。完全覆盖但已被消费的预取记录 0 ms、0 次阻塞，在 `io_stall_restore_count` 中记一次，用于 `avg_ms` 的分母；GPU 驻留命中、未消费预取、独立卸载、RPC 和调度排队不计。汇总同时报告 `available_count` 和 `unavailable_count`，只有实测记录进入统计。AR、无 offload 的 SpecEdge 明确标为不适用；缺少埋点的旧请求不会被补成实测零。整组不可用时等待总量、次数和均值显示 `n/a`。

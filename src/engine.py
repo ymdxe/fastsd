@@ -1146,11 +1146,28 @@ class Decoding(ABC):
         tp_size, tp_gpus = configured_tp(self.args)
         compute_stream = None
         target_runtime = accelerator_runtime(target_model.device)
-        from .attention_backend import require_attention_backend
+        from .attention_backend import PACKED_BACKENDS, probe_npu_fused_attention, require_attention_backend
         attention_backend = getattr(self.args, "target_attention_backend", "sdpa_per_sequence")
-        if attention_backend == "flash_attn_varlen" and getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
-            raise ValueError("flash_attn_varlen requires --kv_batch_mode varlen")
-        require_attention_backend(attention_backend, device=target_model.device, dtype=target_model.dtype)
+        requested_kv_batch_mode = getattr(self.args, "kv_batch_mode", "varlen")
+        if attention_backend in PACKED_BACKENDS and requested_kv_batch_mode != "varlen":
+            raise ValueError(f"{attention_backend} requires --kv_batch_mode varlen")
+        if requested_kv_batch_mode == "varlen" and not supports_varlen_model(target_model):
+            raise ValueError(
+                "--kv_batch_mode varlen requires a supported decoder layout (such as Llama); "
+                "this model would require padding. Choose a compatible checkpoint "
+                "or explicitly select --kv_batch_mode padded."
+            )
+        attention_info = require_attention_backend(attention_backend, device=target_model.device, dtype=target_model.dtype)
+        if attention_backend == "npu_fused_varlen":
+            config = target_model.config
+            head_dim = getattr(target_model.model.layers[0].self_attn, "head_dim",
+                               config.hidden_size // config.num_attention_heads)
+            probe_npu_fused_attention(
+                device=target_model.device, dtype=target_model.dtype,
+                query_heads=config.num_attention_heads, kv_heads=config.num_key_value_heads,
+                head_dim=head_dim,
+            )
+            attention_info["target_attention_preflight_passed"] = True
         if target_model.device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
             check_npu_kv_transport(target_model.device)
         if target_runtime is not None:
@@ -1168,14 +1185,7 @@ class Decoding(ABC):
                                         attention_backend=attention_backend)
         kv_cache_manager.vocab_size = self.vocab_size
         kv_cache_manager.bounded_probabilities = True
-        requested_kv_batch_mode = getattr(self.args, "kv_batch_mode", "varlen")
-        if requested_kv_batch_mode == "varlen" and not supports_varlen_model(target_model):
-            raise ValueError(
-                "--kv_batch_mode varlen requires a supported decoder layout (such as Llama); "
-                "this model would require padding. Choose a compatible checkpoint "
-                "or explicitly select --kv_batch_mode padded."
-            )
-
+        kv_cache_manager._attention_backend_checked = True
         # --------------------------- 队列与统计 ---------------------------
         # One control owner (this thread) mutates queues/WorkItems/scheduler
         # state; one executor thread runs forwards; one worker thread moves
@@ -1298,7 +1308,7 @@ class Decoding(ABC):
         scheduler_metrics["sampling_device"] = str(sampling_device)
         scheduler_metrics["target_device"] = str(target_model.device)
         scheduler_metrics["target_dtype"] = str(target_model.dtype)
-        scheduler_metrics["target_attention_backend"] = attention_backend
+        scheduler_metrics.update(attention_info)
         scheduler_metrics["target_npu_indices"] = list(resolve_npu_indices(target_model.device))
         scheduler_metrics["target_model"] = str(self.args.target_model)
         task_queues = SchedulerQueues(scheduler_metrics)
@@ -3450,6 +3460,10 @@ class Decoding(ABC):
                 last_snapshot_at = now
                 scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
                 scheduler_metrics["kv_residency"] = residency_manager.stats()
+                scheduler_metrics["attention_calls"] = kv_cache_manager.attention_calls
+                workspace = kv_cache_manager._attention_workspace
+                if workspace is not None:
+                    scheduler_metrics["packed_attention"] = workspace.snapshot()
                 self.persist_target_metrics(status)
 
         def maintain_scheduler():

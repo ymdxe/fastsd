@@ -5,8 +5,8 @@ variable-length forward that never feeds padding tokens into the model:
 
 - linear layers (layernorm, projections, MLP) run once over the concatenation
   of all real tokens;
-- attention runs per sequence with its own q/k lengths against its own KV
-  cache, so no KV zero-padding and no per-step full-KV copy alignment;
+- attention uses each sequence's own query and KV lengths, with either
+  per-sequence SDPA or a packed variable-length kernel;
 - per-proc KV caches and prob history keep exactly the semantics of
   ``KVCacheModel_batching``: ``_past_key_values`` and ``_prob_history`` are
   retain the same semantics and the returned list matches ``generate``.
@@ -33,7 +33,7 @@ from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from .util import norm_logits, sample
 from .cache_views import dynamic_cache_from_views, reusable_cache_buffers
-from .attention_backend import PackedAttentionWorkspace, PhaseTimer, require_attention_backend
+from .attention_backend import PACKED_BACKENDS, PackedAttentionWorkspace, PhaseTimer, require_attention_backend
 
 
 
@@ -170,9 +170,9 @@ def _varlen_generate(
     n_kv_heads = model.config.num_key_value_heads
     head_dim = getattr(model.model.layers[0].self_attn, "head_dim", model.config.hidden_size // n_heads)
     workspace = None
-    if backend == 'flash_attn_varlen':
+    if backend in PACKED_BACKENDS:
         if kv_manager._attention_workspace is None:
-            kv_manager._attention_workspace = PackedAttentionWorkspace()
+            kv_manager._attention_workspace = PackedAttentionWorkspace(backend)
         workspace = kv_manager._attention_workspace
         workspace.prepare(seq_ranges, device=device, dtype=model.dtype,
                           query_heads=n_heads, kv_heads=n_kv_heads, head_dim=head_dim)
@@ -202,6 +202,7 @@ def _varlen_generate(
     native_gqa = "enable_gqa" in (F.scaled_dot_product_attention.__doc__ or "")
     native_gqa = (native_gqa and hidden_states.device.type != "npu"
                   and os.environ.get("FASTSD_NATIVE_GQA", "1") != "0")
+    use_fresh_kv = backend == 'npu_fused_varlen' and not any(cached_lens)
 
     for layer_idx, layer in enumerate(model.model.layers):
         attn = layer.self_attn
@@ -267,8 +268,10 @@ def _varlen_generate(
             new_kv_layer.append((k_full, v_full))
 
         if workspace is not None:
+            fresh_kv = (k.squeeze(0).transpose(0, 1), v) if use_fresh_kv else None
             attn_out = workspace.attend(q, new_kv_layer,
-                                       scale=getattr(attn, 'scaling', head_dim ** -0.5), timer=timer)
+                                       scale=getattr(attn, 'scaling', head_dim ** -0.5), timer=timer,
+                                       fresh_kv=fresh_kv)
             kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
 
         hidden_states = hidden_states + attn.o_proj(attn_out)
@@ -323,5 +326,5 @@ def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                                 is_prefill, input_lens, sample_next)
     finally:
         workspace = getattr(kv_manager, '_attention_workspace', None)
-        if workspace is not None and workspace.q is not None:
+        if workspace is not None:
             workspace.record_consumed()

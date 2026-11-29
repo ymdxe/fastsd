@@ -7,6 +7,8 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 
+from .attention_backend import BACKENDS
+
 def seed_everything(seed: int):
     "set all random seed for reproducible results."
     random.seed(seed)
@@ -342,15 +344,15 @@ def parse_arguments():
     parser.add_argument(
         "--target_attention_backend",
         default="sdpa_per_sequence",
-        choices=["sdpa_per_sequence", "flash_attn_varlen"],
-        help="target attention kernel; FlashAttention requires varlen batching and pinned flash-attn 2.8.3",
+        choices=BACKENDS,
+        help="target attention kernel (packed: flash-attn 2.8.3 on CUDA or torch_npu fused attention on Ascend)",
     )
     parser.add_argument(
         "--kv_batch_mode",
         type=str,
         default="varlen",
         choices=["varlen", "padded"],
-        help="cloud KV batch forward: varlen uses the padding-free per-sequence path; padded keeps the legacy pad-to-max path",
+        help="cloud KV batch forward: varlen uses padding-free batching; padded keeps the legacy pad-to-max path",
     )
     parser.add_argument(
         "--profile",

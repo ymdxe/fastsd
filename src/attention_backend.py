@@ -1,13 +1,17 @@
-"""Explicit target attention selection and reusable packed GPU workspaces."""
+"""Explicit target attention selection and reusable packed accelerator workspaces."""
 from contextlib import contextmanager
 import importlib
+from itertools import accumulate
 import math
 import time
 import torch
 from .runtime import accelerator_runtime, device_type
 
-BACKENDS = ('sdpa_per_sequence', 'flash_attn_varlen')
+PACKED_BACKENDS = ('flash_attn_varlen', 'npu_fused_varlen')
+BACKENDS = ('sdpa_per_sequence', *PACKED_BACKENDS)
 _flash_kernel = None
+_npu_kernel = None
+_NPU_MASK_SIZE = 2048
 
 
 def validate_attention_backend(name):
@@ -18,10 +22,21 @@ def validate_attention_backend(name):
 
 def require_attention_backend(name, *, device=None, dtype=None):
     """Fail explicitly; production never silently substitutes another backend."""
-    global _flash_kernel
+    global _flash_kernel, _npu_kernel
     validate_attention_backend(name)
     if name == 'sdpa_per_sequence':
         return {'target_attention_backend': name, 'flash_attn_version': None}
+    if name == 'npu_fused_varlen':
+        if device is not None and device_type(device) != 'npu':
+            raise ValueError('npu_fused_varlen requires an Ascend NPU')
+        if dtype is not None and dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError('npu_fused_varlen requires FP16 or BF16 tensors')
+        module = importlib.import_module('torch_npu')
+        _npu_kernel = getattr(module, 'npu_fused_infer_attention_score', None)
+        if not callable(_npu_kernel):
+            raise RuntimeError('npu_fused_varlen requires torch_npu.npu_fused_infer_attention_score')
+        return {'target_attention_backend': name, 'torch_npu_version': getattr(module, '__version__', None),
+                'target_attention_op': 'npu_fused_infer_attention_score'}
     if device is not None and device_type(device) != "cuda":
         raise ValueError('flash_attn_varlen requires CUDA')
     module = importlib.import_module('flash_attn')
@@ -84,24 +99,34 @@ class PackedAttentionWorkspace:
     contains only the current layer's valid prefixes and is not a residency
     copy of the per-session cache. A stream fence protects subsequent reuse.
     """
-    def __init__(self):
+    def __init__(self, backend='flash_attn_varlen'):
+        if backend not in PACKED_BACKENDS:
+            raise ValueError(f'{backend} is not a packed attention backend')
+        self.backend = backend
         self.q = self.k = self.v = None
         self.cu_q = self.cu_k = None
+        self.npu_mask = None
         self.signature = None
         self.last_event = None
         self.last_stream = None
         self.stats = {'attention_calls': 0, 'workspace_allocations': 0,
-                      'packed_query_tokens': 0, 'packed_kv_tokens': 0}
+                      'packed_query_tokens': 0, 'packed_kv_tokens': 0, 'kv_pack_bytes': 0}
 
     def prepare(self, ranges, *, device, dtype, query_heads, kv_heads, head_dim):
         if query_heads % kv_heads:
             raise ValueError('Query heads must be divisible by KV heads')
+        npu = self.backend == 'npu_fused_varlen'
+        expected_device = 'npu' if npu else 'cuda'
+        if device_type(device) != expected_device:
+            raise ValueError(f'{self.backend} workspace requires {expected_device}')
+        self.runtime = accelerator_runtime(device)
         device = torch.device(device)
-        if device.type != 'cuda':
-            raise ValueError('Packed attention workspace requires CUDA')
-        stream = torch.cuda.current_stream(device)
-        if self.last_event is not None and self.last_stream != stream.cuda_stream:
-            stream.wait_event(self.last_event)
+        stream = self.runtime.current_stream(device)
+        if self.last_event is not None and self.last_stream != stream:
+            if self.signature[0] == str(device):
+                stream.wait_event(self.last_event)
+            else:
+                self.last_event.synchronize()
         self.query_lengths = [end - start for start, end, cached in ranges]
         self.key_lengths = [cached + end - start for start, end, cached in ranges]
         if not ranges or any(x <= 0 for x in self.query_lengths) or any(x < 0 for _, _, x in ranges):
@@ -113,60 +138,111 @@ class PackedAttentionWorkspace:
         if self.signature != signature:
             self.q = self.k = self.v = None
             self.cu_q = self.cu_k = None
+            self.npu_mask = None
             self.signature = signature
-        q_capacity = math.ceil(self.total_q / 128) * 128
-        k_capacity = math.ceil(self.total_k / 128) * 128
-        if self.q is None or self.q.shape[0] < self.total_q:
-            self.q = torch.empty((q_capacity, query_heads, head_dim), device=device, dtype=dtype)
-            self.stats['workspace_allocations'] += 1
+        self.last_stream = stream
+        self.kv_shape = (kv_heads, head_dim)
+        self.ends_q = tuple(accumulate(self.query_lengths))
+        self.ends_k = tuple(accumulate(self.key_lengths))
+        if npu:
+            if self.npu_mask is None:
+                self.npu_mask = torch.ones((_NPU_MASK_SIZE, _NPU_MASK_SIZE), dtype=torch.bool).triu_(1).to(device)
+                self.stats['workspace_allocations'] += 1
+            self.npu_mask.record_stream(stream)
+        else:
+            if self.q is None or self.q.shape[0] < self.total_q:
+                q_capacity = math.ceil(self.total_q / 128) * 128
+                self.q = torch.empty((q_capacity, query_heads, head_dim), device=device, dtype=dtype)
+                self.stats['workspace_allocations'] += 1
+            self.q.record_stream(stream)
+            size = len(ranges) + 1
+            if self.cu_q is None or self.cu_q.numel() < size:
+                self.cu_q = torch.empty(size, device=device, dtype=torch.int32)
+                self.cu_k = torch.empty_like(self.cu_q)
+                self.stats['workspace_allocations'] += 2
+            self.cu_q[:size].copy_(torch.tensor((0, *self.ends_q), dtype=torch.int32))
+            self.cu_k[:size].copy_(torch.tensor((0, *self.ends_k), dtype=torch.int32))
+            self.cu_q.record_stream(stream)
+            self.cu_k.record_stream(stream)
+
+    def pack_cached_kv(self, caches, query):
         if self.k is None or self.k.shape[0] < self.total_k:
-            self.k = torch.empty((k_capacity, kv_heads, head_dim), device=device, dtype=dtype)
+            capacity = math.ceil(self.total_k / 128) * 128
+            self.k = query.new_empty((capacity, *self.kv_shape))
             self.v = torch.empty_like(self.k)
             self.stats['workspace_allocations'] += 2
-        boundaries_q, boundaries_k = [0], [0]
-        for q_len, k_len in zip(self.query_lengths, self.key_lengths):
-            boundaries_q.append(boundaries_q[-1] + q_len)
-            boundaries_k.append(boundaries_k[-1] + k_len)
-        self.batch_size = len(ranges)
-        if self.cu_q is None or self.cu_q.numel() < self.batch_size + 1:
-            self.cu_q = torch.empty(self.batch_size + 1, device=device, dtype=torch.int32)
-            self.cu_k = torch.empty_like(self.cu_q)
-            self.stats['workspace_allocations'] += 2
-        self.cu_q[:self.batch_size + 1].copy_(torch.tensor(boundaries_q, dtype=torch.int32))
-        self.cu_k[:self.batch_size + 1].copy_(torch.tensor(boundaries_k, dtype=torch.int32))
-        for tensor in (self.q, self.k, self.v, self.cu_q, self.cu_k):
-            tensor.record_stream(stream)
-        self.last_stream = stream.cuda_stream
+        self.k.record_stream(self.last_stream)
+        self.v.record_stream(self.last_stream)
+        offset = 0
+        for (key, value), end in zip(caches, self.ends_k):
+            if key.shape[-2] != end - offset or value.shape[-2] != end - offset:
+                raise ValueError('Cache includes invalid or missing tokens')
+            self.k[offset:end].copy_(key.squeeze(0).transpose(0, 1))
+            self.v[offset:end].copy_(value.squeeze(0).transpose(0, 1))
+            offset = end
+        self.stats['kv_pack_bytes'] += 2 * self.total_k * math.prod(self.kv_shape) * self.k.element_size()
+        return self.k[:self.total_k], self.v[:self.total_k]
 
-    def attend(self, q, caches, *, scale, timer=None):
-        if _flash_kernel is None:
-            raise RuntimeError('FlashAttention capability check was not performed')
+    def attend(self, q, caches, *, scale, timer=None, fresh_kv=None):
+        npu = self.backend == 'npu_fused_varlen'
+        kernel = _npu_kernel if npu else _flash_kernel
+        if kernel is None:
+            raise RuntimeError(f'{self.backend} capability check was not performed')
         if len(caches) != len(self.key_lengths):
             raise ValueError('Packed cache count differs from query count')
         timer = timer or PhaseTimer(False)
-        with timer.measure('kv_pack'):
-            self.q[:self.total_q].copy_(q.squeeze(0).transpose(0, 1))
-            offset = 0
-            for (key, value), length in zip(caches, self.key_lengths):
-                if key.shape[-2] != length or value.shape[-2] != length:
-                    raise ValueError('Cache includes invalid or missing tokens')
-                self.k[offset:offset + length].copy_(key.squeeze(0).transpose(0, 1))
-                self.v[offset:offset + length].copy_(value.squeeze(0).transpose(0, 1))
-                offset += length
-        with timer.measure('attention'):
-            output = _flash_kernel(self.q[:self.total_q], self.k[:self.total_k], self.v[:self.total_k],
-                self.cu_q[:self.batch_size + 1], self.cu_k[:self.batch_size + 1],
-                max(self.query_lengths), max(self.key_lengths),
-                dropout_p=0.0, softmax_scale=scale, causal=True)
+        token_major_q = q.squeeze(0).transpose(0, 1)
+        with timer.measure('kv_pack', device=q.device):
+            if npu:
+                query = token_major_q.contiguous()
+            else:
+                query = self.q[:self.total_q]
+                query.copy_(token_major_q)
+            if npu and fresh_kv is not None and self.total_q == self.total_k:
+                key, value = (tensor.contiguous() for tensor in fresh_kv)
+            else:
+                key, value = self.pack_cached_kv(caches, query)
+        with timer.measure('attention', device=query.device):
+            if npu:
+                output, _ = kernel(
+                    query, key, value, input_layout='TND', num_heads=query.shape[1],
+                    num_key_value_heads=key.shape[1], scale=scale, atten_mask=self.npu_mask,
+                    actual_seq_lengths=self.ends_q, actual_seq_lengths_kv=self.ends_k,
+                    sparse_mode=3, pre_tokens=2147483647, next_tokens=0,
+                )
+            else:
+                size = len(self.ends_q) + 1
+                output = kernel(query, key, value, self.cu_q[:size], self.cu_k[:size],
+                    max(self.query_lengths), max(self.key_lengths),
+                    dropout_p=0.0, softmax_scale=scale, causal=True)
         self.stats['attention_calls'] += 1
         self.stats['packed_query_tokens'] += self.total_q
         self.stats['packed_kv_tokens'] += self.total_k
         return output.reshape(self.total_q, -1)
 
     def record_consumed(self):
-        self.last_event = torch.cuda.Event()
-        self.last_event.record(torch.cuda.current_stream(self.q.device))
+        if self.last_stream is not None:
+            self.last_event = self.runtime.Event()
+            self.last_event.record(self.last_stream)
 
     def snapshot(self):
-        tensors = [self.q, self.k, self.v, self.cu_q, self.cu_k]
+        tensors = [self.q, self.k, self.v, self.cu_q, self.cu_k, self.npu_mask]
         return {**self.stats, 'workspace_bytes': sum(t.numel() * t.element_size() for t in tensors if t is not None)}
+
+
+@torch.no_grad()
+def probe_npu_fused_attention(*, device, dtype, query_heads, kv_heads, head_dim):
+    """Verify TND GQA and right-aligned causality before serving requests."""
+    workspace = PackedAttentionWorkspace('npu_fused_varlen')
+    workspace.prepare([(0, 2, 3), (2, 3, 1)], device=device, dtype=dtype,
+                      query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim)
+    query = torch.zeros((3, query_heads, head_dim), device=device, dtype=dtype).transpose(0, 1).unsqueeze(0)
+    first_keys = torch.zeros((1, kv_heads, 5, head_dim), device=device, dtype=dtype)
+    second_keys = torch.zeros((1, kv_heads, 2, head_dim), device=device, dtype=dtype)
+    first_values = torch.arange(1, 6, dtype=dtype).view(1, 1, 5, 1).to(device).expand_as(first_keys)
+    second_values = torch.full_like(second_keys, 99)
+    output = workspace.attend(query, [(first_keys, first_values), (second_keys, second_values)],
+                              scale=head_dim ** -0.5)
+    expected = torch.tensor([2.5, 3.0, 99.0]).view(3, 1).expand(3, query_heads * head_dim)
+    torch.testing.assert_close(output.float().cpu(), expected, rtol=0, atol=1e-2,
+                               msg=lambda detail: f'NPU fused TND attention failed the cached causal preflight\n{detail}')
