@@ -10,7 +10,7 @@
 # HTTP directly it falls back to an SSH tunnel for its own connection only.
 set -euo pipefail
 
-CASE="${1:?usage: client.sh <ar|sd-cpu|fastsd>}"
+CASE="${1:?usage: client.sh <ar|sd-cpu|fastsd|mindie>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=params.env
 source "$HERE/params.env"
@@ -41,8 +41,13 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 
 TUNNEL_PID=""
+HOST_SAMPLE_PID=""
 cleanup() {
   [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
+  if [[ -n "$HOST_SAMPLE_PID" ]]; then
+    kill "$HOST_SAMPLE_PID" 2>/dev/null || true
+    wait "$HOST_SAMPLE_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -50,7 +55,7 @@ SERVER_URL="$TARGET_URL"
 say() { printf '\n=== %s ===\n' "$*"; }
 
 say "check target at $TARGET_URL"
-if [ "$DRY_RUN" != "1" ]; then
+if [ "$DRY_RUN" != "1" ] && [[ "$CASE" != mindie ]]; then
   if [[ "${EDGE_MANAGED_TUNNEL:-0}" == 1 ]]; then
     echo "using runner-provided target URL"
   elif curl -sf -m 3 "$TARGET_URL/health" >/dev/null 2>&1; then
@@ -78,13 +83,24 @@ if [ "$DRY_RUN" != "1" ]; then
   echo "healthy after ${waited}s"
 fi
 
+if [[ -n "${FASTSD_WINDOW_DURATION_S:-}" ]]; then
+  DATASET_ASSIGNMENT="${DATASET_ASSIGNMENT:-replicate}"
+fi
+
+case "${DATASET_ASSIGNMENT:-shard}" in
+  replicate|shard|assign) ;;
+  *) echo "Invalid DATASET_ASSIGNMENT=$DATASET_ASSIGNMENT" >&2; exit 2 ;;
+esac
+
 DEVICE=cpu
 EXTRA=()
-if [[ "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
-  EXTRA=(--case ar --profile vanilla --server_sched_mode vanilla --no-enable_pipeline
+if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
+  EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
-         --no-overlap_prefill_first_draft --no-kv_prefetch
-         --kv_residency_budget_mb 0)
+         --no-overlap_prefill_first_draft --no-kv_prefetch)
+elif [[ "$CASE" == specedge ]]; then
+  EXTRA=(--server_sched_mode specedge --no-kv_prefetch)
+  EXTRA+=(--enable_pipeline --overlap_prefill_first_draft)
 elif [[ "$CASE" == fastsd* ]]; then
   EXTRA=(--server_sched_mode fastsd)
   if [[ "$CASE" == *nopipeline* ]]; then
@@ -108,6 +124,11 @@ else
          --no-overlap_prefill_first_draft --no-kv_prefetch)
 fi
 
+request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
+if [[ "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
+  request_timeout="${AR_REQUEST_TIMEOUT_S:-${EDGE_REQUEST_TIMEOUT_S:-86400}}"
+fi
+
 ARGS=(
   --case "$CASE"
   --dataset "$DATASET" --data_path "$DATA_PATH"
@@ -115,26 +136,34 @@ ARGS=(
   --arrival_distribution "$ARRIVAL_DISTRIBUTION"
   --arrival_rate "$ARRIVAL_RATE"
   --arrival_seed "$ARRIVAL_SEED"
+  --warmup_requests "${WARMUP_REQUESTS:-0}"
   --target_model "$TARGET_MODEL"
-  --draft_dtype bfloat16 --num_drafts "$INSTANCES" --edge_gpus 1
+  --draft_dtype "${DRAFT_DTYPE:-bfloat16}" --num_drafts "$INSTANCES" --edge_gpus 1
   --max_tokens "$MAX_TOKENS" --gamma "$GAMMA" --seed "$SEED"
-  --verify_method "${VERIFY_METHOD:-greedy}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy eos
+  --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   --edge_threads "$EDGE_THREADS"
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET" --kv_batch_mode varlen
   --edge_use_cpu
-  --request_timeout "${EDGE_REQUEST_TIMEOUT_S:-600}"
-  --timing_max_clock_uncertainty_ms 100
+  --request_timeout "$request_timeout"
+  --timing_max_clock_uncertainty_ms "${TIMING_MAX_CLOCK_UNCERTAINTY_MS:-100}"
   --server_url "$SERVER_URL"
   "${EXTRA[@]}"
   --exp_name "$EXP_DIR"
 )
-if [[ "$CASE" != ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
-  ARGS+=(--draft_model "$DRAFT_MODEL" --max_tasks_per_draft $(( (REQUESTS + INSTANCES - 1) / INSTANCES )))
+if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
+  ARGS+=(--draft_model "$DRAFT_MODEL")
+  max_tasks=$(( (REQUESTS + INSTANCES - 1) / INSTANCES ))
 else
-  ARGS+=(--max_tasks_per_draft "$REQUESTS")
+  max_tasks="$REQUESTS"
+fi
+if [[ "${DATASET_ASSIGNMENT:-shard}" != shard ]]; then
+  ARGS+=(--dataset-assignment "$DATASET_ASSIGNMENT" --max_tasks_per_draft 0)
+else
+  ARGS+=(--max_tasks_per_draft "$max_tasks")
 fi
 
 say "run edge [$RUN] draft_device=$DEVICE"
+echo "DEBUG assignment=${DATASET_ASSIGNMENT:-unset} window=${FASTSD_WINDOW_DURATION_S:-unset}" >&2
 CMD=("$NODE3_PY" edge/edge.py "${ARGS[@]}")
 if [[ -n "${EDGE_CPU_AFFINITY:-}" ]]; then
   command -v taskset >/dev/null 2>&1 || {
@@ -147,6 +176,10 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
   RUN env CUDA_VISIBLE_DEVICES="$DRAFT_GPU" "${CMD[@]}"
 else
+  if [[ "${FASTSD_FINAL_METRICS:-0}" == 1 ]]; then
+    "$NODE3_PY" -m src.final_metrics "$EXP_DIR" "$$" >"$EXP_DIR/host_samples.log" 2>&1 &
+    HOST_SAMPLE_PID=$!
+  fi
   CUDA_VISIBLE_DEVICES="$DRAFT_GPU" timeout "$RUN_TIMEOUT_S" \
     "${CMD[@]}"
 fi

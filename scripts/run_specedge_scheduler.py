@@ -25,7 +25,7 @@ def main():
     p.add_argument('--server-url', default='http://127.0.0.1:8001')
     p.add_argument('--bind', default='127.0.0.1')
     p.add_argument('--port', type=int, default=8001)
-    p.add_argument('--gamma', type=int, choices=[4, 8])
+    p.add_argument('--gamma', type=int, help='fixed draft depth (positive integer)')
     p.add_argument('--instances', '--clients', type=int, dest='instances')
     p.add_argument('--kv-budget-mb', type=int)
     p.add_argument('--target-device', help='override target_device in the shared config')
@@ -53,8 +53,8 @@ def main():
         opts['target_device'] = a.target_device
     elif opts.get('target_device', 'cuda:0') == 'cuda:0':
         opts['target_device'] = os.environ.get('FASTSD_TARGET_DEVICE', 'cuda:0')
-    if opts['gamma'] not in (4, 8) or opts['num_drafts'] < 1:
-        p.error('comparison requires gamma 4 or 8 and a positive client count')
+    if type(opts['gamma']) is not int or opts['gamma'] < 1 or opts['num_drafts'] < 1:
+        p.error('comparison requires a positive integer gamma and a positive client count')
     if opts['kv_residency_budget_mb'] < 0:
         p.error('KV budget must be nonnegative')
     if opts['kv_residency_budget_mb'] > 0 and opts['kv_residency_activation'] == 'bypass':

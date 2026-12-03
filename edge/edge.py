@@ -19,7 +19,7 @@ import requests
 import torch
 from transformers import AutoModelForCausalLM
 
-from src.arrival import poisson_arrival_offsets, shard_samples
+from src.arrival import poisson_arrival_offsets, replica_request_id, shard_samples, source_sample_id
 from src.engine import Decoding
 from src.kvcache import KVCacheModel
 from src.metrics import elapsed_ms, request_latency
@@ -401,7 +401,7 @@ class EdgeClient:
     def __init__(
         self,
         server_url: str,
-        timeout: float = 30.0,
+        timeout: float = 86400.0,
         timing_priority: bool = False,
         clock_uncertainty_limit_ms: float = 10.0,
         clock_recovery_log: str | None = None,
@@ -614,7 +614,7 @@ class EdgeClient:
         return resp["session_id"]
 
     def generate_autoregressive(
-        self, *, prompt: str, task_id: str, max_tokens: int
+        self, *, prompt: str, task_id: str, max_tokens: int, on_token=None
     ) -> Dict[str, Any]:
         """Receive the first AR token separately from the final result."""
         path = "/generate/stream"
@@ -624,12 +624,15 @@ class EdgeClient:
             "prompt": str(prompt),
             "max_tokens": int(max_tokens),
         }
+        if on_token is not None:
+            payload["stream_tokens"] = True
         self._identify_request(path, payload)
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with self._stats_lock:
             self._request_bytes += len(body)
             self._rpc_count += 1
         first_token_at = completion_at = result = None
+        position = 0
         response_bytes = 0
         with self.session.post(f"{self.server_url}{path}", data=body,
                                headers={"Content-Type": "application/json"},
@@ -646,6 +649,13 @@ class EdgeClient:
                 event = json.loads(line)
                 if event.get("event") == "ar_first_token" and first_token_at is None and result is None:
                     first_token_at = received_at
+                elif event.get("event") == "ar_token" and on_token is not None and result is None:
+                    position += 1
+                    if event.get("position") != position:
+                        raise RuntimeError("AR token stream is out of sequence")
+                    if first_token_at is None:
+                        first_token_at = received_at
+                    on_token(received_at, position)
                 elif event.get("event") == "done" and result is None:
                     completion_at = received_at
                     result = event["result"]
@@ -657,6 +667,8 @@ class EdgeClient:
             raise RuntimeError("AR stream ended without a final result")
         if result.get("status") == "ok" and result.get("generated_tokens") and first_token_at is None:
             raise RuntimeError("AR stream completed without a first-token event")
+        if on_token is not None and result.get("status") == "ok" and result.get("generated_tokens") != position:
+            raise RuntimeError("AR token stream count does not match the reported output")
         # These timestamps are observed by the edge process.  Do not reuse the
         # target worker's internal monotonic timestamps: monotonic clocks are
         # process/host local and cannot be compared across machines.
@@ -1013,7 +1025,7 @@ class EdgeRunner(Decoding):
 
     def __init__(self, args: argparse.Namespace):
         super().__init__(args)
-        self.is_target_only_ar = str(getattr(args, "case", "")).lower() in {"ar", "target-only", "target_only"}
+        self.is_target_only_ar = str(getattr(args, "case", "")).lower() in {"ar", "target-only", "target_only", "mindie"}
         if self.is_target_only_ar:
             # The target tokenizer is needed to format prompts, but no draft
             # model is loaded or instantiated on this path.
@@ -1251,7 +1263,7 @@ class EdgeRunner(Decoding):
         if self.args.dataset == "mgsm":
             return (
                 sample["question"].strip(),
-                str(sample.get("question_id", f"mgsm-{proc_id}-{idx}")),
+                str(sample.get("task_id", sample.get("question_id", f"mgsm-{proc_id}-{idx}"))),
             )
         turn_index = max(0, min(int(getattr(self.args, "mt_bench_turns", 1)) - 1, len(sample.get("turns", [])) - 1))
         turns = sample.get("turns") or [""]
@@ -1358,15 +1370,6 @@ class EdgeRunner(Decoding):
                         raise RuntimeError("Warmup output violated its token cap")
             finally:
                 client.release_session(session_id)
-
-    def _release_target_session(self, client: EdgeClient, session_id: str) -> bool:
-        try:
-            client.release_session(session_id)
-        except Exception as exc:
-            self.color_print(f"[SESSION-RELEASE-FAILED] {session_id}: {exc}", 2)
-            return False
-        return True
-
 
     @staticmethod
     def _percentile(values: List[float], q: float) -> float:
@@ -1714,6 +1717,134 @@ class EdgeRunner(Decoding):
             json.dump(summary, f, indent=2, ensure_ascii=True)
         self.color_print(f"[METRICS] wrote summary: {summary_path}", 2)
 
+    def _assigned_samples(self, samples, proc_id):
+        workers = max(1, int(getattr(self.args, "num_drafts", 1)))
+        assignment = getattr(self.args, "dataset_assignment", "shard")
+        if assignment == "assign":
+            path = os.path.join(os.path.dirname(self._resolve_data_file()), f"assignment-{proc_id}.json")
+            with open(path, encoding="utf-8") as stream:
+                entries = json.load(stream)
+            node = os.environ.get("FASTSD_FINAL_NODE", "node1")
+            if any((row["final_node"], row["final_proc_id"]) != (node, proc_id) for row in entries):
+                raise ValueError(f"assignment does not belong to {node}/{proc_id}: {path}")
+            return [(index, {**samples[row["source_index"]], **row}) for index, row in enumerate(entries)]
+        if assignment != "replicate":
+            return shard_samples(samples, num_shards=workers, shard_id=proc_id,
+                                 max_items=int(getattr(self.args, "max_tasks_per_draft", 0)))
+
+        if os.environ.get("FASTSD_FINAL_METRICS") == "1":
+            schedule_file = os.path.join(os.path.dirname(self._resolve_data_file()), f"arrivals-{proc_id}.json")
+            with open(schedule_file, encoding="utf-8") as stream:
+                schedule = json.load(stream)
+            if len(schedule) != len(samples):
+                raise ValueError(f"dataset and arrival plan disagree: {schedule_file}")
+        else:
+            offsets = (poisson_arrival_offsets(len(samples), float(self.args.arrival_rate) / workers,
+                                               int(self.args.arrival_seed) + proc_id)
+                       if self.args.arrival_distribution == "poisson" else [0.0] * len(samples))
+            schedule = enumerate(offsets, start=proc_id * len(samples))
+        node = os.environ.get("FASTSD_FINAL_NODE", "node1")
+        assigned = []
+        for index, (sample, (campaign_index, offset)) in enumerate(zip(samples, schedule, strict=True)):
+            request_id = replica_request_id(self.args.dataset, node, proc_id, index)
+            assigned.append((index, {**sample, "sample_id": request_id, "task_id": request_id,
+                                     "source_sample_id": source_sample_id(sample, index), "source_index": index,
+                                     "campaign_index": campaign_index, "scheduled_arrival_s": offset}))
+        return assigned
+
+    def _scheduled_offsets(self, samples, assigned):
+        if getattr(self.args, "arrival_distribution", "immediate") != "poisson":
+            return None
+        rows = ([sample for _, sample in assigned]
+                if getattr(self.args, "dataset_assignment", "shard") in {"replicate", "assign"} else samples)
+        if rows and all("scheduled_arrival_s" in sample for sample in rows):
+            return [float(sample["scheduled_arrival_s"]) for sample in rows]
+        return poisson_arrival_offsets(len(rows), self.args.arrival_rate, self.args.arrival_seed)
+
+    def _run_final_target_only_worker(self, samples, proc_id: int) -> None:
+        from src import final_metrics
+        from src.mindie_client import MindIEClient
+
+        def format_prompt(sample, index):
+            prompt, task_id = self._sample_prompt(sample, proc_id, index)
+            if self.args.dataset == "mt_bench":
+                prompt = self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}], tokenize=False,
+                    add_generation_prompt=True, enable_thinking=False,
+                )
+            return prompt, task_id
+
+        mindie = self.args.case == "mindie"
+        if mindie:
+            client = MindIEClient(self.args.server_url, timeout=self.args.request_timeout,
+                                  temperature=self.args.temp, top_k=self.args.top_k, top_p=self.args.top_p)
+        else:
+            client = EdgeClient(self.args.server_url, timeout=self.args.request_timeout)
+
+        def generate(prompt, task_id, seed, recorder=None):
+            if mindie:
+                return client.generate(prompt=prompt, max_tokens=self.args.max_tokens, seed=seed)
+            options = {"on_token": recorder.record} if recorder is not None else {}
+            result = client.generate_autoregressive(prompt=prompt, task_id=task_id, max_tokens=self.args.max_tokens, **options)
+            if result.get("status") != "ok":
+                raise RuntimeError(result.get("error") or "target-only generation failed")
+            return result
+
+        try:
+            indexed = self._assigned_samples(samples, proc_id)
+            for warmup_idx in range(self.args.warmup_requests):
+                prompt, _ = format_prompt(samples[0], 0)
+                generate(prompt, f"warmup-{proc_id}-{warmup_idx}",
+                         self.args.seed + proc_id * self.args.warmup_requests + warmup_idx)
+            origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
+            for index, sample in indexed:
+                scheduled = float(sample["scheduled_arrival_s"])
+                if not final_metrics.window_arrival_allowed(origin, scheduled):
+                    break
+                remaining = origin + scheduled - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                if not final_metrics.begin_window_request(self.args.exp_name, proc_id, sample, origin):
+                    break
+                started = time.monotonic()
+                started_epoch = time.time()
+                record = {
+                    "sample_id": sample["sample_id"], "campaign_index": sample["campaign_index"],
+                    "proc_id": proc_id, "scheduled_arrival_s": scheduled,
+                    "actual_arrival_s": started - origin,
+                    "arrival_lag_ms": elapsed_ms(origin + scheduled, started),
+                    "processing_start_epoch_s": started_epoch,
+                    "latency_basis": "offered_arrival",
+                    "latency_source": "mindie_tgi_stream" if mindie else "edge_stream",
+                }
+                try:
+                    prompt, task_id = format_prompt(sample, index)
+                    recorder = None
+                    if not mindie and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1":
+                        recorder = final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, origin)
+                    result = generate(prompt, task_id, self.args.seed + sample["campaign_index"], recorder)
+                    first = result.pop("edge_first_token_monotonic_s")
+                    finished = result.pop("edge_completion_monotonic_s")
+                    release = origin + scheduled
+                    token_count = result["generated_tokens"]
+                    record.update(
+                        result, task_id=task_id, success=True,
+                        ttft_ms=elapsed_ms(release, first) if first is not None else None,
+                        tpot_ms=elapsed_ms(first, finished) / (token_count - 1)
+                        if first is not None and token_count > 1 else None,
+                        e2e_ms=elapsed_ms(release, finished),
+                        service_e2e_ms=elapsed_ms(started, finished),
+                        service_ttft_ms=elapsed_ms(started, first) if first is not None else None,
+                        completion_epoch_s=started_epoch + finished - started,
+                        reference=sample.get("reference", sample.get("answer")),
+                    )
+                except Exception as exc:
+                    record.update(status=final_metrics.window_stop_status(exc), success=False, completion_epoch_s=time.time(),
+                                  error_type=type(exc).__name__, error=str(exc))
+                final_metrics.record_request(self.args.exp_name, proc_id, record)
+        finally:
+            client.close()
+
     def _run_target_only_ar_worker(self, samples, proc_id: int, arrival_origin=None) -> None:
         """Run one concurrent AR edge worker without loading a draft model."""
         from src.common_metrics import IO_STALL_NOT_APPLICABLE
@@ -1727,20 +1858,8 @@ class EdgeRunner(Decoding):
             health = client.health()
             if health.get("status") not in {"ok", "healthy"}:
                 raise RuntimeError(f"Cloud service health check failed: {health}")
-            num_workers = max(1, int(getattr(self.args, "num_drafts", 1)))
-            indexed_samples = shard_samples(
-                samples,
-                num_shards=num_workers,
-                shard_id=proc_id,
-                max_items=int(getattr(self.args, "max_tasks_per_draft", 0)),
-            )
-            arrival_offsets = None
-            if getattr(self.args, "arrival_distribution", "immediate") == "poisson":
-                arrival_offsets = poisson_arrival_offsets(
-                    len(samples),
-                    float(getattr(self.args, "arrival_rate", 1.0)),
-                    int(getattr(self.args, "arrival_seed", 1234)),
-                )
+            indexed_samples = self._assigned_samples(samples, proc_id)
+            arrival_offsets = self._scheduled_offsets(samples, indexed_samples)
             seed_everything(42 + proc_id)
             records = []
             for local_idx, (global_idx, sample) in enumerate(indexed_samples):
@@ -1838,15 +1957,24 @@ class EdgeRunner(Decoding):
         run_started_epoch = time.time()
         run_started = time.monotonic()
         arrival_origin = run_started if getattr(self.args, "arrival_distribution", "immediate") == "poisson" else None
+        final_run = os.environ.get("FASTSD_FINAL_METRICS") == "1"
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
-            futures = [executor.submit(EdgeRunner._run_target_only_ar_worker, self, samples, proc_id, arrival_origin)
-                       for proc_id in range(num_workers)]
+            if final_run:
+                futures = [executor.submit(self._run_final_target_only_worker, samples, proc_id)
+                           for proc_id in range(num_workers)]
+            else:
+                futures = [executor.submit(self._run_target_only_ar_worker, samples, proc_id, arrival_origin)
+                           for proc_id in range(num_workers)]
             errors = []
             for future in futures:
                 try:
                     future.result()
                 except BaseException as exc:
                     errors.append(exc)
+        if final_run:
+            if errors:
+                raise errors[0]
+            return  # final_report.py consumes the incremental request CSVs.
         wallclock = max(0.0, time.monotonic() - run_started)
         run_finished_epoch = time.time()
         records = []
@@ -1982,6 +2110,9 @@ class EdgeRunner(Decoding):
         executor_holder: Dict[str, Any] | None = None,
     ):
         from src.common_metrics import IOStall
+        from src import final_metrics
+
+        final_run = final_metrics.enabled()
 
         # Support CPU device for draft workers
         use_cpu = getattr(self.args, "edge_use_cpu", False)
@@ -2028,7 +2159,7 @@ class EdgeRunner(Decoding):
 
         data_file = self._resolve_data_file()
         with open(data_file, "r") as f:
-            samples = [json.loads(line) for line in f.readlines()]
+            samples = [json.loads(line) for line in f if line.strip()]
         samples = self._expand_mt_bench_samples(samples)
 
         if getattr(self.args, "specedge_comparison", False):
@@ -2036,22 +2167,13 @@ class EdgeRunner(Decoding):
         self._warmup_stateful_requests(client, draft_model, tokenizer, samples, proc_id)
         client.reset_transport_stats()
 
-        indexed_samples = shard_samples(
-            samples,
-            num_shards=self.args.num_drafts,
-            shard_id=proc_id,
-            max_items=self.args.max_tasks_per_draft,
-        )
-        arrival_offsets = None
+        indexed_samples = self._assigned_samples(samples, proc_id)
+        arrival_offsets = self._scheduled_offsets(samples, indexed_samples)
         arrival_origin = None
-        if self.args.arrival_distribution == "poisson":
-            if samples and all("scheduled_arrival_s" in sample for sample in samples):
-                arrival_offsets = [float(sample["scheduled_arrival_s"]) for sample in samples]
-            else:
-                arrival_offsets = poisson_arrival_offsets(
-                    len(samples), self.args.arrival_rate, self.args.arrival_seed
-                )
-            if arrival_barrier is not None:
+        if arrival_offsets is not None:
+            if final_run:
+                arrival_origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
+            elif arrival_barrier is not None:
                 arrival_barrier.wait()
                 if proc_id == 0:
                     arrival_start_time.value = time.monotonic()
@@ -2072,22 +2194,25 @@ class EdgeRunner(Decoding):
             scheduled_arrival_s = 0.0
             if arrival_offsets is not None:
                 scheduled_arrival_s = float(arrival_offsets[global_idx])
+                if not final_metrics.window_arrival_allowed(arrival_origin, scheduled_arrival_s):
+                    break
                 remaining_s = scheduled_arrival_s - (time.monotonic() - arrival_origin)
                 if remaining_s > 0:
                     time.sleep(remaining_s)
                 actual_arrival_s = max(0.0, time.monotonic() - arrival_origin)
             else:
                 actual_arrival_s = 0.0
+            if not final_metrics.begin_window_request(self.args.exp_name, proc_id, sample, arrival_origin):
+                break
             arrival_lag_ms = max(0.0, (actual_arrival_s - scheduled_arrival_s) * 1000.0)
             request_start = time.monotonic()
             request_start_epoch = time.time()
             DIAG.emit("request_start", task_id=sample.get("sample_id"), index=idx, scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s, arrival_lag_ms=arrival_lag_ms, pending_arrived=diag_backlog(arrival_offsets or [], actual_arrival_s, global_idx), local_t0=arrival_origin)
             transport_before = client.snapshot_transport_stats()
             session_id = None
-            session_released = None
             try:
                 session_id = client.init_session()
-                sampling_seed = int(self.args.seed) + int(global_idx)
+                sampling_seed = int(self.args.seed) + int(sample.get("campaign_index", global_idx))
                 verify_method = str(getattr(self.args, "verify_method", "rejection")).lower()
                 draft_top_k = int(getattr(self.args, "draft_top_k", 64))
                 draft_generator = make_generator(sampling_seed, draft_model.device)
@@ -2112,6 +2237,9 @@ class EdgeRunner(Decoding):
                 max_len = input_ids.shape[1] + self.args.max_tokens
                 first_token_time = None
                 first_token_epoch = None
+                token_recorder = (final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, arrival_origin)
+                                  if final_run and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1" else None)
+                defer_token_record = token_recorder is not None and self.args.stop_policy == "dataset"
                 pipeline_enabled = bool(getattr(self.args, "enable_pipeline", True))
                 proactive_enabled = bool(getattr(self.args, "enable_proactive_draft", True))
                 overlap_prefill_first_draft = bool(timing_protocol or getattr(self.args, "overlap_prefill_first_draft", False))
@@ -2546,9 +2674,13 @@ class EdgeRunner(Decoding):
                     prefix, hit_eos = self._truncate_at_eos(
                         prefix, getattr(self.args, "eos_token_ids", tokenizer.eos_token_id), prefix_len
                     )
+                    output_at = time.monotonic() if token_recorder is not None else None
                     if first_token_time is None and prefix.shape[1] > input_ids.shape[1]:
                         first_token_time = time.monotonic()
                         first_token_epoch = time.time()
+                    # The verified output survives a cutoff during draft cache maintenance.
+                    if token_recorder is not None and not defer_token_record:
+                        token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
                     reused_pending_tokens = []
                     reused_pending_prob_rows = []
 
@@ -2609,6 +2741,8 @@ class EdgeRunner(Decoding):
                         pending_ahead_observation = (len(overlap_tokens), ahead_forward_per_token_s, response_delay)
 
                     if hit_eos:
+                        if defer_token_record:
+                            token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
                         if getattr(self.args, "debug_verify_tokens", False):
                             self.color_print(
                                 f"[VERIFY-EDGE-STOP][pid={proc_id}][session={session_id}] reason=eos_token",
@@ -2616,6 +2750,8 @@ class EdgeRunner(Decoding):
                             )
                         break
                     if not getattr(self.args, "specedge_comparison", False) and self._is_degenerate_repeat(prefix, input_ids.shape[1]):
+                        if defer_token_record:
+                            token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
                         self.color_print(
                             f"[VERIFY-EDGE-STOP][pid={proc_id}][session={session_id}] reason=degenerate_repeat",
                             2,
@@ -2632,6 +2768,8 @@ class EdgeRunner(Decoding):
                                 [trunc_ids], device=prefix.device, dtype=prefix.dtype
                             )
                             prefix = torch.cat((input_ids, trunc_tensor), dim=1)
+                            if defer_token_record:
+                                token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
                             self.color_print(
                                 f"[VERIFY-EDGE-STOP][pid={proc_id}][session={session_id}] reason=humaneval_stop_marker",
                                 2,
@@ -2648,11 +2786,16 @@ class EdgeRunner(Decoding):
                                 [trunc_ids], device=prefix.device, dtype=prefix.dtype
                             )
                             prefix = torch.cat((input_ids, trunc_tensor), dim=1)
+                            if defer_token_record:
+                                token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
                             self.color_print(
                                 f"[VERIFY-EDGE-STOP][pid={proc_id}][session={session_id}] reason=gsm8k_next_question_marker",
                                 2,
                             )
                             break
+
+                    if defer_token_record:
+                        token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
 
                 if pending_ahead_observation is not None:
                     generated, cost, stall = pending_ahead_observation
@@ -2669,8 +2812,6 @@ class EdgeRunner(Decoding):
                     for key in ("request_bytes", "response_bytes", "rpc_count",
                                 "retry_count", "replayed_count")
                 }
-                session_released = self._release_target_session(client, session_id)
-
                 generated_text = tokenizer.decode(
                     prefix[0, input_ids.shape[1]:], skip_special_tokens=True
                 )
@@ -2711,7 +2852,6 @@ class EdgeRunner(Decoding):
                 completion_s = completion_time - processing_origin
                 per_task = {
                     "task_id": task_id,
-                    "target_session_released": session_released,
                     "proc_id": int(proc_id),
                     "profile": self.args.profile,
                     "server_sched_mode": self.args.server_sched_mode,
@@ -2852,7 +2992,40 @@ class EdgeRunner(Decoding):
                     per_task["method"] = comparison_method
                 with open(self._metrics_path(proc_id), "a") as f:
                     f.write(json.dumps(per_task, ensure_ascii=True) + "\n")
+                if final_run:
+                    offered_e2e = elapsed_ms(arrival_origin + scheduled_arrival_s, completion_time)
+                    offered_ttft = (elapsed_ms(arrival_origin + scheduled_arrival_s, first_token_time)
+                                    if first_token_time is not None else None)
+                    final_metrics.record_request(self.args.exp_name, proc_id, {
+                        **per_task, "sample_id": sample["sample_id"], "session_id": session_id,
+                        "campaign_index": sample["campaign_index"], "status": "ok", "success": True,
+                        "ttft_ms": offered_ttft, "e2e_ms": offered_e2e,
+                        "tpot_ms": ((offered_e2e - offered_ttft) / (generated_tokens - 1)
+                                    if offered_ttft is not None and generated_tokens > 1 else None),
+                        "service_e2e_ms": request_e2e_ms,
+                        "service_ttft_ms": None if ttft_fallback else ttft_value,
+                        "ttft_fallback_to_e2e": False, "latency_basis": "offered_arrival",
+                        "accepted_tokens": accepted_total, "draft_proposed_tokens": drafted_total,
+                    })
             except Exception as exc:
+                if final_run:
+                    final_metrics.record_request(self.args.exp_name, proc_id, dict(
+                        sample_id=sample["sample_id"], proc_id=proc_id, status=final_metrics.window_stop_status(exc), success=False,
+                        campaign_index=sample["campaign_index"],
+                        processing_start_epoch_s=request_start_epoch, completion_epoch_s=time.time(),
+                        scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s,
+                        arrival_lag_ms=arrival_lag_ms, error_type=type(exc).__name__, error=str(exc),
+                    ))
+                    executor = executor_holder.get("executor") if executor_holder is not None else None
+                    if executor is not None:
+                        _shutdown_executor(executor, wait=True)
+                        executor_holder["executor"] = None
+                    if session_id is not None:
+                        try:
+                            client.release_session(session_id)
+                        except Exception as release_error:
+                            self.color_print(f"Failed to release {session_id}: {release_error}", 2)
+                    continue
                 if self.args.server_sched_mode == "specedge" or os.environ.get("FASTSD_COMPARISON_METHOD"):
                     failure = dict(
                         global_sample_index=global_idx, sample_id=sample.get("sample_id", sample.get("task_id", str(global_idx))),
@@ -2862,9 +3035,6 @@ class EdgeRunner(Decoding):
                     with open(path, "a", encoding="utf-8") as stream:
                         stream.write(json.dumps(failure) + "\n")
                 raise
-            finally:
-                if session_id is not None and session_released is None:
-                    self._release_target_session(client, session_id)
 
 
 
@@ -2874,8 +3044,10 @@ def parse_edge_arguments() -> argparse.Namespace:
     edge_parser.add_argument(
         "--case", type=str, default=os.environ.get("EDGE_CASE", "sd"),
     )
+    edge_parser.add_argument("--dataset", type=str, default=None)
+    edge_parser.add_argument("--dataset-assignment", choices=("replicate", "shard", "assign"), default="shard")
     edge_parser.add_argument("--server_url", type=str, default="http://127.0.0.1:8001")
-    edge_parser.add_argument("--request_timeout", type=float, default=30.0)
+    edge_parser.add_argument("--request_timeout", type=float)
     edge_parser.add_argument("--edge_gpu_start", type=int, default=0)
     edge_parser.add_argument("--edge_gpus", type=int, default=1)
     edge_parser.add_argument(
@@ -2886,11 +3058,16 @@ def parse_edge_arguments() -> argparse.Namespace:
     )
 
     edge_args, remaining = edge_parser.parse_known_args()
+    if edge_args.request_timeout is None:
+        timeout = os.environ.get("EDGE_REQUEST_TIMEOUT_S", "86400")
+        if edge_args.case in {"ar", "target-only", "target_only"}:
+            timeout = os.environ.get("AR_REQUEST_TIMEOUT_S", timeout)
+        edge_args.request_timeout = float(timeout)
 
     original_argv = sys.argv
     try:
         sys.argv = [original_argv[0]] + remaining
-        base_args = parse_arguments()
+        base_args = parse_arguments(target_tokenizer_only=True)
     finally:
         sys.argv = original_argv
 
@@ -2899,6 +3076,9 @@ def parse_edge_arguments() -> argparse.Namespace:
     base_args.edge_gpu_start = edge_args.edge_gpu_start
     base_args.edge_gpus = edge_args.edge_gpus
     base_args.case = edge_args.case
+    base_args.dataset_assignment = edge_args.dataset_assignment
+    if edge_args.dataset is not None:
+        base_args.dataset = edge_args.dataset
     base_args.specedge_comparison = edge_args.specedge_comparison
     if base_args.specedge_comparison:
         from baselines.specedge.integration.settings import check_comparison_sampling

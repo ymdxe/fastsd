@@ -184,7 +184,7 @@ class ArrivalSweepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             result = Path(temporary)
             edge = result / "test_fastsd_h1_A1" / "edge"
-            target = result / "test_fastsd_h1_A1" / "target"
+            target = result / "target"
             edge.mkdir(parents=True)
             target.mkdir()
             record = dict(task_id="HumanEval/0", queue_wait_ms=4, ttft_ms=20, tpot_ms=10, e2e_ms=40,
@@ -194,7 +194,7 @@ class ArrivalSweepTests(unittest.TestCase):
             (edge / "edge_metrics_proc0.jsonl").write_text(json.dumps(record) + "\n")
             arrival.write_json(result / "report.json", [{"complete": True, "expected_requests": 1, "span_s": 0.04}])
             arrival.write_json(target / "energy_metrics.json", {"system_energy_j": 57})
-            arrival.write_json(target / "scheduler_metrics.json", {"cache_transfers": {"h2d_bytes": 0}})
+            arrival.write_json(target / "scheduler_metrics.json", {"fastsd_scheduler": {"cache_transfers": {"h2d_bytes": 0}}})
             row = arrival.summarize(1.6, "test", result, result / "runner.log", 0)
             self.assertTrue(row["complete"])
             self.assertEqual(row["target_queue_wait_p50"], 4)

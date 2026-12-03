@@ -24,6 +24,7 @@ from src.util import parse_arguments
 from src.request_validation import canonicalize_request
 from src.idempotency import IdempotencyCache, IdempotencyConflict
 from src.run_artifacts import replace_json
+from src.tp_runtime import torchrun_rank
 import uvicorn
 import time
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
@@ -42,6 +43,7 @@ _enable_latency_priority: bool = True
 # FastAPI 请求等待表
 _pending: Dict[str, asyncio.Future] = {}
 _pending_first_tokens: Dict[str, asyncio.Future] = {}
+_pending_token_streams: Dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
 _pending_sessions: Dict[str, str] = {}
 _pending_meta: Dict[str, str] = {}
 _pending_task_ids: Dict[str, str] = {}
@@ -61,6 +63,30 @@ _idempotency_cache = IdempotencyCache(
     ttl_s=float(os.environ.get("FASTSD_IDEMPOTENCY_TTL_S", "1800")),
 )
 _metrics_dir: Optional[str] = None
+_worker_checkpoint_lock = threading.Lock()
+
+
+def _persist_failed_worker_checkpoint(proc) -> None:
+    exitcode = proc.exitcode
+    if not _metrics_dir or exitcode in (None, 0):
+        return
+    path = os.path.join(_metrics_dir, "scheduler_metrics.json")
+    with _worker_checkpoint_lock:
+        try:
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    payload = json.load(stream)
+            except (FileNotFoundError, ValueError):
+                payload = {}
+            scheduler = payload.setdefault("fastsd_scheduler", {})
+            if scheduler.get("worker_exitcode") == exitcode:
+                return
+            scheduler.update(metrics_status="partial", worker_exitcode=exitcode)
+            scheduler.setdefault("worker_error", f"target worker exited with code {exitcode}")
+            replace_json(path, payload)
+            _worker_lifecycle("worker_failed", child_pid=proc.pid, exitcode=exitcode)
+        except OSError as exc:
+            print(f"[FASTSD] failed to preserve worker checkpoint: {exc}", file=sys.stderr)
 
 
 def _worker_lifecycle(event: str, **fields) -> None:
@@ -223,7 +249,7 @@ class PrefillRequest(RequestIdentity):
     timing_priority: bool = False
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
 
 
 class PrefillArrivalRequest(RequestIdentity):
@@ -231,7 +257,7 @@ class PrefillArrivalRequest(RequestIdentity):
     task_id: str
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
 
 
 class PrefillTimingRequest(RequestIdentity):
@@ -248,7 +274,7 @@ class PrefillTimingRequest(RequestIdentity):
     T_i_push: Optional[float] = None
     edge_send_time_ns: int
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
 
 
 class PrefillCancelRequest(RequestIdentity):
@@ -281,7 +307,7 @@ class VerifyRequest(RequestIdentity):
     draft_prob_block: Optional[str] = None
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
 
 
 class GenerateRequest(RequestIdentity):
@@ -291,6 +317,7 @@ class GenerateRequest(RequestIdentity):
     task_id: str
     prompt: str
     max_tokens: int = Field(default=400, ge=1)
+    stream_tokens: bool = False
 
 
 class CloudTargetWorker(Decoding):
@@ -298,6 +325,9 @@ class CloudTargetWorker(Decoding):
     云端 target 侧服务：
     仅复用 Decoding 中的 run_target_process_batching。
     """
+
+    def __init__(self, args):
+        super().__init__(args, service_worker=True)
 
     def load_data(self):
         return
@@ -335,6 +365,7 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
     Worker 进程入口（必须是模块级函数，便于 spawn 模式 pickle）。
     """
     mode = os.environ.get("FASTSD_TARGET_MODE", "speculative").lower()
+    cuda_tp = _uses_cuda_tp(args)
     worker = None
     try:
         # The controller owns worker shutdown through the queue sentinel.  A
@@ -363,6 +394,20 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
             worker.run_target_process_autoregressive(worker.tokenizer, req_q, response_queues)
         else:
             worker.run_target_process_batching(worker.tokenizer, req_q, response_queues)
+        if cuda_tp:
+            peers = worker._cuda_tp.finish()
+            scheduler = worker.last_generation_metrics["fastsd_scheduler"]
+            target_tp = scheduler["target_tp"]
+            target_tp["startup_collective"] = worker._cuda_tp.startup_collective
+            target_tp["rank0_forwards"] = worker._cuda_tp.forwards
+            target_tp["worker_ranks"] = peers
+            for peer in peers:
+                target_tp["max_memory"][str(peer["rank"])] = {
+                    key: peer[key] for key in ("max_memory_allocated", "max_memory_reserved")
+                }
+            target_tp["kv_transfer_trace_rank"] = 0
+            torch.distributed.destroy_process_group()
+            worker.persist_target_metrics("complete")
     except BaseException as exc:
         if worker is not None:
             worker.persist_target_metrics("partial", error=exc)
@@ -383,6 +428,8 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
                 pass
         raise
     finally:
+        if cuda_tp and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
         lifecycle_dir = getattr(args, "exp_name", None)
         if lifecycle_dir:
             try:
@@ -411,6 +458,12 @@ def _dispatch_worker_result(message: dict) -> None:
     response_key = message.get("request_id")
     payload = message.get("payload", {})
     with _pending_lock:
+        if payload.get("event") == "ar_token":
+            stream = _pending_token_streams.get(response_key)
+            if stream is not None:
+                loop, token_queue = stream
+                loop.call_soon_threadsafe(token_queue.put_nowait, payload)
+            return
         if payload.get("event") == "ar_first_token":
             future = _pending_first_tokens.pop(response_key, None)
         else:
@@ -431,6 +484,7 @@ def _start_result_dispatcher(loop: asyncio.AbstractEventLoop) -> None:
     从 response_queue 中取结果，唤醒对应的 HTTP 请求 Future。
     """
     def _run():
+        checkpoint_saved = False
         while True:
             if response_queue is None:
                 time.sleep(0.01)
@@ -442,10 +496,14 @@ def _start_result_dispatcher(loop: asyncio.AbstractEventLoop) -> None:
                 # Future forever.  The next request will receive a 503 from
                 # ``_enqueue_and_wait`` as well.
                 if worker_proc is not None and not worker_proc.is_alive():
+                    if not checkpoint_saved:
+                        _persist_failed_worker_checkpoint(worker_proc)
+                        checkpoint_saved = True
                     with _pending_lock:
                         pending = list(_pending.values())
                         _pending.clear()
                         _pending_first_tokens.clear()
+                        _pending_token_streams.clear()
                         _pending_meta.clear()
                         _pending_sessions.clear()
                         _pending_task_ids.clear()
@@ -479,6 +537,8 @@ def health() -> dict:
     with _pending_lock:
         draining = _admission_closed
     worker_alive = bool(worker_proc is not None and worker_proc.is_alive())
+    if worker_proc is not None and not worker_alive:
+        _persist_failed_worker_checkpoint(worker_proc)
     worker_ready = bool(
         worker_alive
         and (_metrics_dir is None or os.path.exists(os.path.join(_metrics_dir, "worker_ready")))
@@ -535,6 +595,7 @@ def _drop_pending_locked(response_key: str, req_id: str | None) -> None:
 
     _pending.pop(response_key, None)
     _pending_first_tokens.pop(response_key, None)
+    _pending_token_streams.pop(response_key, None)
     _pending_meta.pop(response_key, None)
     if req_id is None:
         return
@@ -585,6 +646,23 @@ async def generate(req: GenerateRequest) -> dict:
 async def generate_stream(req: GenerateRequest) -> StreamingResponse:
     request = _ar_request(req)
 
+    async def all_token_events():
+        tokens = asyncio.Queue()
+        completion = asyncio.create_task(_enqueue_and_wait(
+            request, req.session_id or req.task_id, token_stream=tokens))
+        completion.add_done_callback(lambda _: tokens.put_nowait(None))
+        try:
+            while (event := await tokens.get()) is not None:
+                yield json.dumps(event) + "\n"
+            result = await completion
+        except HTTPException as exc:
+            result = {"status": "error", "success": False, "error": exc.detail}
+        finally:
+            if not completion.done():
+                completion.cancel()
+                await asyncio.gather(completion, return_exceptions=True)
+        yield json.dumps({"event": "done", "result": result}) + "\n"
+
     async def events():
         first_token = asyncio.get_running_loop().create_future()
         completion = asyncio.create_task(_enqueue_and_wait(
@@ -603,11 +681,11 @@ async def generate_stream(req: GenerateRequest) -> StreamingResponse:
                 await asyncio.gather(completion, return_exceptions=True)
         yield json.dumps({"event": "done", "result": result}) + "\n"
 
-    return StreamingResponse(events(), media_type="application/x-ndjson",
+    return StreamingResponse(all_token_events() if req.stream_tokens else events(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-transform", "X-Accel-Buffering": "no"})
 
 
-async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None) -> dict:
+async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None, token_stream=None) -> dict:
     if request_queue is None:
         return {"error": "queues_not_initialized"}
     if worker_proc is not None and not worker_proc.is_alive():
@@ -640,6 +718,9 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
         if first_token is not None:
             _pending_first_tokens[response_key] = first_token
             request_dict["stream_first_token"] = True
+        if token_stream is not None:
+            _pending_token_streams[response_key] = (loop, token_stream)
+            request_dict["stream_tokens"] = True
         _pending_sessions[req_id] = response_key
         _pending_meta[response_key] = req_id
         _pending_task_ids[req_id] = str(request_dict.get("task_id", ""))
@@ -657,7 +738,8 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
             ) from exc
 
     try:
-        timeout = float(os.environ.get("FASTSD_REQUEST_TIMEOUT_S", "300"))
+        timeout_name = "AR_REQUEST_TIMEOUT_S" if request_dict.get("task_type") == "ar" else "FASTSD_REQUEST_TIMEOUT_S"
+        timeout = float(os.environ.get(timeout_name, "86400"))
         response = await asyncio.wait_for(fut, timeout=timeout if timeout > 0 else None)
         DIAG.emit("http_result_ready", **diag_req(request_dict))
         return response
@@ -1055,6 +1137,9 @@ def exit_worker() -> dict:
     _persist_idempotency_metrics()
     if request_queue is None:
         return {"status": "queues_not_initialized"}
+    if worker_proc is not None and not worker_proc.is_alive():
+        _persist_failed_worker_checkpoint(worker_proc)
+        return {"status": "worker_exited", "worker_exitcode": worker_proc.exitcode}
     with _pending_lock:
         if _exit_sent:
             # Idempotent: exactly one sentinel is ever published.
@@ -1064,6 +1149,9 @@ def exit_worker() -> dict:
         # is already ahead of None; any later request gets 503.
         _admission_closed = True
         try:
+            if _metrics_dir and os.environ.get("FASTSD_WINDOW_ROUND") == "1":
+                with open(os.path.join(_metrics_dir, "window-cancel"), "w"):
+                    pass
             request_queue.put(None)
         except BaseException as exc:
             _admission_closed = False
@@ -1075,7 +1163,7 @@ def exit_worker() -> dict:
     return {"status": "sent", "draining": True}
 
 
-def _shutdown_worker_process() -> None:
+def _shutdown_worker_process(drain_timeout=30) -> None:
     """Drain and join the target worker when uvicorn itself is stopping."""
 
     global _admission_closed, _exit_sent
@@ -1091,17 +1179,52 @@ def _shutdown_worker_process() -> None:
                     _exit_sent = True
                 except BaseException:
                     _admission_closed = False
-        proc.join(timeout=30)
+        proc.join(timeout=drain_timeout)
     if proc.is_alive():
         _worker_lifecycle("worker_force_terminate", child_pid=proc.pid)
         proc.terminate()
         proc.join(timeout=5)
+    _persist_failed_worker_checkpoint(proc)
     _worker_lifecycle("worker_joined", child_pid=proc.pid, exitcode=proc.exitcode)
+
+
+def _uses_cuda_tp(args):
+    device = getattr(args, "target_device", "cuda:0")
+    if not device or device == "cuda:0":
+        device = os.environ.get("FASTSD_TARGET_DEVICE", "cuda:0")
+    return int(getattr(args, "target_tp_size", 1)) > 1 and str(device).split(":", 1)[0] == "cuda"
+
+
+def _run_tp_peer(args):
+    # The owner's trace uses one device clock. Peer counters are gathered
+    # into the scheduler metrics separately after the last collective.
+    DIAG.enabled = DIAG.active = False
+    DIAG.final_dir = None
+    try:
+        worker = CloudTargetWorker(args)
+        worker._load_target_model_for_service(args.target_model, worker._service_target_device())
+        worker._cuda_tp.serve(args)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+class _TPHTTPServer(uvicorn.Server):
+    async def on_tick(self, counter):
+        # The launcher monitors this HTTP process as rank 0. Reflect the
+        # compute child's termination in the launcher's exit status.
+        if worker_proc.exitcode is not None:
+            return True
+        return await super().on_tick(counter)
 
 
 def main() -> None:
     global request_queue, response_queue, worker_proc, _request_max_tokens, _server_sched_mode, _enable_latency_priority, _metrics_dir
     args = parse_arguments()
+    cuda_tp = _uses_cuda_tp(args)
+    if cuda_tp and torchrun_rank(args.target_tp_size) != 0:
+        _run_tp_peer(args)
+        return
     _metrics_dir = args.exp_name
     if _metrics_dir:
         try:
@@ -1123,10 +1246,15 @@ def main() -> None:
     host = os.environ.get("CLOUD_SERVICE_HOST", "127.0.0.1")
     port = int(os.environ.get("CLOUD_SERVICE_PORT", "8001"))
     try:
-        uvicorn.run(app, host=host, port=port, workers=1)
+        if cuda_tp:
+            _TPHTTPServer(uvicorn.Config(app, host=host, port=port, workers=1)).run()
+        else:
+            uvicorn.run(app, host=host, port=port, workers=1)
     finally:
-        _shutdown_worker_process()
+        _shutdown_worker_process(drain_timeout=15 if cuda_tp else 30)
         _persist_idempotency_metrics()
+    if cuda_tp and worker_proc.exitcode != 0:
+        raise SystemExit(worker_proc.exitcode or 1)
 
 
 if __name__ == "__main__":

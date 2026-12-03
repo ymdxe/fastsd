@@ -293,7 +293,10 @@ def rejection_sample(
         residual = torch.clamp(target_prob_rows[index] - q_dense, min=0.0)
         residual_mass = residual.sum()
         if not torch.isfinite(residual_mass) or float(residual_mass.item()) <= 0.0:
-            raise ValueError("rejection residual distribution has zero probability mass")
+            # Equal distributions have no rejection mass. A numerical or
+            # deterministic boundary rejection still needs a target token.
+            token_out = sample_with_generator(target_prob_rows[index], generator=generator)
+            return index, token_out.reshape(1)
         residual = residual / residual_mass
         token_out = sample_with_generator(residual, generator=generator)
         return index, token_out.reshape(1)

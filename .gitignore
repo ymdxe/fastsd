@@ -111,6 +111,17 @@ runtime.sha256
 .ruff_cache/
 
 # ---- submission: keep source only ----
-scripts/
-tests/
-docs/
+scripts/*
+!scripts/zjh_ab/
+scripts/zjh_ab/*
+!scripts/zjh_ab/check_cuda_tp.py
+!scripts/zjh_ab/final_campaign.py
+!scripts/zjh_ab/final_report.py
+!scripts/zjh_ab/final_workload.py
+!scripts/zjh_ab/runall_final_experiments.sh
+tests/*
+!tests/cuda_tp_cpu_entry.py
+!tests/test_final_campaign.py
+!tests/test_speculative_sampling.py
+docs/*
+!docs/fastsd_final_experiments.md

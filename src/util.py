@@ -140,7 +140,7 @@ def model_zoo(args):
         except (OSError, ValueError, TypeError):
             pass
 
-def parse_arguments():
+def parse_arguments(*, target_tokenizer_only=False):
     """Specified arguments for running scripts."""
     parser = argparse.ArgumentParser(description='args for this file')
 
@@ -419,8 +419,10 @@ def parse_arguments():
         default=8,
         help="max token comparison steps to print per verify request",
     )
-    parser.add_argument("--session_idle_timeout", type=float, default=300.0,
+    parser.add_argument("--session_idle_timeout", type=float, default=0.0,
                         help="release inactive sessions after this many seconds; 0 disables expiry")
+    parser.add_argument("--kv_idle_offload_s", type=float, default=30.0,
+                        help="move idle accelerator KV to CPU after this many seconds; 0 disables idle offload")
     parser.add_argument("--ahead_max_tokens", type=int, default=4,
                         help="independent proactive token cap, including the bridge token")
     parser.add_argument("--kv_headroom_mb", type=float, default=512.0,
@@ -492,6 +494,8 @@ def parse_arguments():
     args = parser.parse_args()
     if args.gamma is None:
         args.gamma = 4 if args.server_sched_mode == "specedge" else 6
+    if args.gamma < 1:
+        parser.error("--gamma must be positive")
     if args.kv_prefetch_implementation not in {"h1", "legacy"}:
         parser.error("--kv_prefetch_implementation must be h1 or legacy")
     if args.arrival_distribution == "poisson" and args.arrival_rate <= 0:
@@ -514,7 +518,7 @@ def parse_arguments():
         parser.error("--min_prefill_chunk_tokens must not exceed --token_budget")
     if args.session_idle_timeout < 0 or args.ahead_max_tokens < 0:
         parser.error("session timeout and ahead limit must be non-negative")
-    for name in ("session_idle_timeout", "kv_headroom_mb", "scheduler_max_wait_s", "kv_transfer_gbps", "kv_overlap_max_slowdown"):
+    for name in ("session_idle_timeout", "kv_idle_offload_s", "kv_headroom_mb", "scheduler_max_wait_s", "kv_transfer_gbps", "kv_overlap_max_slowdown"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
             parser.error(f"--{name} must be finite and non-negative")
@@ -551,8 +555,6 @@ def parse_arguments():
     if args.timing_max_clock_uncertainty_ms < 0:
         parser.error("--timing_max_clock_uncertainty_ms must be non-negative")
     if args.server_sched_mode == "specedge":
-        if args.gamma not in (4, 8):
-            parser.error("SpecEdge comparison uses fixed --gamma 4 or 8")
         if args.kv_residency_budget_mb and args.kv_residency_activation == "bypass":
             parser.error("SpecEdge positive KV budget requires lazy or eager activation")
         args.pipeline_gamma_adapt = False
@@ -584,7 +586,8 @@ def parse_arguments():
     os.makedirs(args.exp_name, exist_ok=True)
     model_zoo(args)
     model_hint = os.path.basename(os.path.normpath(str(args.target_model))).lower()
-    if args.target_tp_size == 1 and any(token in model_hint for token in ('32b', '32-b')):
+    if not target_tokenizer_only and args.target_tp_size == 1 and any(
+            token in model_hint for token in ('32b', '32-b')):
         parser.error(
             'Qwen3-32B requires explicit TARGET_TP_SIZE=2; refusing a TP=1 launch'
         )

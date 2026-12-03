@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import threading
 import time
 
+from .cache_devices import kv_copy_group, kv_copy_stream, kv_layer_device, record_cache_consumer
+from diagnostic_trace import trace as DIAG
 from .cache_protocol import prefetch_horizon, prefetch_pid
 from .cache_residency import CPU_RESIDENT, EMERGENCY_FREE_BYTES
 
@@ -44,7 +46,7 @@ class H1Ticket:
 class CudaH1Copy:
     """Allocate the complete destination before submitting any H2D work."""
 
-    def __init__(self, device):
+    def __init__(self, device, *, devices=()):
         import torch
         from .cache_views import dynamic_cache_from_views
         from .runtime import accelerator_runtime
@@ -54,6 +56,8 @@ class CudaH1Copy:
         self.make_cache = dynamic_cache_from_views
         self.device = torch.device(device)
         self.stream = None
+        self.devices = devices
+        self.peer_streams = {}
 
     def _stream(self):
         if self.stream is None:
@@ -61,6 +65,8 @@ class CudaH1Copy:
         return self.stream
 
     def free_bytes(self):
+        if self.devices:
+            return len(self.devices) * min(self.runtime.mem_get_info(device)[0] for device in self.devices)
         return self.runtime.mem_get_info(self.device)[0]
 
     @staticmethod
@@ -80,9 +86,16 @@ class CudaH1Copy:
         torch = self.torch
         # No buffers/events are allocated after submit() starts the copy.
         with self.runtime.stream(self._stream()):
-            pairs = [tuple(torch.empty_like(t, device=self.device) for t in pair)
-                     for pair in snapshot.cache.to_legacy_cache()]
-            destination = self.make_cache(pairs)
+            pairs = []
+            for index, pair in enumerate(snapshot.cache.to_legacy_cache()):
+                device = kv_layer_device(snapshot.cache, index, self.device)
+                # Allocate on the stream that will write the KV shard.
+                stream = self.stream
+                if self.devices:
+                    stream = kv_copy_stream(self.runtime, stream, self.peer_streams, device)
+                with self.runtime.stream(stream):
+                    pairs.append(tuple(torch.empty_like(t, device=device) for t in pair))
+            destination = self.make_cache(pairs, devices=self.devices)
             start = self.runtime.Event(enable_timing=True)
             done = self.runtime.Event(enable_timing=True)
             # PyTorch creates CUDA events lazily: materialize both before DMA
@@ -92,15 +105,23 @@ class CudaH1Copy:
         return H1Ticket(pid, snapshot, destination, done, start, nbytes, prepared_at)
 
     def submit(self, ticket):
+        if DIAG.final_dir:
+            ticket.submit_mono_s = time.monotonic()
+            ticket.copy_sizes_bytes = []
         with self.runtime.stream(self._stream()):
             ticket.copy_start.record(self.stream)
             ticket.submitted = True
             try:
-                for source_pair, target_pair in zip(ticket.snapshot.cache.to_legacy_cache(),
-                                                    ticket.destination_cache.to_legacy_cache()):
-                    for source, target in zip(source_pair, target_pair):
-                        target.copy_(source, non_blocking=True)
-                        ticket.submitted_bytes += source.numel() * source.element_size()
+                with kv_copy_group(self.runtime, self.stream, self.peer_streams,
+                                   dependency=ticket.copy_start, sharded=bool(self.devices)) as copy:
+                    for source_pair, target_pair in zip(ticket.snapshot.cache.to_legacy_cache(),
+                                                        ticket.destination_cache.to_legacy_cache()):
+                        for source, target in zip(source_pair, target_pair):
+                            copy(source, target)
+                            size = source.numel() * source.element_size()
+                            ticket.submitted_bytes += size
+                            if DIAG.final_dir:
+                                ticket.copy_sizes_bytes.append(size)
             finally:
                 # Also fence a partially submitted copy if submission fails.
                 ticket.copy_done.record(self.stream)
@@ -114,12 +135,9 @@ class CudaH1Copy:
     def copy_ms(ticket):
         return ticket.copy_start.elapsed_time(ticket.copy_done)
 
-    @staticmethod
-    def consume(ticket, compute_stream):
-        # query() already proved completion; no wait_event or synchronize here.
-        for pair in ticket.destination_cache.to_legacy_cache():
-            for tensor in pair:
-                tensor.record_stream(compute_stream)
+    def consume(self, ticket, compute_stream):
+        # query() already proved completion on every device.
+        record_cache_consumer(ticket.destination_cache, self.runtime, compute_stream)
         return ticket.destination_cache
 
     @staticmethod
@@ -331,6 +349,13 @@ class H1Prefetcher:
 
     def _report_locked(self, ticket):
         if not ticket.reported:
+            if DIAG.final_dir and ticket.submitted_bytes:
+                fields = dict(direction="h2d", purpose="prefetch", bytes=ticket.submitted_bytes,
+                              chunk_end=1, **DIAG.ticket_fields(ticket))
+                DIAG.emit("kv_copy_submit", submitted_mono_s=getattr(ticket, "submit_mono_s", None),
+                          copy_sizes_bytes=getattr(ticket, "copy_sizes_bytes", None),
+                          destination_identity=id(ticket.destination_cache), **fields)
+                DIAG.gpu_span("kv_copy", ticket.copy_start, ticket.copy_done, **fields)
             self.metrics["prefetch_copy_ms"] += self.driver.copy_ms(ticket)
             self.metrics["prefetch_copy_count"] += 1
             self.metrics["prefetch_async_completed"] = self.metrics.get("prefetch_async_completed", 0) + 1

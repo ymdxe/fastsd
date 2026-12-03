@@ -3,7 +3,7 @@
 from transformers.cache_utils import DynamicCache
 
 
-def dynamic_cache_from_views(legacy, *, buffers=None):
+def dynamic_cache_from_views(legacy, *, buffers=None, devices=()):
     # Newer Transformers DynamicLayer.update concatenates even the first
     # update. Build initialized empty metadata, then install the actual views.
     # Empty updates never read pinned CPU buffers or launch data copies.
@@ -17,6 +17,8 @@ def dynamic_cache_from_views(legacy, *, buffers=None):
         cache.value_cache = [v for _, v in legacy]
         if hasattr(cache, "_seen_tokens"):
             cache._seen_tokens = legacy[0][0].shape[-2] if legacy else 0
+    if devices:
+        cache._fastsd_devices = tuple(devices)
     if buffers is not None:
         cache._fastsd_buffers = buffers
         if reusable_cache_buffers(cache) is None:

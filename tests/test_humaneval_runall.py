@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from scripts.zjh_ab.shard_humaneval import shard_humaneval
+from scripts.zjh_ab.accept import summarize
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,16 +21,72 @@ ABBA_METHODS = ("fastsd_h1_A1", "fastsd_no_prefetch_B1", "fastsd_no_prefetch_B2"
 
 
 class HumanEvalRunallTests(unittest.TestCase):
+    def test_five_cli_defaults_and_overrides_without_cluster_env(self):
+        command = ["bash", SCRIPTS / "runall_five.sh"]
+        env = {"PATH": os.environ["PATH"]}
+        help_text = subprocess.check_output([*command, "--help"], env=env, text=True)
+        for flag in ("--gamma", "--verify-method", "--temperature", "--batch-size", "--token-budget",
+                     "--kv-cache-budget", "--arrival", "--target-tp-size"):
+            self.assertIn(flag, help_text)
+        defaults = subprocess.check_output([*command, "--plan"], env=env, text=True)
+        self.assertIn("kv_budget_mib=4096 gamma=8 token_budget=288", defaults)
+        self.assertIn("verify=rejection temperature=0.7", defaults)
+        self.assertIn("batch_size=32", defaults)
+        self.assertIn("sd_fastsd_rate=1.6 ar_rate=1.6", defaults)
+        self.assertIn("continuous target batching (batch_size=32 token_budget=288)", defaults)
+        overrides = [*command, "--batchsize=12", "--gamma", "4", "--verify-method", "greedy",
+                     "--temperature=0.2", "--kvcachebudget", "6GiB", "--arrival", "2.5",
+                     "--ar-arrival", "0.06", "--arrival-seed", "2", "--prefetch-implementation", "legacy", "--plan"]
+        env.update(DIAG_GAMMA="7", BATCH_SIZE="8", VERIFY_METHOD="rejection", TEMPERATURE="0.1", ARRIVAL_RATE="1.6")
+        result = subprocess.check_output(overrides, env=env, text=True)
+        self.assertIn("kv_budget_mib=6144 gamma=4 token_budget=60", result)
+        self.assertIn("verify=greedy temperature=0.2", result)
+        self.assertIn("sd_fastsd_rate=2.5 ar_rate=0.06", result)
+        self.assertIn("node_arrival_seeds=2/4446/5557", result)
+        self.assertIn("fastsd fastsd legacy", result)
+        self.assertIn("token_budget=128", subprocess.check_output(
+            [*overrides, "--token-budget=128"], env=dict(env, DIAG_BUDGET="64"), text=True))
+        for args, message in ((["--gamma"], "requires a value"),
+                              (["--n2-gamma", "0"], "N2_GAMMA must be a positive integer"),
+                              (["--argument-that-does-not-exist"], "unknown option"),
+                              (["--target-tp-size", "2", "--target-tp-gpus", "5,5"], "duplicate target")):
+            result = subprocess.run([*command, "--plan", *args], env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(message, result.stderr)
+
+    def test_qwen32b_plan_accepts_npu_tensor_parallel_devices(self):
+        command = ["bash", SCRIPTS / "runall_five.sh", "--suite", "final", "--dataset", "mgsm",
+                   "--target-model", "/models/Qwen3-32B", "--target-tp-size", "2", "--target-tp-gpus", "5,7"]
+        env = {"PATH": os.environ["PATH"]}
+        plan = subprocess.check_output([*command, "--target-backend", "npu", "--plan"], env=env, text=True)
+        self.assertIn("gpu=5,7 tp=2", plan)
+        self.assertIn("target_backend=npu", plan)
+        self.assertNotIn("target_launch_blocked", plan)
+        self.assertNotIn("target_launcher=torchrun", plan)
+
+    def test_qwen32b_plan_accepts_cuda_tensor_parallel_devices(self):
+        env = {"PATH": os.environ["PATH"], "TARGET_BACKEND": "cuda", "TARGET_TP_SIZE": "2",
+               "TARGET_TP_GPUS": "2,3"}
+        plan = subprocess.check_output(["bash", SCRIPTS / "runall_five.sh", "--suite", "final",
+                                        "--dataset", "mgsm", "--target-model", "/models/Qwen3-32B",
+                                        "--tp-master-port", "29517", "--plan"], env=env, text=True)
+        self.assertIn("gpu=2,3 tp=2", plan)
+        self.assertIn("target_backend=cuda", plan)
+        self.assertIn("target_launcher=torchrun --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29517", plan)
+        self.assertNotIn("target_launch_blocked", plan)
+
     def test_plan_lists_four_modes_and_fixed_topology(self):
         env = dict(os.environ)
         for key in ("ARRIVAL_DISTRIBUTION", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_BACKEND"):
             env.pop(key, None)
         plan = subprocess.check_output(["bash", SCRIPTS / "runall_humaneval_128.sh", "--plan"], text=True, env=env)
-        self.assertIn("gpu=0 tp=1 kv_budget_mib=6144", plan)
-        self.assertIn("instances=128 split=20/16/44/48 threads=4 requests=31/31/51/51", plan)
+        self.assertIn("gpu=0 tp=1 kv_budget_mib=4096", plan)
+        self.assertIn("instances=128 split=20/16/44/48 threads=4 requests=3280/2624/7216/7872 (total=20992)", plan)
+        self.assertIn("dataset_assignment=replicate samples_per_draft=164", plan)
         self.assertIn("AR: 128 edge instances (20/16/44/48), no draft model", plan)
         self.assertIn("relay_bind=0.0.0.0", plan)
         self.assertIn("target_backend=npu", plan)
+        self.assertIn("target_attention_backend=npu_fused_varlen", plan)
         self.assertIn("node3_url=http://202.199.13.149:41004 node4_url=http://127.0.0.1:41003", plan)
         self.assertIn("arrival_distribution=poisson", plan)
         self.assertEqual(plan.split("label serve_mode prefetch\n")[1].splitlines(), [
@@ -54,8 +111,8 @@ class HumanEvalRunallTests(unittest.TestCase):
             ["bash", SCRIPTS / "runall_fastsd_abba.sh", "--plan"], text=True,
             env=env,
         )
-        self.assertIn("gpu=0 tp=1 kv_budget_mib=6144", plan)
-        self.assertIn("instances=128 split=20/16/44/48 threads=4 requests=31/31/51/51 (total=164)", plan)
+        self.assertIn("gpu=0 tp=1 kv_budget_mib=4096", plan)
+        self.assertIn("instances=128 split=20/16/44/48 threads=4 requests=3280/2624/7216/7872 (total=20992)", plan)
         self.assertIn("arrival_distribution=poisson fastsd_rate=1.6", plan)
         self.assertEqual(plan.split("label serve_mode prefetch\n")[1].splitlines(), [
             f"{method} {mode} {implementation}"
@@ -172,6 +229,7 @@ set -euo pipefail
 RUNALL_SUITE=fastsd_abba REPORT_TITLE=FASTSD-ABBA
 ROUNDS=('fastsd_h1_A1 fastsd h1' 'fastsd_no_prefetch_B1 fastsd-noprefetch disabled')
 REPORT=/unused ROOT=/unused RUN_TAG=trial RUN_GAMMA=4 RUN_BUDGET=32 RUN_KV_BUDGET_MB=6144 TOTAL_REQUESTS=164
+TARGET_ATTENTION_BACKEND=npu_fused_varlen
 LOCAL_PY=report_stub
 log() { echo "$*" >&2; }
 run_round() { echo "$1 $KV_PREFETCH_IMPLEMENTATION"; return 1; }
@@ -215,7 +273,9 @@ ssh() {
   printf 'ssh %s\n' "$*" >> "$TEST_ROOT/trace"
   [[ "$*" != *owned-pids* ]] || return 0
   [[ "$*" != *owns-port* ]] || return 1
-  if [[ "$*" == *'status '* ]]; then printf '0\n'; fi
+  if [[ "$*" == *'status '* ]]; then
+    if [[ "$*" == *target.job.json* ]]; then printf 'running\n'; else printf '0\n'; fi
+  fi
   if [[ "$*" == *mem_get_info* ]]; then printf '32768\n'; fi
 }
 export -f ssh
@@ -231,12 +291,20 @@ scp() {
   printf '{}\n' > "$dest"
 }
 rsync() {
-  local node="${@: -1}"
+  local source="${@: -2:1}" node="${@: -1}"
   printf 'rsync %s\n' "$*" >> "$TEST_ROOT/trace"
   [[ "$node" != *:* ]] || return 0
   node="${node%/}"
+  if [[ "$source" == npu:*/target/ ]]; then
+    printf '{"fastsd_scheduler":{"metrics_status":"complete","target_backend":"npu","target_attention_backend":"npu_fused_varlen","packed_attention":{"attention_calls":17}}}\n' > "$node/scheduler_metrics.json"
+    printf '{}\n' > "$node/idempotency_metrics.json"
+    printf 'target ready\n' > "$node/target.log"
+    return 0
+  fi
+  if [[ "$node" == */edge.log ]]; then printf 'edge complete\n' > "$node"; return 0; fi
   printf '{"task_id":"%s","generated_tokens":9,"e2e_ms":100,"ttft_ms":20,"tpot_ms":10,"processing_start_epoch_s":1,"completion_epoch_s":1.1}\n' "${node##*/}" > "$node/edge_metrics_proc0.jsonl"
 }
+timeout() { shift; "$@"; }
 curl() { printf '{"status":"ok"}\n'; }
 check_edge_cpu() { return 0; }
 check_host_port() { printf 'port %s %s %s\n' "$1" "$4" "${7:-127.0.0.1}" >> "$TEST_ROOT/trace"; }
@@ -244,7 +312,11 @@ kill_tunnel_port() { printf 'cleanup %s %s\n' "$1" "$4" >> "$TEST_ROOT/trace"; }
 mkdir -p "$N1_EXP_ROOT/logs"
 touch "$N1_EXP_ROOT/logs/trial_fastsd_h1_A1.edge.log"
 sync_all
-run_round trial_fastsd_h1_A1 4 32 fastsd 0 0 1
+run_round trial_fastsd_h1_A1 "$TARGET_GAMMA" "$RUN_BUDGET" fastsd 0 0 1 0 "$RUN_KV_BUDGET_MB"
+curl() { printf '{"status": "failed", "worker_alive": false}\n'; }
+wait_status=0
+wait_edges trial_fastsd_h1_A1 || wait_status=$?
+[[ "$wait_status" == 2 ]]
 '''
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -256,7 +328,11 @@ run_round trial_fastsd_h1_A1 4 32 fastsd 0 0 1
                        N1_DRAFTS="20", N2_DRAFTS="16", N3_DRAFTS="44", N4_DRAFTS="48",
                        N1_REQUESTS="31", N2_REQUESTS="31", N3_REQUESTS="51", N4_REQUESTS="51", EDGE_THREADS="4",
                        PORT_BASE="41003", TUNNEL_BASE="41004", MANUAL_TUNNEL="0", SKIP_SYNC="0", TARGET_BACKEND="npu")
-            result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, timeout=8)
+            result = subprocess.run(["bash", "-c", command, "four-node-test",
+                                     "--gamma", "8", "--n1-gamma", "4", "--n3-gamma", "16", "--n4-gamma", "12",
+                                     "--batch-size", "12", "--temperature", "0.3",
+                                     "--verify-method", "rejection", "--draft-top-k", "32", "--kv-cache-budget", "3G",
+                                     "--prefetch-chunk-kib", "2048"], env=env, capture_output=True, text=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
             trace = (root / "trace").read_text()
             jobs = (root / "state/jobs.tsv").read_text()
@@ -266,6 +342,16 @@ run_round trial_fastsd_h1_A1 4 32 fastsd 0 0 1
             self.assertRegex(trace, r"node3 .*TARGET_URL=http://202.199.13.149:41004 .*client.sh fastsd")
             self.assertRegex(trace, r"-J node2 npu .*INSTANCES=48 .*EDGE_THREADS=4 .*EDGE_MANAGED_TUNNEL=1 TARGET_URL=http://127.0.0.1:41003")
             self.assertRegex(trace, r"-J node2 npu .*TARGET_BACKEND=npu FASTSD_TARGET_DEVICE=npu:0 ASCEND_RT_VISIBLE_DEVICES=0")
+            self.assertIn("TARGET_ATTENTION_BACKEND=npu_fused_varlen", trace)
+            self.assertRegex(trace, r"local .*BATCH_SIZE=12 GAMMA=4 TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"node2 .*BATCH_SIZE=12 GAMMA=8 TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"node3 .*BATCH_SIZE=12 GAMMA=16 TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"-J node2 npu .*BATCH_SIZE=12 GAMMA=12 TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"-J node2 npu .*BATCH_SIZE=12 GAMMA=16 TOKEN_BUDGET=204 .*serve.sh fastsd")
+            self.assertEqual(trace.count("TEMPERATURE=0.3 TOP_K=0 TOP_P=1 DRAFT_TOP_K=32 VERIFY_METHOD=rejection"), 5)
+            self.assertIn("KV_RESIDENCY_BUDGET_MB=3072", trace)
+            self.assertIn("KV_PREFETCH_CHUNK_KB=2048", trace)
+            self.assertRegex(trace, r"rsync .*'-J' 'node2'.*npu:/dev/shm/fastsd_exp/target/trial_fastsd_h1_A1/target/")
             self.assertRegex(trace, r"-J node2 npu .*ASCEND_RT_VISIBLE_DEVICES=0 /npu/python .*mem_get_info.* npu:0")
             self.assertNotIn("nvidia-smi", trace)
             self.assertRegex(trace, r"-J node2 npu .* status /edge4/runtime/node4/trial_fastsd_h1_A1/edge.job.json")
@@ -281,14 +367,52 @@ run_round trial_fastsd_h1_A1 4 32 fastsd 0 0 1
             condition = root / "test/trial_fastsd_h1_A1"
             self.assertEqual(len(list((condition / "edge").glob("edge_metrics_proc0_node*.jsonl"))), 4)
             self.assertEqual(json.loads((condition / "edge/edge_metrics_proc0_node4.jsonl").read_text())["task_id"], "node4")
+            self.assertTrue((condition / "raw/node4/edge.log").is_file())
+            self.assertTrue((condition / "target/energy_metrics.json").is_file())
             report = root / "report.json"
             subprocess.run([sys.executable, SCRIPTS / "accept.py", condition,
-                            "--expected-requests", "4", "--json-output", report], capture_output=True, check=True)
-            self.assertTrue(json.loads(report.read_text())[0]["complete"])
+                            "--expected-requests", "4", "--expected-attention-backend", "npu_fused_varlen",
+                            "--json-output", report], capture_output=True, check=True)
+            row = json.loads(report.read_text())[0]
+            self.assertTrue(row["complete"])
+            self.assertTrue(row["attention_backend_verified"])
+            self.assertEqual(row["power_status"], "unavailable_npu")
             (condition / "target/target.log").write_text("RuntimeError: NPU out of memory\n")
             subprocess.run([sys.executable, SCRIPTS / "accept.py", condition,
                             "--expected-requests", "4", "--json-output", report], capture_output=True, check=True)
             self.assertTrue(json.loads(report.read_text())[0]["oom"])
+
+    def test_accept_resolves_sibling_target_and_rejects_failed_or_unverified_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            condition = root / "fastsd"
+            edge, target = condition / "edge", root / "target"
+            edge.mkdir(parents=True)
+            target.mkdir()
+            (edge / "edge_metrics_proc0.jsonl").write_text('{"task_id":"HumanEval/0"}\n')
+            metrics_path = target / "scheduler_metrics.json"
+            scheduler = dict(metrics_status="complete", target_backend="npu",
+                             target_attention_backend="npu_fused_varlen", packed_attention={"attention_calls": 1})
+            metrics_path.write_text(json.dumps({"fastsd_scheduler": scheduler}))
+            self.assertTrue(summarize(str(condition), 1, "npu_fused_varlen")["complete"])
+            self.assertEqual(summarize(str(condition), 2, "npu_fused_varlen")["status"], "incomplete")
+
+            scheduler["metrics_status"] = "partial"
+            metrics_path.write_text(json.dumps({"fastsd_scheduler": scheduler}))
+            self.assertEqual(summarize(str(condition), 2, "npu_fused_varlen")["status"], "failed")
+
+            scheduler.update(metrics_status="complete", target_attention_backend="sdpa_per_sequence")
+            metrics_path.write_text(json.dumps({"fastsd_scheduler": scheduler}))
+            row = summarize(str(condition), 1, "npu_fused_varlen")
+            self.assertFalse(row["attention_backend_verified"])
+            self.assertEqual(row["status"], "failed")
+
+            scheduler.update(target_attention_backend="npu_fused_varlen", packed_attention={"attention_calls": 0})
+            metrics_path.write_text(json.dumps({"fastsd_scheduler": scheduler}))
+            self.assertFalse(summarize(str(condition), 1, "npu_fused_varlen")["attention_backend_verified"])
+
+            (condition / "target").mkdir()
+            self.assertIn("TARGET_MISSING", summarize(str(condition), 1, "npu_fused_varlen")["issues"])
 
     def test_cpu_preflight_warns_or_blocks_when_node4_has_no_spare_cores(self):
         definitions = (SCRIPTS / "runall_five.sh").read_text().split('\ncd "$ROOT"\n')[0]
@@ -325,12 +449,40 @@ run_round trial_fastsd_h1_A1 4 32 fastsd 0 0 1
                                         ("--temp", "0.7"), ("--top_k", "10"), ("--top_p", "0.9")):
                         self.assertEqual(flags[flags.index(flag) + 1], value)
 
+    def test_serve_cuda_tp_runs_torchrun_with_remapped_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "torchrun"
+            launcher.write_text('#!/bin/bash\nprintf "%s\\n" "$CUDA_VISIBLE_DEVICES" "$FASTSD_TARGET_DEVICE" "$TARGET_TP_GPUS" "$@"\n')
+            launcher.chmod(0o755)
+            python = Path(directory) / "python"
+            python.symlink_to(sys.executable)
+            env = dict(os.environ, NODE2_PY=str(python), POWER_MONITOR="0", FASTSD_FINAL_METRICS="0",
+                       EXP_ROOT=directory, TARGET_BACKEND="cuda", FASTSD_TARGET_DEVICE="",
+                       TARGET_TP_SIZE="2", TARGET_TP_GPUS="2,3")
+            for mode, port in (("ar", "29517"), ("sd-cpu", "0"), ("fastsd", "0")):
+                with self.subTest(mode=mode, port=port):
+                    result = subprocess.run(["bash", SCRIPTS / "serve.sh", mode],
+                                            env=dict(env, TP_MASTER_PORT=port),
+                                            check=True, text=True, capture_output=True)
+                    flags = result.stdout.splitlines()
+                    self.assertEqual(flags[:3], ["2,3", "cuda:0", "0,1"])
+                    self.assertIn("--nproc_per_node=2", flags)
+                    self.assertIn("--master_addr=127.0.0.1", flags)
+                    self.assertIn(f"--master_port={port}", flags)
+                    self.assertEqual("--rdzv_endpoint=127.0.0.1:0" in flags, port == "0")
+                    self.assertIn("cloud/cloud_service.py", flags)
+                    self.assertEqual(flags[flags.index("--target_tp_gpus") + 1], "0,1")
+
     def test_serve_npu_backend_passes_npu_device_to_cloud(self):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, NODE2_PY="/bin/echo", POWER_MONITOR="0", EXP_ROOT=directory,
-                       TARGET_BACKEND="npu", FASTSD_TARGET_DEVICE="", TARGET_TP_SIZE="1", TARGET_TP_GPUS="3")
+                       TARGET_BACKEND="npu", FASTSD_TARGET_DEVICE="", TARGET_TP_SIZE="1", TARGET_TP_GPUS="3",
+                       TARGET_ATTENTION_BACKEND="npu_fused_varlen", RUN_NAME="trial")
             flags = shlex.split(subprocess.check_output(["bash", SCRIPTS / "serve.sh", "fastsd"], env=env, text=True))
             self.assertEqual(flags[flags.index("--target_device") + 1], "npu:0")
+            self.assertEqual(flags[flags.index("--target_attention_backend") + 1], "npu_fused_varlen")
+            self.assertEqual(flags[flags.index("--session_idle_timeout") + 1], "90")
+            self.assertEqual(Path(flags[flags.index("--exp_name") + 1]), Path(directory) / "trial/target")
 
     def test_sharder_rejects_duplicates_and_wrong_counts_before_writing(self):
         with tempfile.TemporaryDirectory() as directory:

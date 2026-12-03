@@ -1,0 +1,188 @@
+{
+  "models_root": "/mnt/nfs0/zhangh/models",
+  "workloads": {
+    "M1": {
+      "dataset": "gsm8k",
+      "target": "Qwen3-8B",
+      "draft": "Qwen3-0.6B",
+      "main_requests": 1319,
+      "target_path": "/home/zhangh/models/Qwen3-8B",
+      "n4_target_path": "/home/zhangh/models/Qwen3-8B",
+      "node4_draft_path": "/home/zhangh/models/Qwen3-0.6B"
+    },
+    "M2": {
+      "dataset": "mgsm",
+      "target": "Qwen3-32B",
+      "draft": "Qwen3-1.7B",
+      "main_requests": 110,
+      "launcher_env": {
+        "TARGET_BACKEND": "cuda",
+        "TARGET_ATTENTION_BACKEND": "flash_attn_varlen",
+        "TARGET_TP_SIZE": 2,
+        "TARGET_TP_GPUS": "2,3",
+        "GPU_HOST": "zhangh@node2.sanzo.top",
+        "GPU_REPO": "/home/hdd/zhangh/workspace/new_new_fastsd",
+        "GPU_PY": "/home/hdd/zhangh/envs/new_fastsd/bin/python",
+        "TARGET_ON_N2": "1",
+        "N4_TARGET_URL": "http://node2.sanzo.top:41003",
+        "N4_HOST": "npu",
+        "N4_REPO": "/home/zhangh/workspace/code",
+        "N4_PY": "/home/zhangh/workspace/code/run_npu_python.sh",
+        "N2_HOST": "zhangh@node2.sanzo.top",
+        "N2_REPO": "/home/hdd/zhangh/workspace/new_new_fastsd",
+        "N2_PY": "/home/hdd/zhangh/envs/new_fastsd/bin/python",
+        "N3_HOST": "zhangh@10.66.0.2",
+        "N3_REPO": "/home/zhangh/workspace/new_new_fastsd",
+        "N3_PY": "/home/zhangh/venvs/fastsd_cpu/bin/python",
+        "ALLOW_EXTERNAL_N4_EDGE": "1"
+      },
+      "target_path": "/mnt/nfs0/zhangh/models/Qwen3-32B",
+      "n4_target_path": "/home/zhangh/models/Qwen3-32B",
+      "node4_draft_path": "/home/zhangh/models/Qwen3-1.7B",
+      "edge_target_path": "/mnt/nfs0/zhangh/models/Qwen3-32B"
+    },
+    "M3": {
+      "dataset": "mt_bench",
+      "target": "Llama-2-7B",
+      "draft": "TinyLlama-1.1B",
+      "main_requests": 80,
+      "target_path": "/home/zhangh/models/Llama-2-7B",
+      "n4_target_path": "/home/zhangh/models/Llama-2-7B",
+      "node4_draft_path": "/home/zhangh/models/TinyLlama-1.1B"
+    },
+    "M4": {
+      "dataset": "humaneval",
+      "target": "deepseek-coder-6.7b-instruct",
+      "draft": "deepseek-coder-1.3b-instruct",
+      "main_requests": 164,
+      "target_path": "/mnt/nfs0/zhangh/models/deepseek-coder-6.7b-instruct",
+      "n4_target_path": "/home/zhangh/models/deepseek-coder-6.7b-instruct",
+      "node4_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-instruct",
+      "edge_target_path": "/mnt/nfs0/zhangh/models/deepseek-coder-6.7b-instruct",
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-instruct",
+      "node2_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-instruct",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-instruct"
+    }
+  },
+  "cpu_profiles": {
+    "gold6248r": {
+      "cpu_model": "6248R",
+      "node": 2,
+      "drafts": 8,
+      "gamma": 4
+    },
+    "gold5218r": {
+      "cpu_model": "5218R",
+      "node": 1,
+      "drafts": 8,
+      "gamma": 4
+    },
+    "platinum8360h": {
+      "cpu_model": "8360H",
+      "node": 3,
+      "drafts": 16,
+      "gamma": 8
+    }
+  },
+  "draft_splits": {
+    "8": [
+      2,
+      2,
+      4,
+      0
+    ],
+    "16": [
+      3,
+      3,
+      10,
+      0
+    ],
+    "32": [
+      6,
+      6,
+      20,
+      0
+    ],
+    "64": [
+      12,
+      12,
+      40,
+      0
+    ],
+    "96": [
+      18,
+      18,
+      60,
+      0
+    ],
+    "128": [
+      30,
+      8,
+      90,
+      0
+    ],
+    "256": [
+      38,
+      28,
+      95,
+      95
+    ]
+  },
+  "repetitions": 3,
+  "duration_s": 900,
+  "warmup_s": 60,
+  "grace_s": 0,
+  "max_round_s": 1800,
+  "seed": 1234,
+  "edge_threads": 2,
+  "gamma": 8,
+  "batch_size": 128,
+  "token_budget": null,
+  "verify_method": "rejection",
+  "temperature": 0.7,
+  "top_k": 0,
+  "top_p": 0.8,
+  "draft_top_k": 64,
+  "max_tokens": 400,
+  "warmup_requests": 1,
+  "sweep_requests": 1024,
+  "base_rate_rps": 1.6,
+  "offered_rates_rps": [
+    0.8,
+    1.2,
+    1.6,
+    2.0,
+    2.4,
+    2.8,
+    3.2,
+    3.6,
+    4.0
+  ],
+  "mechanism_drafts": 128,
+  "kv_budget_mib": {
+    "low": 27648,
+    "high": 27648
+  },
+  "slo_rounding_ms": {
+    "ttft_ms": 10,
+    "tpot_ms": 1,
+    "e2e_ms": 100
+  },
+  "priority_workloads": [
+    "M2",
+    "M4"
+  ],
+  "no_offload": {
+    "low": true,
+    "high": false
+  },
+  "kv_high_ratio": 0.9,
+  "kv_low_ratio": 0.2,
+  "kv_idle_offload_s": 30,
+  "node_gammas": {
+    "node1": 8,
+    "node2": 8,
+    "node3": 16,
+    "node4": 8
+  }
+}

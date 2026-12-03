@@ -112,6 +112,8 @@ def set_thread_device(device: Any, set_device: Optional[Callable[[Any], None]] =
 def iter_execution_phases(
     job: Any,
     run_batch: Callable[[list], dict],
+    *,
+    stop_requested: Optional[Callable[[], bool]] = None,
 ):
     """Yield the Verify then Prefill phases of one admitted plan.
 
@@ -121,6 +123,10 @@ def iter_execution_phases(
     in an engine-local closure) makes the exact production behaviour testable
     without loading a model.
     """
+
+    if stop_requested is not None and stop_requested():
+        yield ExecutionOutcome(job=job, phase="cancelled")
+        return
 
     verify_responses = {}
     if job.verify_batch:
@@ -139,6 +145,10 @@ def iter_execution_phases(
             phase="verify",
             final=False,
         )
+    if stop_requested is not None and stop_requested():
+        yield ExecutionOutcome(job=job, phase="cancelled")
+        return
+
     prefill_responses = run_batch(job.prefill_batch) if job.prefill_batch else {}
     yield ExecutionOutcome(
         job=job,
@@ -170,11 +180,12 @@ def make_forward_batch_runner(
     return run_batch
 
 
-def make_forward_job_runner(run_batch: Callable[[list], dict]):
+def make_forward_job_runner(run_batch: Callable[[list], dict], *,
+                            stop_requested: Optional[Callable[[], bool]] = None):
     """Build the engine's executor job: a two-phase forward-only generator."""
 
     def run_job(job: Any):
-        yield from iter_execution_phases(job, run_batch)
+        yield from iter_execution_phases(job, run_batch, stop_requested=stop_requested)
 
     return run_job
 
@@ -471,7 +482,7 @@ class CacheResidency:
             self._next_epoch += 1
             self.epochs[pid] = self._next_epoch
         return CacheSnapshot.capture(cache, session_epoch=self.epochs[pid],
-                                     content_version=self.versions.get(pid, 0))
+                                     content_version=self.versions.get(pid, 0), owner=pid)
 
     def claim_locked(self, pid, cache, job_id):
         snapshot = self.snapshot_locked(pid, cache)

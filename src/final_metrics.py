@@ -1,0 +1,192 @@
+"""Incremental CSV recording and measurement gate for the final campaign."""
+import csv
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+def enabled():
+    return os.environ.get("FASTSD_FINAL_METRICS") == "1"
+
+
+WINDOW_DEFAULTS = dict(duration_s=900, warmup_s=60, grace_s=120, max_round_s=1800)
+
+
+def validate_window(duration_s, warmup_s, grace_s, max_round_s):
+    if not all(type(value) is int for value in (duration_s, warmup_s, grace_s, max_round_s)):
+        raise ValueError("round timings must be integer seconds")
+    if not 600 <= duration_s <= 1500 or not 0 <= warmup_s < duration_s:
+        raise ValueError("require 600 <= duration_s <= 1500 and 0 <= warmup_s < duration_s")
+    if grace_s < 0 or not duration_s + warmup_s + grace_s <= max_round_s <= 3600:
+        raise ValueError("require grace_s >= 0 and duration_s + warmup_s + grace_s <= max_round_s <= 3600")
+
+
+def window_arrival_allowed(origin, offset):
+    if "FASTSD_WINDOW_DURATION_S" not in os.environ:
+        return True
+    cutoff = min(origin + int(os.environ["FASTSD_WINDOW_DURATION_S"]),
+                 time.monotonic() + float(os.environ["FASTSD_WINDOW_CUTOFF_EPOCH"]) - time.time())
+    return max(origin + offset, time.monotonic()) < cutoff
+
+
+def begin_window_request(directory, worker, sample, origin):
+    """Admit an assigned request and persist its start before the first RPC."""
+    if "FASTSD_WINDOW_DURATION_S" not in os.environ:
+        return True
+    if not window_arrival_allowed(origin, sample["scheduled_arrival_s"]):
+        return False
+    with (Path(directory) / f"starts-{worker}.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(dict(sample_id=sample["sample_id"], node=os.environ["FASTSD_FINAL_NODE"],
+                                     proc_id=worker, started_epoch_s=time.time())) + "\n")
+    return True
+
+
+def window_stop_status(error):
+    for cause in (error, error.__cause__, error.__context__):
+        if cause is not None and "timeout" in type(cause).__name__.lower():
+            return "timeout"
+    return "failed"
+
+
+def await_measurement(directory, worker):
+    """Register a warmed worker and translate the common epoch to its local clock."""
+    path = Path(directory)
+    (path / f"ready-{worker}").touch()
+    deadline = time.monotonic() + float(os.environ.get("FASTSD_FINAL_GATE_TIMEOUT_S", "1800"))
+    gate = path / "measurement-start"
+    while time.monotonic() < deadline:
+        try:
+            epoch = float(gate.read_text())
+        except FileNotFoundError:
+            time.sleep(.1)
+            continue
+        origin = time.monotonic() + (epoch - time.time())
+        if origin <= time.monotonic():
+            raise RuntimeError("measurement gate arrived after its start epoch")
+        return origin
+    raise TimeoutError("measurement gate was not released")
+
+
+REQUEST_FIELDS = (
+    "run_id", "node", "sample_id", "task_id", "proc_id", "status", "success",
+    "generated_tokens", "input_token_count", "ttft_ms", "tpot_ms", "e2e_ms",
+    "scheduled_arrival_s", "actual_arrival_s", "arrival_lag_ms", "queue_wait_ms",
+    "processing_start_epoch_s", "completion_epoch_s", "accepted_tokens",
+    "draft_proposed_tokens", "error_type", "error", "stop_reason", "raw_json",
+)
+
+
+def record_request(directory, worker, record):
+    row = {**record, "run_id": os.environ.get("FASTSD_FINAL_RUN_ID"),
+           "node": os.environ.get("FASTSD_FINAL_NODE"), "raw_json": json.dumps(record)}
+    path = Path(directory) / f"requests-{worker}.csv"
+    with path.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, REQUEST_FIELDS, extrasaction="ignore")
+        if handle.tell() == 0:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+TOKEN_FIELDS = ("run_id", "node", "proc_id", "sample_id", "elapsed_s", "output_position",
+                "output_tokens", "ttft_ms", "output_gap_ms")
+
+
+class TokenRecorder:
+    """Persist output chunks as seen at the edge, including unfinished requests."""
+
+    def __init__(self, directory, worker, sample, origin):
+        self.path = Path(directory) / f"tokens-{worker}.csv"
+        self.identity = dict(run_id=os.environ["FASTSD_FINAL_RUN_ID"], node=os.environ["FASTSD_FINAL_NODE"],
+                             proc_id=worker, sample_id=sample["sample_id"])
+        self.origin = origin
+        self.arrival = origin + float(sample["scheduled_arrival_s"])
+        self.position = 0
+        self.last_output = None
+
+    def record(self, at, position):
+        if position <= self.position:
+            return
+        row = dict(self.identity, elapsed_s=at - self.origin, output_position=position,
+                   output_tokens=position - self.position,
+                   ttft_ms=(at - self.arrival) * 1000 if self.last_output is None else None,
+                   output_gap_ms=(at - self.last_output) * 1000 if self.last_output is not None else None)
+        with self.path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, TOKEN_FIELDS)
+            if handle.tell() == 0:
+                writer.writeheader()
+            writer.writerow(row)
+        self.position = position
+        self.last_output = at
+
+
+def read_pairs(path):
+    try:
+        return dict(line.split(":", 1) for line in Path(path).read_text().splitlines() if ":" in line)
+    except OSError:
+        return {}
+
+
+def number_file(path):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def sample_host(directory, parent_pid, interval=1):
+    """Linux host snapshots and readable powercap counters, sampled until the job exits."""
+    run_id = os.environ.get("FASTSD_FINAL_RUN_ID")
+    node = os.environ.get("FASTSD_FINAL_NODE")
+    directory = Path(directory)
+    info = read_pairs("/proc/cpuinfo")
+    packages = sorted(Path("/sys/class/powercap").glob("*rapl:[0-9]*"))
+    packages = [p for p in packages if p.name.count(":") == 1]
+    start = {"run_id": run_id, "node": node, "hostname": socket.gethostname(),
+             "cpu_model": info.get("model name", "").strip() or None,
+             "logical_cpus": os.cpu_count(), "affinity_cpus": sorted(os.sched_getaffinity(0)),
+             "kernel": os.uname().release}
+    previous = None
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    fields = ("run_id", "node", "timestamp_epoch_s", "timestamp_monotonic_s", "cpu_util_pct",
+              "mem_total_kib", "mem_available_kib", "rapl_json")
+    with (directory / "hardware.csv").open("x", newline="") as hardware:
+        writer = csv.DictWriter(hardware, start)
+        writer.writeheader()
+        writer.writerow({**start, "affinity_cpus": json.dumps(start["affinity_cpus"])})
+    with (directory / "host_samples.csv").open("x", newline="") as samples:
+        writer = csv.DictWriter(samples, fields)
+        writer.writeheader()
+        while os.getppid() == parent_pid:
+            now_epoch, now_mono = time.time(), time.monotonic()
+            memory = read_pairs("/proc/meminfo")
+            cpu = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+            total, idle = sum(cpu), cpu[3] + cpu[4]
+            util = (100 * (1 - (idle - previous[1]) / (total - previous[0]))
+                    if previous and total > previous[0] else None)
+            previous = total, idle
+            rapl = {p.name: {"energy_uj": number_file(p / "energy_uj"),
+                             "max_energy_range_uj": number_file(p / "max_energy_range_uj")}
+                    for p in packages}
+            writer.writerow(dict(run_id=run_id, node=node, timestamp_epoch_s=now_epoch,
+                                 timestamp_monotonic_s=now_mono, cpu_util_pct=util,
+                                 mem_total_kib=memory.get("MemTotal", "").split()[0] if memory else None,
+                                 mem_available_kib=memory.get("MemAvailable", "").split()[0] if memory else None,
+                                 rapl_json=json.dumps(rapl) if rapl else None))
+            samples.flush()
+            if stopping:
+                break
+            time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sample_host(sys.argv[1], int(sys.argv[2]))

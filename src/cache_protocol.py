@@ -43,11 +43,12 @@ class CacheSnapshot:
     content_version: int = 0
     valid_len: int = 0
     source_identity: int = 0
+    owner: object = None
 
     @classmethod
-    def capture(cls, cache, *, session_epoch=0, content_version=0):
+    def capture(cls, cache, *, session_epoch=0, content_version=0, owner=None):
         return cls(cache, session_epoch, content_version,
-                   int(cache.get_seq_length()), id(cache))
+                   int(cache.get_seq_length()), id(cache), owner)
 
 
 @dataclass(eq=False)

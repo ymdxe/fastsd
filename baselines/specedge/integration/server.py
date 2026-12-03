@@ -19,6 +19,7 @@ import yaml
 
 INTEGRATION_ROOT = Path(__file__).resolve().parent
 SPECEDGE_ROOT = INTEGRATION_ROOT.parent / "official"
+sys.path.insert(0, str(INTEGRATION_ROOT.parents[2]))
 sys.path.insert(0, str(SPECEDGE_ROOT / "src"))
 sys.path.insert(0, str(SPECEDGE_ROOT / "src" / "script"))
 

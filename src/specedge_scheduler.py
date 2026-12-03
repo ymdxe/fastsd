@@ -49,7 +49,7 @@ class WorkerInbox(queue.Queue):
 
 
 def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
-                     control, maintenance, sealed, phase_done, clock=time.monotonic):
+                     control, maintenance, sealed, phase_done, clock=time.monotonic, stop_requested=None):
     """One owner, one sealed batch. execute delivers responses synchronously."""
     selected = {}
     batch_id = 0
@@ -60,9 +60,18 @@ def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
         release([pid])
         reject(req, error)
 
+    def cancel_for_snapshot():
+        if stop_requested is None or not stop_requested():
+            return False
+        for pid in list(selected):
+            discard(pid, 'target worker stopped at snapshot cutoff')
+        return True
+
     try:
         while not stopping:
             while len(selected) < limit:
+                if cancel_for_snapshot():
+                    return
                 try:
                     msg = inbox.get_nowait() if selected else inbox.get(timeout=0.25)
                 except queue.Empty:
@@ -100,6 +109,8 @@ def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
             prefills = [[req] for req in selected.values() if req['task_type'] == 'prefill']
             verifies = [req for req in selected.values() if req['task_type'] == 'verify']
             for phase in [*prefills, verifies]:
+                if cancel_for_snapshot():
+                    return
                 live = []
                 for req in phase:
                     if inbox.cancelled(req):

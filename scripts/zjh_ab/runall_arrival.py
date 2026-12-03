@@ -17,6 +17,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.zjh_ab.latency_percentiles import latency_values, read_records, successful
+from scripts.zjh_ab.accept import load_scheduler, target_artifact_dir
 from src.common_metrics import percentile, summarize_requests
 
 
@@ -26,7 +27,8 @@ ROUND_LABEL = "fastsd_h1_A1"
 FIELDS = (
     "rate", "method", "n", "complete", "oom", "gpu_util_avg", "target_queue_wait_p50",
     "target_queue_wait_p95", "ttft_p50", "ttft_p95", "tpot_p50", "tpot_p95", "e2e_p50", "e2e_p95",
-    "tok_s", "goodput_tok_s", "h2d_bytes", "evictions", "io_stall_ms", "energy_j", "status",
+    "tok_s", "goodput_tok_s", "h2d_bytes", "evictions", "io_stall_ms", "energy_j", "power_status",
+    "target_attention_backend", "attention_backend_verified", "status",
 )
 OOM_PATTERN = re.compile(r"(?:CUDA|NPU) out of memory|\bOutOfMemoryError\b|cudaErrorMemoryAllocation", re.I)
 
@@ -170,14 +172,14 @@ def summarize(rate, run_id, result, log, returncode):
     expected_n = accepted.get("expected_requests", 164)
     condition = result / f"{run_id}_{ROUND_LABEL}"
     edge = condition / "edge"
-    target = condition / "target"
+    target = Path(target_artifact_dir(condition))
     records = read_records(edge.glob("edge_metrics_proc*.jsonl"))
     valid = [record for record in records if successful(record)]
     task_ids = {row.get("task_id", row.get("sample_id")) for row in valid}
     span = number(accepted.get("span_s"))
     metrics = summarize_requests(records, method="fastsd", dataset="humaneval",
                                  workload_hash=None, run_id=run_id, wallclock_s=span if span and span > 0 else None)
-    scheduler = load_json(target / "scheduler_metrics.json")
+    scheduler = load_scheduler(condition)
     energy = load_json(target / "energy_metrics.json")
     transfers = scheduler.get("cache_transfers") or {}
     residency = scheduler.get("kv_residency") or {}
@@ -196,6 +198,8 @@ def summarize(rate, run_id, result, log, returncode):
         status = "edge_failure"
     elif complete:
         status = "complete"
+    elif accepted.get("status") == "failed":
+        status = "failed"
     elif accepted and (len(valid) != expected_n or len(task_ids) != expected_n or None in task_ids):
         status = "incomplete"
     else:
@@ -204,10 +208,14 @@ def summarize(rate, run_id, result, log, returncode):
     if not util_path.is_file():
         util_path = target / "gpu_power.txt"
     gpu_avg, gpu_n, gpu_indices = gpu_utilization(util_path, target_measurement_window(valid))
+    if gpu_avg is None and (gpu_avg := number(energy.get("gpu_util_avg"))) is not None:
+        gpu_n = energy.get("gpu_util_samples", 0)
+        gpu_indices = energy.get("sampled_gpu_indices", [])
     growing, medians = queue_trend(valid)
     slo_goodput = number(metrics["goodput_tok_s_slo"])
     row = dict(rate=rate, run_id=run_id, method="fastsd", n=len(valid), complete=complete, oom=oom,
-               status=status, edge_failure=edge_failure, returncode=returncode, error=f"runner exit {returncode}" if returncode else None,
+               status=status, edge_failure=edge_failure, returncode=returncode,
+               error="; ".join(accepted.get("issues", [])) or (f"runner exit {returncode}" if returncode else None),
                result_dir=str(result), expected_n=expected_n, span_basis=accepted.get("span_basis"),
                observed_n=len(records), gpu_util_avg=gpu_avg, gpu_util_samples=gpu_n, gpu_indices=gpu_indices,
                queue_wait_growing=growing,
@@ -216,7 +224,10 @@ def summarize(rate, run_id, result, log, returncode):
                goodput_basis="successful_completion" if slo_goodput is None else "configured_slo",
                h2d_bytes=transfers.get("h2d_bytes"), evictions=residency.get("residency_evictions"),
                io_stall_ms=metrics["io_stall"]["total_ms"], io_stall_available_count=metrics["io_stall"]["available_count"],
-               energy_j=energy.get("system_energy_j", energy.get("energy_j")))
+               energy_j=energy.get("system_energy_j", energy.get("energy_j")),
+               power_status=accepted.get("power_status", energy.get("measurement_status")),
+               target_attention_backend=accepted.get("target_attention_backend"),
+               attention_backend_verified=accepted.get("attention_backend_verified"))
     if "wait_priority_config" in scheduler:
         row["wait_priority_config"] = scheduler["wait_priority_config"]
     queue_key = ("target_prefill_queue_wait_ms" if any(
@@ -331,7 +342,10 @@ def run_sweep(args, report, rounds, *, sweep="arrival", fixed_rate=None):
         with (report / f"{sweep}_summary.tsv").open("w", encoding="utf-8", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=fields, delimiter="\t", extrasaction="ignore", restval="")
             writer.writeheader()
-            writer.writerows(rows)
+            comparison_fields = ("gpu_util_avg", "tok_s", "goodput_tok_s", "h2d_bytes", "evictions",
+                                 "io_stall_ms", "energy_j", "target_queue_wait_p50", "target_queue_wait_p95",
+                                 "ttft_p50", "ttft_p95", "tpot_p50", "tpot_p95", "e2e_p50", "e2e_p95")
+            writer.writerows(row if row["complete"] else {**row, **dict.fromkeys(comparison_fields)} for row in rows)
         write_json(report / f"{sweep}_summary.json", summary)
     print(f"Report: {report}")
     if not lambda_sweep:

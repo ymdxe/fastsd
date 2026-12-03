@@ -27,7 +27,7 @@ class LauncherIntegration(unittest.TestCase):
             common = [
                 sys.executable, str(root / "scripts/run_specedge_scheduler.py"),
                 "--role", "cloud", "--target-model", "target", "--draft-model", "draft",
-                "--workload", str(root / "configs/baselines/specedge_smoke.jsonl"),
+                "--workload", str(root / "configs/baselines/specedge_smoke.jsonl"), "--gamma", "16",
                 "--run-dir", str(run_dir), "--instances", "128", "--target-device", "npu:0",
                 "--print-only",
             ]
@@ -41,6 +41,7 @@ class LauncherIntegration(unittest.TestCase):
                 with patch.object(sys, "argv", ["test", *plan["argv"][3:]]):
                     args = parse_arguments()
                 self.assertEqual((plan["instances"], args.num_drafts), (128, 128))
+                self.assertEqual(args.gamma, 16)
                 self.assertEqual(args.target_device, "npu:0")
                 self.assertEqual((args.verify_method, args.temp, args.top_p, args.top_k), ("rejection", 0.7, 0.8, 0))
                 self.assertEqual(args.kv_prefetch, method == "fastsd_full")
@@ -56,24 +57,25 @@ class TargetIntegration(unittest.TestCase):
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=48,
             num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)).eval()
         prompts = [[2,3,4], [7,6], [5,8,9,3]]
+        depths = [4, 8, 16]
         proposals, expected = [], []
         with torch.no_grad():
-            for i, prompt in enumerate(prompts):
+            for i, (prompt, depth) in enumerate(zip(prompts, depths)):
                 ids = list(prompt)
-                for _ in range(3):
+                for _ in range(depth + 1):
                     ids.append(int(model(torch.tensor([ids])).logits[0,-1].argmax()))
                 suffix = ids[len(prompt):]
-                accepted = i  # zero, partial, all (two submitted candidates)
-                proposed = suffix[:2]
-                if i < 2:
-                    proposed[i] = (proposed[i] + 1) % 32
+                accepted = (0, 1, depth)[i]  # zero, partial, all
+                proposed = suffix[:depth]
+                if accepted < depth:
+                    proposed[accepted] = (proposed[accepted] + 1) % 32
                 proposals.append(proposed)
-                expected.append((len(prompt) + accepted, suffix[i]))
+                expected.append((len(prompt) + accepted, suffix[accepted]))
 
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode','specedge',
                 '--exp_name', temp, '--batch_size','3', '--token_budget','1','--min_prefill_chunk_tokens','1',
-                '--target_device','cpu','--kv_residency_budget_mb','1', '--target_dtype','float32']))
+                '--target_device','cpu','--kv_residency_budget_mb','1', '--target_dtype','float32', '--gamma','16']))
             args = parse_arguments()
             args.vocab_size = 32
             self.assertFalse(args.pipeline_gamma_adapt)
@@ -97,7 +99,7 @@ class TargetIntegration(unittest.TestCase):
                 replies[pid].append(payload)
                 if payload.get('prefill_ok') or payload.get('status') == 'prefill_ok':
                     inbox.put(dict(proc_id=pid, task_type='verify', tail_only=True, prefix_len=len(prompts[pid]),
-                                   gamma=2, draft_output=proposals[pid]))
+                                   gamma=depths[pid], draft_output=proposals[pid]))
                     if pid == 2:
                         inbox.put(dict(proc_id='bad',task_type='verify',prefix_len=1,gamma=0,draft_output=[1]))
                         inbox.put(None)
@@ -117,7 +119,7 @@ class TargetIntegration(unittest.TestCase):
             self.assertIn('error', replies['bad'][0])
             metrics = worker.last_generation_metrics['fastsd_scheduler']
             self.assertEqual(metrics['kv_residency']['victim_policy'], 'lru')
-            self.assertEqual(metrics['query_tokens'], 15)
+            self.assertEqual(metrics['query_tokens'], sum(map(len, prompts)) + sum(depths))
             self.assertEqual([metrics[k] for k in ['prefetch_candidates','lookahead_build_count','prefetch_bytes','cache_sessions']], [0]*4)
     def test_existing_schedulers(self):
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
@@ -136,12 +138,20 @@ class TargetIntegration(unittest.TestCase):
                 source, replies = queue.Queue(), defaultdict(queue.Queue)
                 for pid in range(2):
                     source.put(dict(proc_id=pid, task_type='prefill', draft_output=[1,2],prefix_len=2))
+                if mode == 'vanilla':
+                    source.put(dict(proc_id=0, control_type='session_release', response_key='release'))
+                    source.put(dict(proc_id=0, task_type='verify', draft_output=[1, 2, 3],
+                                    prefix_len=2, gamma=1, response_key='verify_after_release'))
                 source.put(None)
                 worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), source, replies)
                 self.assertEqual([replies[i].get_nowait()['status'] for i in range(2)], ['prefill_ok']*2)
                 self.assertEqual(planner.called, mode == 'fastsd')
                 if mode != 'fastsd':
                     self.assertEqual([list(call.args[3]) for call in forwards.call_args_list], [[0],[1]])
+                if mode == 'vanilla':
+                    self.assertEqual(replies['release'].get_nowait()['status'], 'released')
+                    self.assertEqual(replies['verify_after_release'].get_nowait()['error'],
+                                     'session has no target cache; prefill required')
 
     def test_rejection_and_eos(self):
         from edge.edge import EdgeRunner

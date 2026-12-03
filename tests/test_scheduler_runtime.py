@@ -609,6 +609,29 @@ class PrefetchRetryTests(unittest.TestCase):
 
 
 class ExecutorLifecycleTests(unittest.TestCase):
+    def test_snapshot_cancels_prefill_after_verify(self):
+        from types import SimpleNamespace
+
+        cutoff = threading.Event()
+        forwarded = []
+        runner = make_forward_job_runner(
+            lambda batch: forwarded.extend(batch) or {"verify": "result"},
+            stop_requested=cutoff.is_set,
+        )
+        job = SimpleNamespace(verify_batch=["verify"], prefill_batch=["prefill"])
+        phases = runner(job)
+        verify = next(phases)
+        self.assertEqual(verify.verify_responses, {"verify": "result"})
+        self.assertFalse(verify.final)
+        cutoff.set()
+        cancelled, = list(phases)
+        self.assertTrue(cancelled.final)
+        self.assertEqual(cancelled.phase, "cancelled")
+        self.assertEqual(forwarded, ["verify"])
+        already_cancelled, = list(runner(job))
+        self.assertEqual(already_cancelled.phase, "cancelled")
+        self.assertEqual(forwarded, ["verify"])
+
     def test_stop_unblocks_unconsumed_phase_ack_without_advancing(self):
         advanced = threading.Event()
 

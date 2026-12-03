@@ -137,10 +137,16 @@ class NPURuntimeTests(unittest.TestCase):
             self.assertEqual(read_npu_metric(2, 1, "usages"), 81)
             self.assertEqual(run.call_args.args[0], ["npu-smi", "info", "-t", "usages", "-i", "2", "-c", "1"])
 
-    def test_npu_tp_request_fails_before_cuda_probe(self):
+    def test_npu_tp_uses_npu_runtime_without_cuda_probe(self):
         arguments = SimpleNamespace(target_device="npu:0", target_tp_size=2, target_tp_gpus="0,1")
-        with patch.object(torch.cuda, "is_available", side_effect=AssertionError("CUDA queried")):
-            with self.assertRaisesRegex(ValueError, "HCCL"):
+        backend = Mock()
+        backend.is_available.return_value = True
+        backend.device_count.return_value = 2
+        with patch.object(torch.cuda, "is_available", side_effect=AssertionError("CUDA queried")), patch(
+                "src.tp_runtime.accelerator_runtime", return_value=backend):
+            self.assertEqual(configured_tp(arguments), (2, [0, 1]))
+            backend.device_count.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "outside the visible NPU device set"):
                 configured_tp(arguments)
 
     def test_hccl_runtime_binds_local_rank_and_checks_world_size(self):
@@ -149,6 +155,7 @@ class NPURuntimeTests(unittest.TestCase):
         distributed.is_initialized.return_value = False
         distributed.get_backend.return_value = "hccl"
         distributed.get_world_size.return_value = 2
+        distributed.get_rank.return_value = 1
         launcher = dict(MASTER_ADDR="127.0.0.1", MASTER_PORT="29500", RANK="1", LOCAL_RANK="1", WORLD_SIZE="2")
         with patch.dict(os.environ, launcher), patch.object(torch, "distributed", distributed), patch(
                 "src.tp_runtime.accelerator_runtime", return_value=backend):
@@ -201,6 +208,21 @@ class NPURuntimeTests(unittest.TestCase):
             self.assertEqual(scheduler["metrics_status"], "partial")
             self.assertEqual(scheduler["target_backend"], "npu")
             self.assertIn("load failed", scheduler["worker_error"])
+
+    def test_worker_signal_preserves_checkpoint_counters_and_marks_partial(self):
+        from cloud import cloud_service
+
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = Path(directory) / "scheduler_metrics.json"
+            metrics.write_text(json.dumps({"fastsd_scheduler": {"metrics_status": "running",
+                                                                  "target_backend": "npu", "cache_sessions": 12}}))
+            with patch.object(cloud_service, "_metrics_dir", directory), patch.object(
+                    cloud_service, "worker_proc", SimpleNamespace(exitcode=-9, pid=123, is_alive=lambda: False)):
+                cloud_service.health()
+            scheduler = json.loads(metrics.read_text())["fastsd_scheduler"]
+            self.assertEqual(scheduler["metrics_status"], "partial")
+            self.assertEqual(scheduler["worker_exitcode"], -9)
+            self.assertEqual(scheduler["cache_sessions"], 12)
 
 
 @unittest.skipUnless(os.environ.get("FASTSD_TEST_NPU") == "1", "requires Ascend NPU")

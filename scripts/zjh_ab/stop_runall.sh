@@ -51,7 +51,7 @@ if [[ -f "$STATE_DIR/jobs.tsv" ]]; then
       if [[ -n "${NPU_PROXY_JUMP:-}" && "$host" == "${N4_HOST:-}" ]]; then
         route=(-J "$NPU_PROXY_JUMP")
       fi
-      ssh "${SSH_OPTS[@]}" "${route[@]}" "$host" "$command" || failed=1
+      ssh "${SSH_OPTS[@]}" ${route[@]+"${route[@]}"} "$host" "$command" || failed=1
     fi
   done < <(tac "$STATE_DIR/jobs.tsv")
 fi

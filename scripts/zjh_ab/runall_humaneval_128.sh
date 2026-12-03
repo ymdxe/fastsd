@@ -14,7 +14,16 @@ export N4_EXP_ROOT="${N4_EXP_ROOT:-$N4_REPO/runtime/node4}"
 export N1_RELAY_IP="${N1_RELAY_IP:-202.199.13.149}"
 export CPU_RESERVE_CORES="${CPU_RESERVE_CORES:-4}" CPU_LOAD_WARN_ONLY="${CPU_LOAD_WARN_ONLY:-1}"
 export ARRIVAL_DISTRIBUTION="${ARRIVAL_DISTRIBUTION:-poisson}"
-export TARGET_ON_N2=0 TARGET_GPU="${TARGET_GPU:-0}" DIAG_KV_BUDGET_MB="${DIAG_KV_BUDGET_MB:-6144}"
+default_target_backend=cuda
+if [[ "$N4_DRAFTS" != 0 ]]; then
+  default_target_backend=npu
+fi
+if [[ "${TARGET_BACKEND:-$default_target_backend}" == npu ]]; then
+  export TARGET_ATTENTION_BACKEND="${TARGET_ATTENTION_BACKEND:-npu_fused_varlen}"
+else
+  export TARGET_ATTENTION_BACKEND="${TARGET_ATTENTION_BACKEND:-sdpa_per_sequence}"
+fi
+export TARGET_ON_N2=0 TARGET_GPU="${TARGET_GPU:-0}" DIAG_KV_BUDGET_MB="${DIAG_KV_BUDGET_MB:-4096}"
 export HUMANEVAL_SOURCE="${HUMANEVAL_SOURCE:-$ROOT/data/humaneval.jsonl}"
 export GPU_HOST="${GPU_HOST:-zhangh@node1.sanzo.top}"
 export N2_HOST="${N2_HOST:-zhangh@node2.sanzo.top}"

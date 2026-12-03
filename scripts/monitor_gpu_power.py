@@ -201,12 +201,18 @@ def _query_npu(binary, timeout_s, chips):
     rows, errors = [], []
     for index, (card, chip) in sorted(chips.items()):
         readings = {}
+        power_start = time.monotonic()
+        power_wall_start = time.time()
         for kind in ("power", "usages"):
             try:
                 readings[kind] = read_npu_metric(card, chip, kind, binary=binary, timeout_s=timeout_s)
             except (ValueError, subprocess.SubprocessError, OSError) as exc:
                 errors.append(f"npu-smi {kind} device {index}: {exc}")
-        rows.append(GpuSample(0, time.monotonic(), datetime.now().astimezone().isoformat(), index,
+            if kind == "power":
+                # Timestamp the power query itself. Reading usage can take another CLI call.
+                power_offset = (time.monotonic() - power_start) / 2
+        timestamp = datetime.fromtimestamp(power_wall_start + power_offset).astimezone().isoformat()
+        rows.append(GpuSample(0, power_start + power_offset, timestamp, index,
                               f"NPU {card}/{chip}", readings.get("power"), readings.get("usages"),
                               None, None, (time.monotonic() - started) * 1000.0))
     return rows, errors, (time.monotonic() - started) * 1000.0
@@ -215,44 +221,56 @@ def _query_npu(binary, timeout_s, chips):
 def write_npu_campaign_energy(samples_path, scheduler_path, output):
     from src.run_artifacts import replace_json
 
-    scheduler = json.loads(scheduler_path.read_text(encoding="utf-8"))["fastsd_scheduler"]
+    scheduler = {}
+    if scheduler_path.is_file():
+        payload = json.loads(scheduler_path.read_text(encoding="utf-8"))
+        scheduler = payload.get("fastsd_scheduler", payload)
     start = scheduler.get("campaign_start_monotonic_s")
     end = scheduler.get("campaign_end_monotonic_s")
-    with samples_path.open(encoding="utf-8") as stream:
-        lines = stream.readlines()
+    lines = samples_path.read_text(encoding="utf-8").splitlines() if samples_path.is_file() else []
     interval = next((float(line.split("=", 1)[1]) / 1000 for line in lines
                      if line.startswith("# interval_ms=")), 1.0)
     samples, utilization = {}, []
     for row in csv.reader(line for line in lines if not line.startswith("#")):
         if len(row) != 10:
             continue
-        index = int(row[3])
-        timestamp = float(row[1])
+        try:
+            index = int(row[3])
+            timestamp = float(row[1])
+        except ValueError:
+            continue
         samples.setdefault(index, []).append((timestamp, _number(row[5])))
         util = _number(row[6])
         if start is not None and end is not None and start <= timestamp <= end and util is not None:
             utilization.append(util)
     energy_j, covered_s, powers = 0.0, 0.0, []
-    if start is not None and end is not None and end > start and len(samples) == 1:
-        points = sorted(next(iter(samples.values())), key=lambda point: point[0])
-        for (before, power_before), (after, power_after) in zip(points, points[1:]):
-            left, right = max(before, start), min(after, end)
-            if (power_before is None or power_after is None or right <= left
-                    or after - before > 5 * interval):
-                continue
-            slope = (power_after - power_before) / (after - before)
-            left_power = power_before + slope * (left - before)
-            right_power = power_before + slope * (right - before)
-            energy_j += (left_power + right_power) * 0.5 * (right - left)
-            covered_s += right - left
-            powers.extend((left_power, right_power))
+    expected = set(scheduler.get("target_npu_indices") or samples)
+    if start is not None and end is not None and end > start and expected and expected <= samples.keys():
+        device_coverage = []
+        for index in sorted(expected):
+            points = sorted(samples[index], key=lambda point: point[0])
+            coverage = 0.0
+            for (before, power_before), (after, power_after) in zip(points, points[1:]):
+                left, right = max(before, start), min(after, end)
+                if (power_before is None or power_after is None or right <= left
+                        or after - before > 5 * interval):
+                    continue
+                slope = (power_after - power_before) / (after - before)
+                left_power = power_before + slope * (left - before)
+                right_power = power_before + slope * (right - before)
+                energy_j += (left_power + right_power) * 0.5 * (right - left)
+                coverage += right - left
+                powers.extend((left_power, right_power))
+            device_coverage.append(coverage)
+        if len(expected) == 1 or all(abs(value - (end - start)) < 0.01 for value in device_coverage):
+            covered_s = min(device_coverage)
     replace_json(output, {
         "system_energy_j": energy_j if covered_s else None,
         "system_duration_s": end - start if start is not None and end is not None else None,
         "system_sampled_duration_s": covered_s,
         "system_avg_power_w": energy_j / covered_s if covered_s else None,
-        "system_peak_power_w": max(powers, default=None),
-        "system_power_p95_w": _percentile(powers, 0.95),
+        "system_peak_power_w": max(powers, default=None) if len(expected) == 1 else None,
+        "system_power_p95_w": _percentile(powers, 0.95) if len(expected) == 1 else None,
         "gpu_util_avg": sum(utilization) / len(utilization) if utilization else None,
         "gpu_util_samples": len(utilization),
         "sampled_gpu_indices": sorted(samples),
@@ -474,6 +492,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         except (ValueError, subprocess.SubprocessError, OSError) as exc:
             parser.error(str(exc))
         if gpu_filter is not None:
+            missing = gpu_filter - chips.keys()
+            if missing:
+                parser.error(f"npu-smi did not report selected NPU indices {sorted(missing)}")
             chips = {index: chip for index, chip in chips.items() if index in gpu_filter}
 
     def query():

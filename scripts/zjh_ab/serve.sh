@@ -11,16 +11,32 @@ set -euo pipefail
 
 CASE="${1:?usage: serve.sh <ar|sd-cpu|fastsd>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+requested_attention_backend="${TARGET_ATTENTION_BACKEND:-}"
+requested_exp_root="${EXP_ROOT:-}"
+requested_run_name="${RUN_NAME:-}"
 # shellcheck source=params.env
 source "$HERE/params.env"
+TARGET_ATTENTION_BACKEND="${requested_attention_backend:-${TARGET_ATTENTION_BACKEND:-sdpa_per_sequence}}"
 
 if [[ -n "${TARGET_TP_GPUS:-}" ]]; then
   TARGET_VISIBLE_GPUS="$TARGET_TP_GPUS"
+  if [[ ! "$TARGET_TP_GPUS" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then
+    echo "TARGET_TP_GPUS must contain numeric physical GPU indices" >&2
+    exit 2
+  fi
   IFS=',' read -r -a TARGET_PHYSICAL_TP_GPUS <<< "$TARGET_TP_GPUS"
   if [[ "${#TARGET_PHYSICAL_TP_GPUS[@]}" -ne "${TARGET_TP_SIZE}" ]]; then
     echo "TARGET_TP_GPUS must contain TARGET_TP_SIZE physical GPUs" >&2
     exit 2
   fi
+  declare -A seen_devices=()
+  for physical in "${TARGET_PHYSICAL_TP_GPUS[@]}"; do
+    if [[ -n "${seen_devices[$physical]:-}" ]]; then
+      echo "TARGET_TP_GPUS contains duplicate device $physical" >&2
+      exit 2
+    fi
+    seen_devices[$physical]=1
+  done
   TARGET_TP_GPUS=""
   for TARGET_TP_ORDINAL in "${!TARGET_PHYSICAL_TP_GPUS[@]}"; do
     if [[ -n "$TARGET_TP_GPUS" ]]; then
@@ -29,17 +45,26 @@ if [[ -n "${TARGET_TP_GPUS:-}" ]]; then
     TARGET_TP_GPUS+="$TARGET_TP_ORDINAL"
   done
 else
+  if (( TARGET_TP_SIZE > 1 )); then
+    echo "TARGET_TP_GPUS is required for multi-rank TP" >&2
+    exit 2
+  fi
   TARGET_VISIBLE_GPUS="${TARGET_GPU}"
   # CUDA_VISIBLE_DEVICES remaps the selected physical GPU to visible ordinal 0.
   TARGET_TP_GPUS="0"
 fi
 
-RUN="${RUN_NAME:-$CASE}"
-EXP_DIR="$EXP_ROOT/$RUN/target"
+RUN="${requested_run_name:-${RUN_NAME:-$CASE}}"
+EXP_DIR="${requested_exp_root:-$EXP_ROOT}/$RUN/target"
 mkdir -p "$EXP_DIR"
 
 POWER_MONITOR_PID=""
+HOST_SAMPLE_PID=""
 stop_power_monitor() {
+  if [[ -n "$HOST_SAMPLE_PID" ]]; then
+    kill "$HOST_SAMPLE_PID" 2>/dev/null || true
+    wait "$HOST_SAMPLE_PID" 2>/dev/null || true
+  fi
   if [[ -n "$POWER_MONITOR_PID" ]]; then
     kill -TERM "$POWER_MONITOR_PID" 2>/dev/null || true
     wait "$POWER_MONITOR_PID" 2>/dev/null || true
@@ -47,6 +72,11 @@ stop_power_monitor() {
   fi
 }
 start_power_monitor() {
+  if [[ "${FASTSD_FINAL_METRICS:-0}" == 1 ]]; then
+    export FASTSD_FINAL_TRACE_DIR="$EXP_DIR/final_trace"
+    "$NODE2_PY" -m src.final_metrics "$EXP_DIR" "$$" >"$EXP_DIR/host_samples.log" 2>&1 &
+    HOST_SAMPLE_PID=$!
+  fi
   [[ "${TARGET_BACKEND:-cuda}" != npu ]] || return 0
   case "${POWER_MONITOR:-0}" in
     1|true|yes|on)
@@ -79,6 +109,39 @@ case "${TARGET_BACKEND:-cuda}" in
   *) echo "unknown TARGET_BACKEND: $TARGET_BACKEND" >&2; exit 2 ;;
 esac
 
+TARGET_LAUNCH=("$NODE2_PY")
+if [[ "${TARGET_BACKEND:-cuda}" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+  if [[ "$FASTSD_TARGET_DEVICE" != cuda:0 ]]; then
+    echo 'CUDA TP requires FASTSD_TARGET_DEVICE=cuda:0 after device remapping' >&2
+    exit 2
+  fi
+  TP_MASTER_PORT="${TP_MASTER_PORT:-0}"
+  if [[ ! "$TP_MASTER_PORT" =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( TP_MASTER_PORT > 65535 )); then
+    echo 'TP_MASTER_PORT must be between 0 and 65535' >&2
+    exit 2
+  fi
+  if [[ "$TP_MASTER_PORT" != 0 && "$TP_MASTER_PORT" == "$CLOUD_SERVICE_PORT" ]]; then
+    echo 'TP_MASTER_PORT and CLOUD_SERVICE_PORT must be different' >&2
+    exit 2
+  fi
+  NODE2_PY_PATH=$(command -v "$NODE2_PY")
+  TORCHRUN="$(dirname "$NODE2_PY_PATH")/torchrun"
+  if [[ ! -x "$TORCHRUN" ]]; then
+    echo "torchrun is missing next to $NODE2_PY_PATH" >&2
+    exit 2
+  fi
+  export PYTHON_EXEC="$NODE2_PY_PATH"
+  TARGET_LAUNCH=("$TORCHRUN" --nproc_per_node="$TARGET_TP_SIZE" --nnodes=1
+                 --master_addr=127.0.0.1 --master_port="$TP_MASTER_PORT")
+  if [[ "$TP_MASTER_PORT" == 0 ]]; then
+    # Static rendezvous would pass MASTER_PORT=0 on to every rank.
+    TARGET_LAUNCH+=(--rdzv_backend=c10d --rdzv_endpoint=127.0.0.1:0 --local_addr=127.0.0.1)
+  fi
+  printf 'target launcher:' >&2
+  printf ' %q' "${TARGET_LAUNCH[@]}" >&2
+  printf '\n' >&2
+fi
+
 RESIDENCY=(
   --kv_residency_budget_mb "$KV_RESIDENCY_BUDGET_MB"
   --kv_residency_high_ratio "$KV_HIGH"
@@ -96,23 +159,23 @@ if [[ "${KV_OVERLAP_AUTO_FALLBACK:-1}" == "0" ]]; then
 fi
 
 ENERGY=(--no-measure_energy)
-if [[ "${MEASURE_ENERGY:-0}" == "1" || "${MEASURE_ENERGY:-0}" == "true" || "${MEASURE_ENERGY:-0}" == "yes" ]]; then
-  ENERGY=(--measure_energy)
-fi
+case "${MEASURE_ENERGY:-0}" in
+  1|true|yes|on) ENERGY=(--measure_energy) ;;
+esac
 
 COMMON=(
   --target_model "$TARGET_MODEL_NODE2"
-  --target_dtype bfloat16 --draft_dtype bfloat16
+  --target_dtype "${TARGET_DTYPE:-bfloat16}" --draft_dtype "${DRAFT_DTYPE:-bfloat16}"
   --target_device "$FASTSD_TARGET_DEVICE"
   --target_tp_size "${TARGET_TP_SIZE:-1}"
   --target_tp_gpus "${TARGET_TP_GPUS:-0}"
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET"
   --max_tokens "$MAX_TOKENS" --num_drafts "$INSTANCES" --gamma "$GAMMA"
   --seed "$SEED"
-  --verify_method "${VERIFY_METHOD:-greedy}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy eos
+  --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   "${ENERGY[@]}" --no-pipeline_gamma_adapt
-  --target_attention_backend "${TARGET_ATTENTION_BACKEND:-sdpa_per_sequence}" --kv_batch_mode varlen
-  --session_idle_timeout 1800
+  --target_attention_backend "$TARGET_ATTENTION_BACKEND" --kv_batch_mode varlen
+  --session_idle_timeout "${SESSION_IDLE_TIMEOUT:-0}" --kv_idle_offload_s "${KV_IDLE_OFFLOAD_S:-30}"
   --exp_name "$EXP_DIR"
   "${RESIDENCY[@]}"
 )
@@ -121,7 +184,7 @@ case "$CASE" in
   ar|target-only|target_only)
     export FASTSD_TARGET_MODE=ar
     start_power_monitor
-    "$NODE2_PY" cloud/cloud_service.py "${COMMON[@]}" \
+    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
       --profile vanilla --server_sched_mode vanilla --scheduler_policy fcfs \
       --no-enable_pipeline --no-enable_proactive_draft \
       --no-enable_latency_priority --no-overlap_prefill_first_draft \
@@ -132,17 +195,35 @@ case "$CASE" in
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     start_power_monitor
-    "$NODE2_PY" cloud/cloud_service.py "${COMMON[@]}" \
-      --profile vanilla --server_sched_mode vanilla --scheduler_policy fcfs \
-      --no-enable_pipeline --no-enable_proactive_draft \
-      --no-enable_latency_priority --no-overlap_prefill_first_draft \
+    # Standard SD baseline: batched FIFO target without FastSD pipeline,
+    # proactive drafting, latency priority, or KV prefetch.
+    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
+      --profile custom --server_sched_mode fastsd --scheduler_policy fifo \
+      --no-enable_pipeline --no-overlap_prefill_first_draft \
+      --no-enable_proactive_draft --no-enable_latency_priority \
+      --no-kv_prefetch --kv_prefetch_mode overlap \
+      --kv_residency_victim_policy lru
+    ;;
+  specedge)
+    export FASTSD_TARGET_MODE=speculative
+    COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
+    start_power_monitor
+    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
+      --profile custom --server_sched_mode specedge --scheduler_policy legacy \
+      --enable_pipeline --overlap_prefill_first_draft \
+      --enable_proactive_draft \
       --no-kv_prefetch --kv_prefetch_mode overlap \
       --kv_residency_victim_policy lru
     ;;
   fastsd*)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
-    FASTSD_FLAGS=(--profile custom --server_sched_mode fastsd --scheduler_policy legacy)
+    policy=legacy
+    [[ "$CASE" != *norobin* ]] || policy=fifo
+    FASTSD_FLAGS=(--profile custom --server_sched_mode fastsd --scheduler_policy "$policy")
+    if [[ "$CASE" == *-lru ]]; then
+      FASTSD_FLAGS+=(--kv_residency_victim_policy lru)
+    fi
     if [[ "$CASE" == *nopipeline* ]]; then
       FASTSD_FLAGS+=(--no-enable_pipeline --no-overlap_prefill_first_draft)
     else
@@ -164,7 +245,7 @@ case "$CASE" in
       FASTSD_FLAGS+=(--kv_prefetch)
     fi
     start_power_monitor
-    "$NODE2_PY" cloud/cloud_service.py "${COMMON[@]}" \
+    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
       "${FASTSD_FLAGS[@]}" --kv_prefetch_mode overlap
     ;;
   *)

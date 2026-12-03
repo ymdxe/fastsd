@@ -99,6 +99,10 @@ def start(args):
             raise ValueError('job state already exists; use a new RUN_TAG: ' + str(path))
         data = dict(token=uuid.uuid4().hex, command=command, cwd=args.cwd,
                     phase='starting', stop_requested=False, created=time.time())
+        if args.deadline_epoch is not None:
+            data['deadline_epoch'] = args.deadline_epoch
+        if args.deadline_file is not None:
+            data['deadline_file'] = str(Path(args.deadline_file).resolve())
         write(path, data)
         log = Path(args.log).resolve()
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -127,20 +131,31 @@ def supervise(args):
     try:
         with locked(path):
             data = read(path)
-            if not data['stop_requested'] and not stopping[0]:
+            expires = data.get('deadline_epoch')
+            deadline = time.monotonic() + max(0.0, expires - time.time()) if expires is not None else math.inf
+            deadline_file = Path(data['deadline_file']) if data.get('deadline_file') else None
+            if not data['stop_requested'] and not stopping[0] and time.monotonic() < deadline:
                 child = subprocess.Popen(data['command'], cwd=data['cwd'], close_fds=True)
                 data.update(phase='running', child_pid=child.pid)
                 write(path, data)
         if child:
-            while child.poll() is None and not stopping[0]:
+            while child.poll() is None and not stopping[0] and time.monotonic() < deadline:
+                if deadline_file is not None:
+                    try:
+                        requested = float(deadline_file.read_text())
+                        if math.isfinite(requested):
+                            deadline = min(deadline, time.monotonic() + (requested - time.time()))
+                            deadline_file = None
+                    except (OSError, ValueError):
+                        pass
                 time.sleep(.1)
             if not stopping[0]:
-                code = child.returncode
+                code = child.returncode if child.returncode is not None else 124
     except BaseException as exc:
         print('managed job failed:', repr(exc), flush=True)
         code = 1
     finally:
-        clean = drain(token, 5)
+        clean = drain(token, 0 if code == 124 else 5)
         if child:
             try:
                 child.wait(timeout=2)
@@ -402,6 +417,8 @@ def main():
     p.add_argument('--state', required=True)
     p.add_argument('--log', required=True)
     p.add_argument('--cwd', required=True)
+    p.add_argument('--deadline-epoch', type=float)
+    p.add_argument('--deadline-file', help='optional file with an earlier deadline in epoch seconds')
     p.add_argument('command', nargs=argparse.REMAINDER)
     for name in ('supervise', 'status', 'stop', 'register'):
         p = sub.add_parser(name)

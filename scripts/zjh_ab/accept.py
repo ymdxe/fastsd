@@ -24,9 +24,11 @@ import os
 import re
 import statistics
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 from src.common_metrics import evaluate_slo, summarize_io_stall
+from scripts.zjh_ab.latency_percentiles import successful
 
 CONDITIONS = (
     "ar",
@@ -84,8 +86,13 @@ def load_json(path):
         return json.load(handle)
 
 
+def target_artifact_dir(cond_dir):
+    target = os.path.join(cond_dir, "target")
+    return target if os.path.isdir(target) else os.path.join(cond_dir, "..", "target")
+
+
 def load_scheduler(cond_dir):
-    path = os.path.join(cond_dir, "target", "scheduler_metrics.json")
+    path = os.path.join(target_artifact_dir(cond_dir), "scheduler_metrics.json")
     if not os.path.exists(path):
         return {}
     payload = load_json(path)
@@ -152,19 +159,20 @@ def summarize_transfer_timing(scheduler, transfers):
     return timing
 
 
-def summarize(cond_dir, expected_requests=164):
+def summarize(cond_dir, expected_requests=164, expected_attention_backend=None):
+    target_dir = target_artifact_dir(cond_dir)
     scheduler = load_scheduler(cond_dir)
     residency = scheduler.get("kv_residency") or {}
     transfers = scheduler.get("cache_transfers") or {}
     records = load_records(cond_dir)
-    idempotency_path = os.path.join(cond_dir, "target", "idempotency_metrics.json")
+    idempotency_path = os.path.join(target_dir, "idempotency_metrics.json")
     idempotency = load_json(idempotency_path) if os.path.exists(idempotency_path) else {}
     energy = {}
-    energy_path = os.path.join(cond_dir, "target", "energy_metrics.json")
+    energy_path = os.path.join(target_dir, "energy_metrics.json")
     if os.path.exists(energy_path):
         energy = load_json(energy_path)
     gpu_power = {}
-    power_path = os.path.join(cond_dir, "target", "power_summary.json")
+    power_path = os.path.join(target_dir, "power_summary.json")
     if os.path.exists(power_path):
         gpu_power = load_json(power_path).get("gpu") or {}
 
@@ -252,7 +260,7 @@ def summarize(cond_dir, expected_requests=164):
         "prefetch_wasted", "prefetch_fallback_to_demand")}
     if prefetch_metrics["prefetch_bytes"] is None:
         prefetch_metrics["prefetch_bytes"] = transfers.get("speculative_submitted_bytes", 0)
-    log_path = os.path.join(cond_dir, "target", "target.log")
+    log_path = os.path.join(target_dir, "target.log")
     # An accelerator OOM can be reported by either target or edge. Missing logs are
     # treated as unknown diagnostics, not as an OOM failure; the round's
     # request-count/completion checks still catch missing work.
@@ -300,12 +308,62 @@ def summarize(cond_dir, expected_requests=164):
                 accept_rate = float(summary["accept_rate"])
                 break
 
+    method = condition_label(cond_dir)
+    failure_path = os.path.join(cond_dir, "round_failure")
+    round_failure = None
+    if os.path.isfile(failure_path):
+        with open(failure_path, encoding="utf-8") as handle:
+            round_failure = handle.read().strip() or "round_failed"
+    target_status = scheduler.get("metrics_status")
+    target_backend = scheduler.get("target_backend") or energy.get("device_backend")
+    is_npu = target_backend == "npu" or expected_attention_backend == "npu_fused_varlen"
+    attention_backend = scheduler.get("target_attention_backend")
+    fused_calls = (scheduler.get("packed_attention") or {}).get("attention_calls")
+    backend_verified = None
+    issues = [round_failure] if round_failure else []
+    if target_status not in (None, "complete"):
+        issues.append(f"target_metrics_{target_status}")
+    if expected_attention_backend is not None or is_npu:
+        if not scheduler:
+            issues.append("TARGET_MISSING")
+        elif target_status is None:
+            issues.append("target_metrics_status_missing")
+    if method != "ar" and expected_attention_backend is not None:
+        backend_verified = attention_backend == expected_attention_backend
+        if not backend_verified:
+            issues.append(f"target_attention_backend={attention_backend}, expected {expected_attention_backend}")
+    if method != "ar" and attention_backend == "npu_fused_varlen" and not fused_calls:
+        backend_verified = False
+        issues.append("npu_fused_varlen has no recorded attention calls")
+    completed = [record for record in records if successful(record)]
+    task_ids = {str(record["task_id"]) for record in completed if record.get("task_id") is not None}
+    incomplete = len(records) != expected_requests or len(task_ids) != expected_requests
+    if len(completed) != len(records):
+        issues.append("edge_request_failed")
+    oom = bool(oom_in_log or prefetch_metrics.get("prefetch_allocation_oom"))
+    if oom:
+        status = "oom"
+    elif issues:
+        status = "failed"
+    else:
+        status = "incomplete" if incomplete else "complete"
+    energy_j = energy.get("system_energy_j", energy.get("energy_j"))
+    power_status = energy.get("measurement_status")
+    if not power_status:
+        unavailable = "unavailable_npu" if is_npu else "unavailable"
+        power_status = "available" if energy_j is not None else unavailable
+
     return {
         "dir": cond_dir,
-        "method": condition_label(cond_dir),
-        "requests": len(records),
+        "method": method,
+        "requests": len(completed),
+        "observed_requests": len(records),
         "expected_requests": expected_requests,
-        "incomplete": len(records) < expected_requests,
+        "incomplete": incomplete,
+        "complete": status == "complete",
+        "status": status,
+        "issues": issues,
+        "round_failure": round_failure,
         "tokens": tokens,
         "span_s": span,
         "span_basis": span_basis,
@@ -331,8 +389,16 @@ def summarize(cond_dir, expected_requests=164):
             "p95": percentile(queue_wait, 0.95) if queue_wait else None,
         },
         "active_edge_workers": sum(edge_worker_counts) if edge_worker_counts else None,
-        "target_backend": scheduler.get("target_backend"),
-        "target_metrics_status": scheduler.get("metrics_status"),
+        "target_backend": target_backend,
+        "target_metrics_status": target_status,
+        "target_worker_exitcode": scheduler.get("worker_exitcode"),
+        "target_attention_backend": attention_backend,
+        "expected_attention_backend": expected_attention_backend,
+        "attention_backend_verified": backend_verified,
+        "packed_attention_calls": fused_calls,
+        "released_sessions": scheduler.get("released_sessions"),
+        "cache_sessions": scheduler.get("cache_sessions"),
+        "peak_cache_sessions": scheduler.get("peak_cache_sessions"),
         "gpu_util_avg": energy.get("gpu_util_avg"),
         "target_queue_wait_ms": {
             "count": len(target_queue_wait),
@@ -341,7 +407,7 @@ def summarize(cond_dir, expected_requests=164):
         },
         "edge_stream_latency_count": sum(r.get("latency_source") == "edge_stream" for r in records),
         "oom_in_log": oom_in_log,
-        "oom": bool(oom_in_log or prefetch_metrics.get("prefetch_allocation_oom")),
+        "oom": oom,
         "target_log_present": os.path.exists(log_path),
         "prefetch_implementation": scheduler.get("kv_prefetch_implementation"),
         "prefetch_metrics": prefetch_metrics,
@@ -430,13 +496,14 @@ def summarize(cond_dir, expected_requests=164):
             dataset=os.environ.get("DATASET"),
             scenario=os.environ.get("SLO_SCENARIO"),
         ),
-        "energy_j": energy.get("system_energy_j", energy.get("energy_j")),
+        "energy_j": energy_j,
+        "power_status": power_status,
         "target_gpu_power_energy_j": gpu_power.get("total_energy_j"),
         "target_gpu_avg_power_w": gpu_power.get("average_power_w"),
         "accept_rate": accept_rate,
         "accept_length": accept_length,
         "io_stall": summarize_io_stall(records),
-        "task_ids": sorted({str(r.get("task_id")) for r in records if r.get("task_id") is not None}),
+        "task_ids": sorted(task_ids),
         "energy": energy,
         "target_gpu_power": gpu_power,
         "records": records,
@@ -465,6 +532,10 @@ def print_table(rows):
         return "n/a" if value is None else (f"{float(value):.{digits}f}" if digits else f"{float(value):.0f}")
     for row in rows:
         label = condition_label(row["dir"])
+        complete = row.get("complete", not row.get("incomplete", True))
+        def performance(value, digits=0):
+            return metric(value, digits) if complete else "n/a"
+
         stall = row.get("io_stall") or {}
         available = stall.get("available_count")
         unavailable = stall.get("unavailable_count")
@@ -474,20 +545,20 @@ def print_table(rows):
             label,
             row["requests"],
             str(row.get("same_tasks", "n/a")),
-            str(row.get("complete", not row.get("incomplete", True))),
+            str(complete),
             str(row.get("oom", row.get("oom_in_log", False))),
             metric(row.get("accept_rate"), 4),
             metric(row.get("accept_length"), 2),
-            f'{row["tok_per_s"]:.2f}',
-            metric(row["ttft_p50"] if row["latency_samples"]["ttft"] else None),
-            metric(row["tpot_p50"] if row["latency_samples"]["tpot"] else None),
-            metric(row["e2e_p50"] if row["latency_samples"].get("e2e", 0) else None),
-            fmt_bytes(row["h2d_bytes"]) if "h2d_bytes" not in row["missing_transfer_counters"] else "n/a",
-            metric(row["evictions"] if row["mode"] or row["evictions"] else None),
-            metric(row["prefetch_metrics"]["prefetch_ready_hit"]),
-            metric(row.get("energy_j"), 2),
-            metric(stall.get("total_ms"), 2),
-            metric(stall.get("count")),
+            performance(row["tok_per_s"], 2),
+            performance(row["ttft_p50"] if row["latency_samples"]["ttft"] else None),
+            performance(row["tpot_p50"] if row["latency_samples"]["tpot"] else None),
+            performance(row["e2e_p50"] if row["latency_samples"].get("e2e", 0) else None),
+            fmt_bytes(row["h2d_bytes"]) if complete and "h2d_bytes" not in row["missing_transfer_counters"] else "n/a",
+            performance(row["evictions"] if row["mode"] or row["evictions"] else None),
+            performance(row["prefetch_metrics"]["prefetch_ready_hit"]),
+            performance(row.get("energy_j"), 2),
+            performance(stall.get("total_ms"), 2),
+            performance(stall.get("count")),
             coverage,
         ))
 
@@ -497,7 +568,13 @@ def print_diagnostics(rows):
         return f"{value:.4f}" if value is not None else "n/a"
 
     for row in rows:
-        print(f"  status: {'incomplete' if row.get('incomplete') else 'complete'}")
+        print(f"  status: {row['status']} n={row['requests']}/{row['expected_requests']} "
+              f"issues={', '.join(row['issues']) or 'none'}")
+        print(f"  target: metrics={row['target_metrics_status']} exitcode={row['target_worker_exitcode']} "
+              f"target_attention_backend={row['target_attention_backend']} "
+              f"packed_attention_calls={row['packed_attention_calls']} "
+              f"released_sessions={row['released_sessions']} cache_sessions={row['cache_sessions']} "
+              f"peak_cache_sessions={row['peak_cache_sessions']}")
         print(f"{os.path.basename(row['dir'].rstrip('/'))}: "
               f"refresh={row['prefetch_refresh_count']} builds={row['lookahead_build_count']} "
               f"snapshots={row['prediction_snapshots_consumed']} actual_plans={row['actual_plans']} "
@@ -583,12 +660,12 @@ def print_diagnostics(rows):
               f"TTFT_violation={number((row.get('slo', {}).get('by_metric', {}).get('ttft_ms', {}).get('standard') or {}).get('violation_rate'))} "
               f"TPOT_violation={number((row.get('slo', {}).get('by_metric', {}).get('tpot_ms', {}).get('standard') or {}).get('violation_rate'))} "
               f"E2E_violation={number((row.get('slo', {}).get('by_metric', {}).get('e2e_ms', {}).get('standard') or {}).get('violation_rate'))}")
-        if row.get("target_backend") == "npu":
+        if row.get("target_backend") == "npu" or row["power_status"] == "unavailable_npu":
             wait = row["target_queue_wait_ms"]
             print(f"  NPU: metrics={row['target_metrics_status']} "
                   f"ai_core_util_avg={number(row['gpu_util_avg']) if row['gpu_util_avg'] is not None else 'unavailable_npu'} "
                   f"target_queue_p50_ms={number(wait['p50'])} target_queue_p95_ms={number(wait['p95'])} "
-                  f"power_status={energy.get('measurement_status', 'unavailable_npu')}")
+                  f"power_status={row['power_status']}")
         print("  energy: "
               f"J={number(row['energy_j'])} "
               f"avgW={number(energy.get('system_avg_power_w'))} "
@@ -672,7 +749,7 @@ def acceptance_gates(rows):
         name = condition_label(row["dir"])
         expected = int(row["expected_requests"])
         n_ok = row["requests"] == expected
-        complete = bool(n_ok and not row.get("incomplete", False))
+        complete = row.get("complete", bool(n_ok and not row.get("incomplete", False)))
         oom = bool(row.get("oom", row.get("oom_in_log", False)))
         checks.extend([
             (f"{name}: n={expected}", n_ok, f"n={row['requests']} expected={expected}"),
@@ -778,6 +855,10 @@ def main():
                         help="allowed FastSD slowdown vs sd-cpu (default 5%%)")
     parser.add_argument("--expected-requests", type=int, default=164,
                         help="required completed records per condition (default 164)")
+    parser.add_argument("--window", action="store_true", help="accept fixed-duration window summaries")
+    parser.add_argument("--duration-s", type=int, default=900)
+    parser.add_argument("--warmup-s", type=int, default=60)
+    parser.add_argument("--expected-attention-backend", help="require finalized target metrics and verify the requested backend")
     parser.add_argument("--json-output", help="write normalized metrics as JSON")
     parser.add_argument("--prefetch-pair", action="store_true", help="paths are noprefetch then prefetch")
     parser.add_argument("--h2d-tolerance", type=float, default=.10)
@@ -786,9 +867,35 @@ def main():
     parser.add_argument("--slo-scenario", default=os.environ.get("SLO_SCENARIO"))
     args = parser.parse_args()
 
+    if args.window:
+        from scripts.zjh_ab.final_report import json_file, window_accepted
+
+        if not 600 <= args.duration_s <= 1500 or not 0 <= args.warmup_s < args.duration_s:
+            parser.error("require 600 <= duration-s <= 1500 and 0 <= warmup-s < duration-s")
+        summaries = []
+        for source in map(Path, args.paths):
+            if (source / "window_summary.json").is_file() or (source / "round_failure").is_file():
+                candidates = [source / "window_summary.json"]
+            else:
+                candidates = sorted(source.glob("*/window_summary.json")) or [source / "window_summary.json"]
+            for path in candidates:
+                summary = json_file(path)
+                ok = bool(summary) and window_accepted(summary) and (
+                    summary.get("duration_s"), summary.get("warmup_s")) == (args.duration_s, args.warmup_s)
+                summaries.append({**summary, "accepted": ok})
+                measured = (f"snapshot_reached={summary.get('snapshot_reached')} n_tokens={summary.get('n_snapshot_tokens')}"
+                            if summary.get("measurement_mode") == "token_snapshot"
+                            else f"n_ok={summary.get('n_ok', 0)}")
+                print(f"[{'OK' if ok else 'FAIL'}] {path.parent.name} {measured} "
+                      f"n_missing={summary.get('n_missing')} truncated={summary.get('truncated')}")
+        if args.json_output:
+            Path(args.json_output).write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+        return int(any(not row["accepted"] for row in summaries))
+
     dirs = []
     for path in args.paths:
-        if os.path.isdir(os.path.join(path, "target")) or os.path.isdir(os.path.join(path, "edge")):
+        if (os.path.isdir(os.path.join(path, "target")) or os.path.isdir(os.path.join(path, "edge"))
+                or os.path.isfile(os.path.join(path, "round_failure"))):
             dirs.append(path)
             continue
         # Accept both a report root containing exact condition names and the
@@ -825,11 +932,10 @@ def main():
         os.environ["DATASET"] = args.dataset
     if args.slo_scenario:
         os.environ["SLO_SCENARIO"] = args.slo_scenario
-    rows = [summarize(directory, args.expected_requests) for directory in dirs]
+    rows = [summarize(directory, args.expected_requests, args.expected_attention_backend) for directory in dirs]
     same_tasks, _ = compare_task_sets(rows)
     for row in rows:
         row["same_tasks"] = same_tasks
-        row["complete"] = bool(row["requests"] == row["expected_requests"] and not row["incomplete"])
     print_table(rows)
     print()
     print_diagnostics(rows)
@@ -838,7 +944,7 @@ def main():
         with open(args.json_output, "w", encoding="utf-8") as handle:
             json.dump([{k: v for k, v in row.items() if k != "records"} for row in rows], handle, indent=2)
 
-    baseline, diff = compare_outputs(rows)
+    baseline, diff = compare_outputs([row for row in rows if row["complete"]])
     if baseline:
         print(f"correctness baseline: {baseline}")
         for name, info in diff.items():
@@ -852,7 +958,7 @@ def main():
         print("[INFO] --prefetch-pair is retained for report compatibility; pair performance/output checks are diagnostic only")
     for label, ok, detail in checks:
         print(f"[{'OK' if ok else 'WARN'}] {label}: {detail}")
-    return 0
+    return int(args.expected_attention_backend is not None and any(not row["complete"] for row in rows))
 
 
 if __name__ == "__main__":
