@@ -1,6 +1,6 @@
 """Grow exactly one path using the official candidate processing and Tree.add."""
 
-from time import perf_counter
+from time import monotonic
 
 import torch
 
@@ -36,7 +36,7 @@ class TargetOnlyClient:
         self.first_token_time = None
         self.drafted_tokens = self.accepted_tokens = self.verify_steps = 0
 
-    async def generate_exact(self, req_idx):
+    async def generate_exact(self, req_idx, on_token=None):
         try:
             for step in range(self.max_new_tokens):
                 position = self._prefix_tokens.size(-1) - 1
@@ -47,9 +47,12 @@ class TargetOnlyClient:
                     parent_indices=torch.empty(0, dtype=torch.long), attention_mask=mask,
                     prefill=step == 0, prefix=self.prompt if step == 0 else None,
                 )
-                if self.first_token_time is None:
-                    self.first_token_time = perf_counter()
                 self._prefix_tokens = torch.cat((self._prefix_tokens, token.reshape(1, 1)), dim=-1)
+                at = monotonic()
+                if self.first_token_time is None:
+                    self.first_token_time = at
+                if on_token is not None:
+                    on_token(at, step + 1)
                 self.verify_steps += 1
                 if token.item() in self.eos_ids:
                     break

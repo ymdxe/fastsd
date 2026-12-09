@@ -1,6 +1,7 @@
 """Fence multi-device KV copies with the same logical ticket as single-device KV."""
 from contextlib import contextmanager
 
+from .cache_views import transfer_views
 from .runtime import is_accelerator
 
 
@@ -13,14 +14,15 @@ def kv_layer_device(cache, layer, destination):
 
 def record_cache_consumer(cache, runtime, stream, *, ready=None):
     devices = getattr(cache, "_fastsd_devices", ())
+    pairs = cache.pool.layers if hasattr(cache, 'blocks') else transfer_views(cache)
     if not devices:
-        for pair in cache.to_legacy_cache():
+        for pair in pairs:
             for tensor in pair:
                 tensor.record_stream(stream)
         return
     streams = {stream.device: stream}
-    for pairs in cache.to_legacy_cache():
-        for tensor in pairs:
+    for pair in pairs:
+        for tensor in pair:
             if tensor.device not in streams:
                 peer_stream = runtime.current_stream(tensor.device)
                 if ready is not None:

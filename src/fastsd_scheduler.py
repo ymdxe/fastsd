@@ -605,6 +605,8 @@ def plan_iteration(
     candidate_value=None,
     max_wait_s: float = 1.0,
     latency_priority: bool = True,
+    admit_kv=None,
+    backfill: bool = False,
 ) -> AdmissionPlan:
     """Build an admission plan without mutating queues or WorkItems.
 
@@ -687,7 +689,7 @@ def plan_iteration(
         if DIAG.enabled and getattr(DIAG.context, "plan_kind", "") == "admission":
             DIAG.emit("scheduler_choice", plan_id=getattr(DIAG.context,"plan_id",None), policy=selection_policy, slot=slots, wrr_category=category, wrr_proposed=diag_wrr_item.work_id if diag_wrr_item else None, chosen=item.work_id if item else None, chosen_category=item.category if item else None, candidate_values=diag_values, used_tokens=used, token_budget=token_budget)
         if item is None:
-            seal_reason = "no_runnable_task"
+            seal_reason = seal_reason or "no_runnable_task"
             break
         sl = _make_slice(item, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens)
         if sl is None:
@@ -696,6 +698,15 @@ def plan_iteration(
                     f"work item {item.work_id} cannot fit a legal slice in full token_budget={token_budget}"
                 )
             seal_reason = "insufficient_remaining_budget"
+            if backfill:
+                reserved.add(item.work_id)
+                continue
+            break
+        if admit_kv is not None and not admit_kv(item, sl):
+            seal_reason = "kv_page_budget"
+            if backfill:
+                reserved.add(item.work_id)
+                continue
             break
         selected.add(item.work_id)
         selected_items.append(item)
@@ -724,9 +735,11 @@ def plan_iteration(
         sl = prefill[0]
         extra = min(token_budget - used, item.remaining_tokens - sl.draft_token_count)
         if extra > 0:
-            prefill[0] = replace(sl, draft_token_count=sl.draft_token_count + extra,
-                                 forward_token_count=sl.forward_token_count + extra)
-            used += extra
+            extended = replace(sl, draft_token_count=sl.draft_token_count + extra,
+                               forward_token_count=sl.forward_token_count + extra)
+            if admit_kv is None or admit_kv(item, extended):
+                prefill[0] = extended
+                used += extra
 
     total_steps = int(wrr_cursor) % cycle_length + steps
     next_cycle = int(current_cycle) + total_steps // cycle_length

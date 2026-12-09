@@ -1,4 +1,4 @@
-"""H1-only speculative KV copies, with no arena, chunking or supersession.
+"""H1-only speculative KV copies without an arena or chunking.
 
 The worker owns copy submission. Formal KV is installed only by the executor,
 after a nonblocking readiness and snapshot check. Unclaimed copies always run
@@ -14,6 +14,8 @@ from .cache_devices import kv_copy_group, kv_copy_stream, kv_layer_device, recor
 from diagnostic_trace import trace as DIAG
 from .cache_protocol import prefetch_horizon, prefetch_pid
 from .cache_residency import CPU_RESIDENT, EMERGENCY_FREE_BYTES
+from .cache_views import transfer_views
+from .paged_kv import PageCapacityError, PagedHostCache
 
 
 def matching_snapshot(previous, current):
@@ -77,25 +79,30 @@ class CudaH1Copy:
     def describe(self, cache):
         from .runtime import is_pinned_for
 
-        tensors = [tensor for pair in cache.to_legacy_cache() for tensor in pair]
+        tensors = [tensor for pair in transfer_views(cache) for tensor in pair]
         if not tensors or any(t.device.type != "cpu" or not is_pinned_for(t, self.device) for t in tensors):
             return 0
+        if isinstance(cache, PagedHostCache):
+            return cache.pool.rounded_bytes(cache.get_seq_length())
         return sum(t.numel() * t.element_size() for t in tensors)
 
     def allocate(self, pid, snapshot, nbytes, prepared_at):
         torch = self.torch
         # No buffers/events are allocated after submit() starts the copy.
         with self.runtime.stream(self._stream()):
-            pairs = []
-            for index, pair in enumerate(snapshot.cache.to_legacy_cache()):
-                device = kv_layer_device(snapshot.cache, index, self.device)
-                # Allocate on the stream that will write the KV shard.
-                stream = self.stream
-                if self.devices:
-                    stream = kv_copy_stream(self.runtime, stream, self.peer_streams, device)
-                with self.runtime.stream(stream):
-                    pairs.append(tuple(torch.empty_like(t, device=device) for t in pair))
-            destination = self.make_cache(pairs, devices=self.devices)
+            if isinstance(snapshot.cache, PagedHostCache):
+                destination = snapshot.cache.pool.create(snapshot.valid_len, speculative=True)
+            else:
+                pairs = []
+                for index, pair in enumerate(transfer_views(snapshot.cache)):
+                    device = kv_layer_device(snapshot.cache, index, self.device)
+                    # Allocate on the stream that will write the KV shard.
+                    stream = self.stream
+                    if self.devices:
+                        stream = kv_copy_stream(self.runtime, stream, self.peer_streams, device)
+                    with self.runtime.stream(stream):
+                        pairs.append(tuple(torch.empty_like(t, device=device) for t in pair))
+                destination = self.make_cache(pairs, devices=self.devices)
             start = self.runtime.Event(enable_timing=True)
             done = self.runtime.Event(enable_timing=True)
             # PyTorch creates CUDA events lazily: materialize both before DMA
@@ -104,18 +111,22 @@ class CudaH1Copy:
             done.record(self.stream)
         return H1Ticket(pid, snapshot, destination, done, start, nbytes, prepared_at)
 
-    def submit(self, ticket):
+    def submit(self, ticket, *, wait_for_source=False):
         if DIAG.final_dir:
             ticket.submit_mono_s = time.monotonic()
             ticket.copy_sizes_bytes = []
         with self.runtime.stream(self._stream()):
+            if wait_for_source:
+                producer = getattr(ticket.snapshot.cache, "_fastsd_ready_event", None)
+                if producer is not None:
+                    self.stream.wait_event(producer)
             ticket.copy_start.record(self.stream)
             ticket.submitted = True
             try:
                 with kv_copy_group(self.runtime, self.stream, self.peer_streams,
                                    dependency=ticket.copy_start, sharded=bool(self.devices)) as copy:
-                    for source_pair, target_pair in zip(ticket.snapshot.cache.to_legacy_cache(),
-                                                        ticket.destination_cache.to_legacy_cache()):
+                    for source_pair, target_pair in zip(transfer_views(ticket.snapshot.cache),
+                                                        transfer_views(ticket.destination_cache)):
                         for source, target in zip(source_pair, target_pair):
                             copy(source, target)
                             size = source.numel() * source.element_size()
@@ -153,7 +164,7 @@ class CudaH1Copy:
             self.stream.synchronize()
             ticket.copy_done.record(self.stream)
             ticket.fenced = True
-        ticket.copy_done.synchronize()  # shutdown only
+        ticket.copy_done.synchronize()
 
     def is_oom(self, error):
         from .runtime import is_device_oom
@@ -164,19 +175,19 @@ class CudaH1Copy:
 class H1Prefetcher:
     """One candidate table and at most one outstanding copy per pid.
 
-    max_bytes bounds live destinations, including pending copies discarded by
-    demand. A reclaim callback may request eviction from the executor; this
-    worker never waits for eviction or mutates formal KV/session placement.
+    The speculative cap bounds ordinary H1 destinations. The budget scheduler
+    can instead admit a whole set of destinations against the residency budget.
     """
 
     def __init__(self, *, residency, manager, get_cache, driver, metrics,
                  max_bytes, reclaim=lambda needed: None, thread_setup=lambda: None,
-                 tick=lambda: 0, clock=time.perf_counter):
+                 tick=lambda: 0, clock=time.perf_counter, on_ready=None):
         self.residency, self.manager = residency, manager
         self.get_cache, self.driver = get_cache, driver
         self.metrics, self.max_bytes = metrics, max(0, int(max_bytes))
         self.reclaim, self.thread_setup, self.clock = reclaim, thread_setup, clock
         self.tick = tick
+        self.on_ready = on_ready
         self.lock = residency.lock
         self.tickets, self.preparing = {}, set()
         self.reserved_bytes = 0
@@ -256,12 +267,36 @@ class H1Prefetcher:
         cache = self.get_cache(pid)
         return None if cache is None else self.residency.snapshot_locked(pid, cache)
 
-    def prepare(self, pid):
+    def matching_candidate(self, pid, snapshot):
+        with self.lock:
+            ticket = self.residency.candidates.get(pid)
+            if ticket is not None and ticket.state == "copying" and ticket.matches(snapshot):
+                return ticket
+            return None
+
+    def budget_source(self, pid):
+        """Return a stable CPU source and its allocation size before reclaim."""
+        with self.lock:
+            if not self._eligible_locked(pid):
+                return None, 0
+            snapshot = self._snapshot_locked(pid)
+            if snapshot is None:
+                return None, 0
+            if self.matching_candidate(pid, snapshot) is not None:
+                return snapshot, 0  # Already included in reserved_bytes.
+            if pid in self.tickets or pid in self.preparing:
+                return None, 0
+            size = self.driver.describe(snapshot.cache)
+            return (snapshot, size) if size > 0 else (None, 0)
+
+    def prepare(self, pid, *, wait_for_source=False, budget_source=None):
         with self.lock:
             if pid in self.tickets or pid in self.preparing or not self._eligible_locked(pid):
                 return False
             snapshot = self._snapshot_locked(pid)
-            if snapshot is None or not self.driver.source_ready(snapshot.cache):
+            if snapshot is None or (not wait_for_source and not self.driver.source_ready(snapshot.cache)):
+                return False
+            if budget_source is not None and not matching_snapshot(budget_source, snapshot):
                 return False
             self.preparing.add(pid)
         ticket = None
@@ -271,18 +306,19 @@ class H1Prefetcher:
             size = self.driver.describe(snapshot.cache)
             if size <= 0:
                 return False
-            with self.lock:
-                within_budget = self.reserved_bytes + size <= self.max_bytes
-            if not within_budget:
-                self.metrics["prefetch_skipped_no_memory"] += 1
-                return False
-            required = size + EMERGENCY_FREE_BYTES
-            free = self.driver.free_bytes()  # one admission check, never per chunk
-            if free < required:
-                self.reclaim(required)
-                if self.driver.free_bytes() < required:
+            if budget_source is None:
+                with self.lock:
+                    within_budget = self.reserved_bytes + size <= self.max_bytes
+                if not within_budget:
                     self.metrics["prefetch_skipped_no_memory"] += 1
                     return False
+                required = (0 if isinstance(snapshot.cache, PagedHostCache) else size) + EMERGENCY_FREE_BYTES
+                free = self.driver.free_bytes()  # one admission check, never per chunk
+                if free < required:
+                    self.reclaim(required)
+                    if self.driver.free_bytes() < required:
+                        self.metrics["prefetch_skipped_no_memory"] += 1
+                        return False
             with self.lock:
                 current = self._snapshot_locked(pid)
                 if (not matching_snapshot(snapshot, current)
@@ -302,24 +338,30 @@ class H1Prefetcher:
                     self.reserved_bytes -= size
                     accounted = False
                     return False
-            self.driver.submit(ticket)
+            if wait_for_source:
+                self.driver.submit(ticket, wait_for_source=True)
+            else:
+                self.driver.submit(ticket)
             ticket.state = "copying"
-            self.metrics["prefetch_bytes"] += size
+            self.metrics["prefetch_bytes"] += ticket.submitted_bytes if isinstance(snapshot.cache, PagedHostCache) else size
             copied_accounted = True
             self.metrics["prefetch_candidates_created"] += 1
             self.metrics["prefetch_async_submitted"] = self.metrics.get("prefetch_async_submitted", 0) + 1
             with self.lock:
                 self.tickets[pid] = ticket
                 current = self._snapshot_locked(pid)
-                if current is not None and ticket.matches(current) and self._eligible_locked(pid):
+                published = current is not None and ticket.matches(current) and self._eligible_locked(pid)
+                if published:
                     self.residency.candidates[pid] = ticket
                 else:
                     ticket.state = "draining"
                     self.metrics["prefetch_skipped_stale"] += 1
                 self._gauge_locked()
-            return True
+            return published or budget_source is None
         except Exception as exc:
-            if self.driver.is_oom(exc):
+            if isinstance(exc, PageCapacityError):
+                self.metrics["prefetch_skipped_no_memory"] += 1
+            elif self.driver.is_oom(exc):
                 self.metrics["prefetch_allocation_oom"] += 1
                 self.metrics["prefetch_skipped_no_memory"] += 1
             else:
@@ -372,10 +414,12 @@ class H1Prefetcher:
         self._gauge_locked()
 
     def collect(self):
+        notify = False
         with self.lock:
             for ticket in list(self.tickets.values()):
                 if ticket.state == "claimed" or not self.driver.ready(ticket):
                     continue
+                newly_ready = not ticket.reported
                 self._report_locked(ticket)
                 current = self._snapshot_locked(ticket.pid)
                 stale = current is None or not ticket.matches(current)
@@ -383,6 +427,10 @@ class H1Prefetcher:
                     if stale and ticket.state != "draining":
                         self.metrics["prefetch_skipped_stale"] += 1
                     self._release_locked(ticket)
+                elif newly_ready:
+                    notify = True
+        if notify and self.on_ready is not None:
+            self.on_ready()
 
     def claim(self, pid, snapshot):
         with self.lock:
@@ -410,6 +458,17 @@ class H1Prefetcher:
             self.metrics["prefetch_ready_hit"] += 1
             return ticket
 
+    def wait_for_candidate(self, pid):
+        """Wait for an already submitted candidate, without claiming it."""
+        with self.lock:
+            ticket = self.residency.candidates.get(pid)
+        # The admitted job reserves the session until both forward phases
+        # finish. Wait outside the cache lock so unrelated work can proceed.
+        if ticket is not None and not self.driver.ready(ticket):
+            self.driver.finish(ticket)
+            return True
+        return False
+
     def consume(self, ticket, compute_stream):
         return self.driver.consume(ticket, compute_stream)
 
@@ -423,6 +482,42 @@ class H1Prefetcher:
             else:
                 # Retain destination, event and pinned source until DMA ends.
                 ticket.state = "draining"
+
+    def discard_candidates(self, pids, *, wait=False, max_bytes=None):
+        """Unpublish unused copies and keep their storage fenced until DMA ends."""
+        discarded = 0
+        for pid in dict.fromkeys(pids):
+            with self.lock:
+                ticket = self.tickets.get(pid)
+                if ticket is None or ticket.state == "claimed":
+                    continue
+                if self.residency.candidates.get(pid) is ticket:
+                    self.residency.candidates.pop(pid)
+                size = ticket.nbytes
+                if wait and not self.driver.ready(ticket):
+                    self.driver.finish(ticket)
+                self.retire(ticket)
+                self._gauge_locked()
+            discarded += size
+            if max_bytes is not None and discarded >= max_bytes:
+                break
+        return discarded
+
+    def reclaim_paged_candidates(self, pool, demand, protected):
+        """Release unmatched speculative pages when a real batch needs them."""
+        protected = set(protected)
+        waited = False
+        with self.lock:
+            for ticket in list(self.tickets.values()):
+                if pool.available_bytes() >= demand:
+                    break
+                if ticket.pid in protected or ticket.state == "claimed":
+                    continue
+                if not self.driver.ready(ticket):
+                    self.driver.finish(ticket)
+                    waited = True
+                self.retire(ticket)
+        return waited
 
     def close(self):
         self.stop()

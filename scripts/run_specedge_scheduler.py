@@ -58,7 +58,7 @@ def main():
     if opts['kv_residency_budget_mb'] < 0:
         p.error('KV budget must be nonnegative')
     if opts['kv_residency_budget_mb'] > 0 and opts['kv_residency_activation'] == 'bypass':
-        p.error('positive KV budgets require lazy or eager activation')
+        p.error('positive KV budgets require eager activation')
     opts.update(target_model=str(a.target_model.resolve()), draft_model=str(a.draft_model.resolve()),
         dataset_file=str(workload), workload_hash=hashlib.sha256(data).hexdigest(), exp_name=str(directory),
         profile='custom', server_sched_mode='specedge' if baseline else 'fastsd',

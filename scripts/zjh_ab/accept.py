@@ -316,7 +316,7 @@ def summarize(cond_dir, expected_requests=164, expected_attention_backend=None):
             round_failure = handle.read().strip() or "round_failed"
     target_status = scheduler.get("metrics_status")
     target_backend = scheduler.get("target_backend") or energy.get("device_backend")
-    is_npu = target_backend == "npu" or expected_attention_backend == "npu_fused_varlen"
+    is_npu = target_backend == "npu" or expected_attention_backend in {"npu_fused_varlen", "npu_fused_paged"}
     attention_backend = scheduler.get("target_attention_backend")
     fused_calls = (scheduler.get("packed_attention") or {}).get("attention_calls")
     backend_verified = None
@@ -332,9 +332,9 @@ def summarize(cond_dir, expected_requests=164, expected_attention_backend=None):
         backend_verified = attention_backend == expected_attention_backend
         if not backend_verified:
             issues.append(f"target_attention_backend={attention_backend}, expected {expected_attention_backend}")
-    if method != "ar" and attention_backend == "npu_fused_varlen" and not fused_calls:
+    if method != "ar" and attention_backend in {"npu_fused_varlen", "npu_fused_paged", "flash_attn_paged"} and not fused_calls:
         backend_verified = False
-        issues.append("npu_fused_varlen has no recorded attention calls")
+        issues.append(f"{attention_backend} has no recorded attention calls")
     completed = [record for record in records if successful(record)]
     task_ids = {str(record["task_id"]) for record in completed if record.get("task_id") is not None}
     incomplete = len(records) != expected_requests or len(task_ids) != expected_requests
@@ -413,11 +413,7 @@ def summarize(cond_dir, expected_requests=164, expected_attention_backend=None):
         "prefetch_metrics": prefetch_metrics,
         "mode": residency.get("mode"),
         "kv_activation_policy": residency.get("activation_mode"),
-        "lazy_activation_reason": scheduler.get("lazy_activation_reason"),
-        "shadow_pressure_samples": scheduler.get("shadow_pressure_samples"),
-        "shadow_live_kv_bytes_max": scheduler.get("shadow_live_kv_bytes_max"),
         "kv_budget_bytes": residency.get("budget_bytes"),
-        "kv_high_watermark_bytes": residency.get("high_watermark_bytes"),
         "activations": residency.get("residency_activations", 0),
         "evictions": residency.get("residency_evictions", 0),
         "emergency_eviction_rounds": residency.get("residency_emergency_eviction_rounds", 0),
@@ -636,15 +632,9 @@ def print_diagnostics(rows):
               f"emergency_evict={row.get('emergency_evictions', 0)} "
               f"emergency_blocked={row.get('emergency_blocked_rounds', 0)} "
               f"claim_lead_ms={number(row.get('prefetch_claim_lead_ms_avg'))}")
-        shadow_peak = row.get("shadow_live_kv_bytes_max")
-        shadow_samples = row.get("shadow_pressure_samples")
-        high = row.get("kv_high_watermark_bytes")
-        print("  KV activation: "
+        print("  KV residency "
               f"policy={row.get('kv_activation_policy') or 'n/a'} mode={row.get('mode') or 'n/a'} "
-              f"reason={row.get('lazy_activation_reason') or 'n/a'} "
-              f"shadow_samples={shadow_samples if shadow_samples is not None else 'n/a'} "
-              f"shadow_peak={fmt_bytes(shadow_peak) if shadow_peak is not None else 'n/a'} "
-              f"high={fmt_bytes(high) if high is not None else 'n/a'}")
+              f"budget={fmt_bytes(row.get('kv_budget_bytes'))}")
         print("  proactive: "
               f"generated={row.get('ahead_generated_tokens', 0)} "
               f"reused={row.get('ahead_reused_tokens', 0)} "
@@ -870,8 +860,8 @@ def main():
     if args.window:
         from scripts.zjh_ab.final_report import json_file, window_accepted
 
-        if not 600 <= args.duration_s <= 1500 or not 0 <= args.warmup_s < args.duration_s:
-            parser.error("require 600 <= duration-s <= 1500 and 0 <= warmup-s < duration-s")
+        if not 600 <= args.duration_s <= 2700 or not 0 <= args.warmup_s < args.duration_s:
+            parser.error("require 600 <= duration-s <= 2700 and 0 <= warmup-s < duration-s")
         summaries = []
         for source in map(Path, args.paths):
             if (source / "window_summary.json").is_file() or (source / "round_failure").is_file():

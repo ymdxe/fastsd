@@ -27,18 +27,3 @@ def select_tokens(logits, temperature, top_p, top_k):
         return logits.argmax(dim=-1)
     probs = probabilities(logits, temperature, top_p, top_k)
     return torch.multinomial(probs.reshape(-1, probs.size(-1)), 1).reshape(logits.shape[:-1])
-
-
-def rejection_selection(target, draft, proposed, generator):
-    """Encode accept/reject choices for the official linear-tree commit logic."""
-    target_mass = target[:-1].gather(-1, proposed[:, None]).squeeze(-1)
-    draft_mass = draft.gather(-1, proposed[:, None]).squeeze(-1)
-    if not (torch.isfinite(draft).all() and (draft >= 0).all() and (draft_mass > 0).all()
-            and torch.allclose(draft.sum(-1), torch.ones_like(draft_mass), atol=1e-5)):
-        raise ValueError("invalid draft probability rows")
-    accept = torch.rand(proposed.shape, device=target.device, generator=generator) < (target_mass / draft_mass)
-    residual = (target[:-1] - draft).clamp_min(0)
-    residual = torch.where(accept[:, None], target[:-1], residual)
-    replacements = torch.multinomial(residual, 1, generator=generator).squeeze(-1)
-    bonus = torch.multinomial(target[-1], 1, generator=generator)
-    return torch.cat((torch.where(accept, proposed, replacements), bonus))

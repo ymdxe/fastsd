@@ -21,6 +21,7 @@ from transformers import AutoModelForCausalLM
 
 from src.arrival import poisson_arrival_offsets, replica_request_id, shard_samples, source_sample_id
 from src.engine import Decoding
+from src.experiment_gamma import worker_gammas
 from src.kvcache import KVCacheModel
 from src.metrics import elapsed_ms, request_latency
 try:
@@ -1025,7 +1026,7 @@ class EdgeRunner(Decoding):
 
     def __init__(self, args: argparse.Namespace):
         super().__init__(args)
-        self.is_target_only_ar = str(getattr(args, "case", "")).lower() in {"ar", "target-only", "target_only", "mindie"}
+        self.is_target_only_ar = str(getattr(args, "case", "")).lower() in {"ar", "vllm-ar", "target-only", "target_only", "mindie"}
         if self.is_target_only_ar:
             # The target tokenizer is needed to format prompts, but no draft
             # model is loaded or instantiated on this path.
@@ -1088,14 +1089,15 @@ class EdgeRunner(Decoding):
         self.args.canonical_inputs = True
 
     def _encode_input_ids(self, tokenizer, input_text: str, sample: dict | None = None):
+        dataset = sample.get("dataset", self.args.dataset) if sample is not None else self.args.dataset
         if getattr(self.args, "specedge_comparison", False):
             from baselines.specedge.integration.dataset_adapter import ADAPTERS
 
             if not hasattr(self, "_comparison_chat"):
                 self._prepare_comparison_tokenizer()
-            prompt = ADAPTERS[self.args.dataset].build_prompt(sample, self._comparison_tokenizer, chat=self._comparison_chat)
+            prompt = ADAPTERS[dataset].build_prompt(sample, self._comparison_tokenizer, chat=self._comparison_chat)
             return self._comparison_tokenizer.encode(prompt, return_tensors="pt")
-        if self.args.dataset != "mt_bench":
+        if dataset != "mt_bench":
             return tokenizer.encode(input_text, return_tensors="pt")
 
         messages = [{"role": "user", "content": input_text}]
@@ -1123,123 +1125,10 @@ class EdgeRunner(Decoding):
     def postprocess(self, input_text, output_text):
         return output_text
 
-    def _create_gsm8k_demo_text(self, n_shot: int = 8, cot_flag: bool = True, answer_trigger: str = "The answer is") -> str:
-        """Build GSM8K few-shot prompt text aligned with benchmark/eval_gsm8k.py."""
-        question = []
-        chain = []
-        answer = []
+    def _create_gsm8k_demo_text(self, n_shot=8, cot_flag=True, answer_trigger="The answer is"):
+        from src.benchmark_prompts import gsm8k_demo_text
 
-        question.append(
-            "There are 15 trees in the grove. "
-            "Grove workers will plant trees in the grove today. "
-            "After they are done, there will be 21 trees. "
-            "How many trees did the grove workers plant today?"
-        )
-        chain.append(
-            "There are 15 trees originally. "
-            "Then there were 21 trees after some more were planted. "
-            "So there must have been 21 - 15 = 6."
-        )
-        answer.append("6")
-
-        question.append(
-            "If there are 3 cars in the parking lot and 2 more cars arrive, "
-            "how many cars are in the parking lot?"
-        )
-        chain.append("There are originally 3 cars. 2 more cars arrive. 3 + 2 = 5.")
-        answer.append("5")
-
-        question.append(
-            "Leah had 32 chocolates and her sister had 42. If they ate 35, "
-            "how many pieces do they have left in total?"
-        )
-        chain.append(
-            "Originally, Leah had 32 chocolates. "
-            "Her sister had 42. So in total they had 32 + 42 = 74. "
-            "After eating 35, they had 74 - 35 = 39."
-        )
-        answer.append("39")
-
-        question.append(
-            "Jason had 20 lollipops. He gave Denny some lollipops. Now Jason "
-            "has 12 lollipops. How many lollipops did Jason give to Denny?"
-        )
-        chain.append(
-            "Jason started with 20 lollipops. Then he had 12 after giving some "
-            "to Denny. So he gave Denny 20 - 12 = 8."
-        )
-        answer.append("8")
-
-        question.append(
-            "Shawn has five toys. For Christmas, he got two toys each from his "
-            "mom and dad. How many toys does he have now?"
-        )
-        chain.append(
-            "Shawn started with 5 toys. If he got 2 toys each from his mom and "
-            "dad, then that is 4 more toys. 5 + 4 = 9."
-        )
-        answer.append("9")
-
-        question.append(
-            "There were nine computers in the server room. Five more computers "
-            "were installed each day, from monday to thursday. "
-            "How many computers are now in the server room?"
-        )
-        chain.append(
-            "There were originally 9 computers. For each of 4 days, 5 more "
-            "computers were added. So 5 * 4 = 20 computers were added. "
-            "9 + 20 is 29."
-        )
-        answer.append("29")
-
-        question.append(
-            "Michael had 58 golf balls. On tuesday, he lost 23 golf balls. On "
-            "wednesday, he lost 2 more. "
-            "How many golf balls did he have at the end of wednesday?"
-        )
-        chain.append(
-            "Michael started with 58 golf balls. After losing 23 on tuesday, "
-            "he had 58 - 23 = 35. After losing 2 more, "
-            "he had 35 - 2 = 33 golf balls."
-        )
-        answer.append("33")
-
-        question.append(
-            "Olivia has $23. She bought five bagels for $3 each. "
-            "How much money does she have left?"
-        )
-        chain.append(
-            "Olivia had 23 dollars. "
-            "5 bagels for 3 dollars each will be 5 x 3 = 15 dollars. "
-            "So she has 23 - 15 dollars left. 23 - 15 is 8."
-        )
-        answer.append("8")
-
-        demo_text = ""
-        for i in range(min(n_shot, len(question))):
-            if cot_flag:
-                demo_text += (
-                    "Q: "
-                    + question[i]
-                    + "\nA: "
-                    + chain[i]
-                    + " "
-                    + answer_trigger
-                    + " "
-                    + answer[i]
-                    + ".\n\n"
-                )
-            else:
-                demo_text += (
-                    "Question: "
-                    + question[i]
-                    + "\nAnswer: "
-                    + answer_trigger
-                    + " "
-                    + answer[i]
-                    + ".\n\n"
-                )
-        return demo_text
+        return gsm8k_demo_text(n_shot, cot_flag, answer_trigger)
 
     def _preprocess_gsm8k(self, question_text: str) -> str:
         """Format GSM8K input in the same few-shot style as benchmark script."""
@@ -1250,17 +1139,18 @@ class EdgeRunner(Decoding):
 
         if "sample_id" in sample and "prompt" in sample:
             return sample["prompt"].strip(), str(sample["sample_id"])
-        if self.args.dataset == "gsm8k":
+        dataset = sample.get("dataset", self.args.dataset)
+        if dataset == "gsm8k":
             return (
                 self._preprocess_gsm8k(sample["question"].strip()),
                 str(sample.get("task_id", f"gsm8k-{proc_id}-{idx}")),
             )
-        if self.args.dataset == "humaneval":
+        if dataset == "humaneval":
             return (
                 sample["prompt"].strip(),
                 str(sample.get("task_id", f"humaneval-{proc_id}-{idx}")),
             )
-        if self.args.dataset == "mgsm":
+        if dataset == "mgsm":
             return (
                 sample["question"].strip(),
                 str(sample.get("task_id", sample.get("question_id", f"mgsm-{proc_id}-{idx}"))),
@@ -1272,9 +1162,9 @@ class EdgeRunner(Decoding):
             str(sample.get("task_id", f"mtbench-{proc_id}-{idx}")),
         )
 
-    def _expand_mt_bench_samples(self, samples: list[dict]) -> list[dict]:
+    def _expand_mt_bench_samples(self, samples: list[dict], dataset=None) -> list[dict]:
         """Materialize MT-Bench single/dual turn workloads deterministically."""
-        if self.args.dataset != "mt_bench" or int(getattr(self.args, "mt_bench_turns", 1)) != 2:
+        if (dataset or self.args.dataset) != "mt_bench" or int(getattr(self.args, "mt_bench_turns", 1)) != 2:
             return samples
         expanded = []
         for sample in samples:
@@ -1287,11 +1177,11 @@ class EdgeRunner(Decoding):
                 expanded.append(item)
         return expanded
 
-    def _warmup_stateful_requests(self, client: EdgeClient, draft_model, tokenizer, samples, proc_id: int) -> None:
+    def _warmup_stateful_requests(self, client: EdgeClient, draft_model, tokenizer, samples, proc_id: int, *, sampling_device) -> None:
         """Exercise the real session/prefill/verify path before measurement.
 
         Warmups deliberately do not write metric records.  They are repeated
-        per draft process so every CPU model copy is warmed, while the target
+        per draft process so every model copy is warmed, while the target
         receives the same stateful protocol traffic through the configured
         topology.  Any failed warmup raises and aborts the run rather than
         silently turning a requested warmup into a no-op.
@@ -1306,6 +1196,7 @@ class EdgeRunner(Decoding):
         for warmup_idx in range(count):
             seed_everything(100000 + proc_id * count + warmup_idx)
             session_id = client.init_session()
+            response = {}
             try:
                 prefix = input_ids.clone()
                 response = client.prefill(
@@ -1327,7 +1218,7 @@ class EdgeRunner(Decoding):
                     0.0 if verify_method == "rejection" else self.args.top_p,
                     generator=make_generator(
                         int(self.args.seed) + proc_id * count + warmup_idx,
-                        draft_model.device,
+                        sampling_device,
                     ),
                     exact_top_k=(verify_method == "rejection"),
                     bounded_probabilities=True,
@@ -1369,7 +1260,8 @@ class EdgeRunner(Decoding):
                     if not 0 < warmup_output.shape[1] - input_ids.shape[1] <= int(self.args.warmup_max_new_tokens):
                         raise RuntimeError("Warmup output violated its token cap")
             finally:
-                client.release_session(session_id)
+                if response.get("stop_reason") != "eos":
+                    client.release_session(session_id)
 
     @staticmethod
     def _percentile(values: List[float], q: float) -> float:
@@ -1746,8 +1638,10 @@ class EdgeRunner(Decoding):
         node = os.environ.get("FASTSD_FINAL_NODE", "node1")
         assigned = []
         for index, (sample, (campaign_index, offset)) in enumerate(zip(samples, schedule, strict=True)):
-            request_id = replica_request_id(self.args.dataset, node, proc_id, index)
+            dataset = sample.get("dataset", self.args.dataset)
+            request_id = replica_request_id(dataset, node, proc_id, index)
             assigned.append((index, {**sample, "sample_id": request_id, "task_id": request_id,
+                                     "dataset": dataset,
                                      "source_sample_id": source_sample_id(sample, index), "source_index": index,
                                      "campaign_index": campaign_index, "scheduled_arrival_s": offset}))
         return assigned
@@ -1761,13 +1655,32 @@ class EdgeRunner(Decoding):
             return [float(sample["scheduled_arrival_s"]) for sample in rows]
         return poisson_arrival_offsets(len(rows), self.args.arrival_rate, self.args.arrival_seed)
 
+    def _claim_samples(self, client, samples, proc_id, origin):
+        from src.final_metrics import window_arrival_allowed
+
+        sequence = 1
+        while window_arrival_allowed(origin, 0):
+            result = client._post("/draft-work/claim", {
+                "run_id": os.environ["FASTSD_FINAL_RUN_ID"], "node": os.environ["FASTSD_FINAL_NODE"],
+                "proc_id": proc_id, "claim_seq": sequence,
+            })
+            if result["status"] == "done":
+                return
+            if result["status"] == "wait":
+                continue
+            if result["status"] != "claimed":
+                raise RuntimeError(f"Unexpected draft work queue status: {result['status']}")
+            row = result["request"]
+            yield row["campaign_index"], {**samples[row["source_index"]], **row}
+            sequence += 1
+
     def _run_final_target_only_worker(self, samples, proc_id: int) -> None:
         from src import final_metrics
         from src.mindie_client import MindIEClient
 
         def format_prompt(sample, index):
             prompt, task_id = self._sample_prompt(sample, proc_id, index)
-            if self.args.dataset == "mt_bench":
+            if sample.get("dataset", self.args.dataset) == "mt_bench":
                 prompt = self.tokenizer.apply_chat_template(
                     [{"role": "user", "content": prompt}], tokenize=False,
                     add_generation_prompt=True, enable_thinking=False,
@@ -1775,7 +1688,13 @@ class EdgeRunner(Decoding):
             return prompt, task_id
 
         mindie = self.args.case == "mindie"
-        if mindie:
+        vllm = self.args.case == "vllm-ar"
+        if vllm:
+            from src.vllm_ar import VLLMARClient
+
+            client = VLLMARClient(self.args.server_url, timeout=self.args.request_timeout,
+                                  temperature=self.args.temp, top_k=self.args.top_k, top_p=self.args.top_p)
+        elif mindie:
             client = MindIEClient(self.args.server_url, timeout=self.args.request_timeout,
                                   temperature=self.args.temp, top_k=self.args.top_k, top_p=self.args.top_p)
         else:
@@ -1785,6 +1704,8 @@ class EdgeRunner(Decoding):
             if mindie:
                 return client.generate(prompt=prompt, max_tokens=self.args.max_tokens, seed=seed)
             options = {"on_token": recorder.record} if recorder is not None else {}
+            if vllm:
+                return client.generate(prompt=prompt, max_tokens=self.args.max_tokens, seed=seed, **options)
             result = client.generate_autoregressive(prompt=prompt, task_id=task_id, max_tokens=self.args.max_tokens, **options)
             if result.get("status") != "ok":
                 raise RuntimeError(result.get("error") or "target-only generation failed")
@@ -1796,6 +1717,7 @@ class EdgeRunner(Decoding):
                 prompt, _ = format_prompt(samples[0], 0)
                 generate(prompt, f"warmup-{proc_id}-{warmup_idx}",
                          self.args.seed + proc_id * self.args.warmup_requests + warmup_idx)
+            final_metrics.record_worker_gamma(self.args.exp_name, proc_id, None)
             origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
             for index, sample in indexed:
                 scheduled = float(sample["scheduled_arrival_s"])
@@ -1810,18 +1732,20 @@ class EdgeRunner(Decoding):
                 started_epoch = time.time()
                 record = {
                     "sample_id": sample["sample_id"], "campaign_index": sample["campaign_index"],
+                    "dataset": sample.get("dataset", self.args.dataset),
                     "proc_id": proc_id, "scheduled_arrival_s": scheduled,
                     "actual_arrival_s": started - origin,
                     "arrival_lag_ms": elapsed_ms(origin + scheduled, started),
                     "processing_start_epoch_s": started_epoch,
-                    "latency_basis": "offered_arrival",
-                    "latency_source": "mindie_tgi_stream" if mindie else "edge_stream",
+                    "latency_basis": "offered_arrival", "ttft_basis": final_metrics.TTFT_BASIS,
+                    "latency_source": "vllm_openai_stream" if vllm else "mindie_tgi_stream" if mindie else "edge_stream",
                 }
                 try:
                     prompt, task_id = format_prompt(sample, index)
                     recorder = None
                     if not mindie and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1":
-                        recorder = final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, origin)
+                        recorder = final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, origin,
+                                                               worker_start=started)
                     result = generate(prompt, task_id, self.args.seed + sample["campaign_index"], recorder)
                     first = result.pop("edge_first_token_monotonic_s")
                     finished = result.pop("edge_completion_monotonic_s")
@@ -1829,7 +1753,8 @@ class EdgeRunner(Decoding):
                     token_count = result["generated_tokens"]
                     record.update(
                         result, task_id=task_id, success=True,
-                        ttft_ms=elapsed_ms(release, first) if first is not None else None,
+                        ttft_ms=elapsed_ms(started, first) if first is not None else None,
+                        arrival_ttft_ms=elapsed_ms(release, first) if first is not None else None,
                         tpot_ms=elapsed_ms(first, finished) / (token_count - 1)
                         if first is not None and token_count > 1 else None,
                         e2e_ms=elapsed_ms(release, finished),
@@ -1872,15 +1797,15 @@ class EdgeRunner(Decoding):
                     if remaining_s > 0:
                         time.sleep(remaining_s)
                     actual_arrival_s = time.monotonic() - arrival_origin
+                started = time.monotonic()
+                started_epoch = time.time()
                 prompt, task_id = self._sample_prompt(sample, proc_id, local_idx)
                 if getattr(self.args, "specedge_comparison", False):
                     from baselines.specedge.integration.dataset_adapter import ADAPTERS
 
-                    prompt = ADAPTERS[self.args.dataset].build_prompt(
+                    prompt = ADAPTERS[sample.get("dataset", self.args.dataset)].build_prompt(
                         sample, self._comparison_tokenizer, chat=self._comparison_chat,
                     )
-                started = time.monotonic()
-                started_epoch = time.time()
                 if actual_arrival_s is not None:
                     arrival_lag_ms = max(0.0, (started - arrival_origin - scheduled_arrival_s) * 1000.0)
                 response = client.generate_autoregressive(
@@ -1894,6 +1819,7 @@ class EdgeRunner(Decoding):
                     e2e_ms,
                     elapsed_ms(started, first_token_at) if first_token_at is not None else None,
                     output_tokens,
+                    fallback_to_e2e=False,
                 )
                 records.append({
                     "sample_id": task_id,
@@ -1947,10 +1873,6 @@ class EdgeRunner(Decoding):
                 "refusing to overwrite existing Edge metrics; use a new exp_name: "
                 + ", ".join(sorted(existing_metrics))
             )
-        data_file = self._resolve_data_file()
-        with open(data_file, encoding="utf-8") as stream:
-            samples = [json.loads(line) for line in stream if line.strip()]
-        samples = self._expand_mt_bench_samples(samples)
         if getattr(self.args, "specedge_comparison", False):
             self._prepare_comparison_tokenizer()
         num_workers = max(1, int(getattr(self.args, "num_drafts", 1)))
@@ -1960,9 +1882,12 @@ class EdgeRunner(Decoding):
         final_run = os.environ.get("FASTSD_FINAL_METRICS") == "1"
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
             if final_run:
-                futures = [executor.submit(self._run_final_target_only_worker, samples, proc_id)
+                sample_cache = {}
+                futures = [executor.submit(self._run_final_target_only_worker,
+                                           self._load_worker_samples(proc_id, cache=sample_cache), proc_id)
                            for proc_id in range(num_workers)]
             else:
+                samples = self._load_worker_samples(0)
                 futures = [executor.submit(self._run_target_only_ar_worker, samples, proc_id, arrival_origin)
                            for proc_id in range(num_workers)]
             errors = []
@@ -2015,7 +1940,7 @@ class EdgeRunner(Decoding):
             self._eval_target_only_ar()
             return
         configure_spawn_executable()
-        if torch.cuda.is_available():
+        if getattr(self.args, "edge_backend", "cuda") == "cuda" and torch.cuda.is_available():
             torch.cuda.init()
         torch.multiprocessing.set_start_method("spawn", force=True)
         existing_metrics = glob.glob(
@@ -2074,6 +1999,24 @@ class EdgeRunner(Decoding):
             return os.path.join(self.args.data_path, default_file)
         return self.args.data_path
 
+    def _load_worker_samples(self, proc_id, *, cache=None):
+        from pathlib import Path
+        from src.experiment_datasets import worker_dataset
+
+        source = Path(self._resolve_data_file())
+        dataset = worker_dataset(source.parent, self.args.dataset, proc_id,
+                                 max(1, int(getattr(self.args, "num_drafts", 1))))
+        if dataset != self.args.dataset:
+            source = source.with_name(f"{dataset}.jsonl")
+        if cache is not None and source in cache:
+            return cache[source]
+        with source.open(encoding="utf-8") as stream:
+            samples = [{**json.loads(line), "dataset": dataset} for line in stream if line.strip()]
+        samples = self._expand_mt_bench_samples(samples, dataset)
+        if cache is not None:
+            cache[source] = samples
+        return samples
+
     @torch.no_grad()
     def run_draft_process_http(
         self,
@@ -2081,6 +2024,7 @@ class EdgeRunner(Decoding):
         proc_id: int,
         arrival_barrier=None,
         arrival_start_time=None,
+        online_work=None,
     ):
         """Run one draft worker and always close each task's HTTP executor."""
 
@@ -2092,6 +2036,7 @@ class EdgeRunner(Decoding):
                 arrival_barrier,
                 arrival_start_time,
                 executor_holder,
+                online_work,
             )
         finally:
             executor = executor_holder.get("executor")
@@ -2108,24 +2053,44 @@ class EdgeRunner(Decoding):
         arrival_barrier=None,
         arrival_start_time=None,
         executor_holder: Dict[str, Any] | None = None,
+        online_work=None,
     ):
         from src.common_metrics import IOStall
         from src import final_metrics
 
-        final_run = final_metrics.enabled()
+        final_run = online_work is None and final_metrics.enabled()
+        worker_gamma = int(self.args.gamma)
+        if online_work is None:
+            worker_gamma = worker_gammas(worker_gamma, self.args.num_drafts)[proc_id]
+        central = online_work is None and getattr(self.args, "dataset_assignment", "shard") == "central"
+        if central and not (final_run and os.environ.get("FASTSD_WINDOW_DURATION_S")):
+            raise ValueError("central draft assignment requires a fixed-duration final experiment")
 
-        # Support CPU device for draft workers
-        use_cpu = getattr(self.args, "edge_use_cpu", False)
-        if use_cpu:
+        # NPU card masks are applied by the launcher. Workers use logical ordinals.
+        from src.experiment_devices import configured_worker_devices
+
+        devices = configured_worker_devices(self.args.num_drafts) if online_work is None else None
+        if devices is not None:
+            device = devices[proc_id]
+        elif getattr(self.args, "edge_use_cpu", False):
             device = "cpu"
-            configure_torch_threads(getattr(self.args, "edge_threads", None))
-            self.color_print(f"[Edge {proc_id}] loading draft model on CPU", 3)
         else:
-            gpu_id = (proc_id % max(1, self.args.edge_gpus)) + self.args.edge_gpu_start
-            device = f"cuda:{gpu_id}"
-            self.color_print(f"[Edge {proc_id}] loading draft model on {device}", 3)
+            device_index = proc_id % self.args.edge_gpus + self.args.edge_gpu_start
+            device = f"{getattr(self.args, 'edge_backend', 'cuda')}:{device_index}"
+        if device.startswith("npu:"):
+            from src.runtime import accelerator_runtime
+
+            accelerator_runtime(device).set_device(device)
+        if device == "cpu" or device.startswith("npu:"):
+            configure_torch_threads(getattr(self.args, "edge_threads", None))
+        self.color_print(f"[Edge {proc_id}] loading draft model on {device}", 3)
 
         draft_model = self._load_draft_model(self.args.draft_model, device)
+        sampling_device = draft_model.device
+        if device.startswith("npu:"):
+            from src.speculative_sampling import seeded_sampling_device
+
+            sampling_device = seeded_sampling_device(sampling_device)
 
         client = EdgeClient(
             self.args.server_url,
@@ -2157,20 +2122,26 @@ class EdgeRunner(Decoding):
                     f"{clock_info['clock_uncertainty_ns'] / 1_000_000:.3f}ms > {max_uncertainty_ms:.3f}ms"
                 )
 
-        data_file = self._resolve_data_file()
-        with open(data_file, "r") as f:
-            samples = [json.loads(line) for line in f if line.strip()]
-        samples = self._expand_mt_bench_samples(samples)
+        if online_work is None:
+            samples = self._load_worker_samples(proc_id)
 
-        if getattr(self.args, "specedge_comparison", False):
-            self._prepare_comparison_tokenizer()
-        self._warmup_stateful_requests(client, draft_model, tokenizer, samples, proc_id)
+            if getattr(self.args, "specedge_comparison", False):
+                self._prepare_comparison_tokenizer()
+            self._warmup_stateful_requests(client, draft_model, tokenizer, samples, proc_id, sampling_device=sampling_device)
         client.reset_transport_stats()
+        if final_run or (online_work is None and os.environ.get("FASTSD_WORKER_GAMMAS")):
+            final_metrics.record_worker_gamma(self.args.exp_name, proc_id, worker_gamma)
 
-        indexed_samples = self._assigned_samples(samples, proc_id)
-        arrival_offsets = self._scheduled_offsets(samples, indexed_samples)
+        if online_work is not None:
+            indexed_samples = online_work(proc_id)
+            arrival_offsets = None
+        elif central:
+            arrival_offsets = None
+        else:
+            indexed_samples = self._assigned_samples(samples, proc_id)
+            arrival_offsets = self._scheduled_offsets(samples, indexed_samples)
         arrival_origin = None
-        if arrival_offsets is not None:
+        if central or arrival_offsets is not None:
             if final_run:
                 arrival_origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
             elif arrival_barrier is not None:
@@ -2181,7 +2152,10 @@ class EdgeRunner(Decoding):
                 arrival_origin = float(arrival_start_time.value)
             else:
                 arrival_origin = time.monotonic()
-        seed_everything(42 + proc_id)
+        if central:
+            indexed_samples = self._claim_samples(client, samples, proc_id, arrival_origin)
+        if online_work is None:
+            seed_everything(42 + proc_id)
         processing_origin = arrival_origin if arrival_origin is not None else time.monotonic()
 
         prefill_timing_estimate = {}
@@ -2191,9 +2165,13 @@ class EdgeRunner(Decoding):
         # consistently wasted, so every task paid the cold-start probe again.
         ahead_controller = AheadController()
         for idx, (global_idx, sample) in enumerate(indexed_samples):
+            dataset = sample.get("dataset", self.args.dataset)
+            request = sample.get("online_request") if online_work is not None else None
+            if request is not None and request.cancelled.is_set():
+                continue
             scheduled_arrival_s = 0.0
-            if arrival_offsets is not None:
-                scheduled_arrival_s = float(arrival_offsets[global_idx])
+            if central or arrival_offsets is not None:
+                scheduled_arrival_s = float(sample["scheduled_arrival_s"] if central else arrival_offsets[global_idx])
                 if not final_metrics.window_arrival_allowed(arrival_origin, scheduled_arrival_s):
                     break
                 remaining_s = scheduled_arrival_s - (time.monotonic() - arrival_origin)
@@ -2202,20 +2180,26 @@ class EdgeRunner(Decoding):
                 actual_arrival_s = max(0.0, time.monotonic() - arrival_origin)
             else:
                 actual_arrival_s = 0.0
-            if not final_metrics.begin_window_request(self.args.exp_name, proc_id, sample, arrival_origin):
+            if online_work is None and not final_metrics.begin_window_request(self.args.exp_name, proc_id, sample, arrival_origin):
                 break
             arrival_lag_ms = max(0.0, (actual_arrival_s - scheduled_arrival_s) * 1000.0)
             request_start = time.monotonic()
             request_start_epoch = time.time()
-            DIAG.emit("request_start", task_id=sample.get("sample_id"), index=idx, scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s, arrival_lag_ms=arrival_lag_ms, pending_arrived=diag_backlog(arrival_offsets or [], actual_arrival_s, global_idx), local_t0=arrival_origin)
+            DIAG.emit("request_start", task_id=sample.get("sample_id"), index=idx,
+                      scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s,
+                      arrival_lag_ms=arrival_lag_ms, local_t0=arrival_origin,
+                      pending_arrived=None if central else diag_backlog(arrival_offsets or [], actual_arrival_s, global_idx))
             transport_before = client.snapshot_transport_stats()
             session_id = None
+            target_eos = False
             try:
                 session_id = client.init_session()
                 sampling_seed = int(self.args.seed) + int(sample.get("campaign_index", global_idx))
+                if request is not None and request.seed is not None:
+                    sampling_seed = request.seed
                 verify_method = str(getattr(self.args, "verify_method", "rejection")).lower()
                 draft_top_k = int(getattr(self.args, "draft_top_k", 64))
-                draft_generator = make_generator(sampling_seed, draft_model.device)
+                draft_generator = make_generator(sampling_seed, sampling_device)
                 draft_cache_top_k = draft_top_k if verify_method == "rejection" else self.args.top_k
                 draft_cache_top_p = 0.0 if verify_method == "rejection" else self.args.top_p
                 approx_model_cache = KVCacheModel(
@@ -2232,12 +2216,15 @@ class EdgeRunner(Decoding):
                 input_text, task_id = self._sample_prompt(sample, proc_id, idx)
 
                 # input_text = 'def fib(n'  # for debug
-                input_ids = self._encode_input_ids(tokenizer, input_text, sample=sample).to(draft_model.device)
+                input_ids = (torch.tensor([request.prompt_ids], dtype=torch.long) if request is not None
+                             else self._encode_input_ids(tokenizer, input_text, sample=sample)).to(draft_model.device)
                 prefix = input_ids.clone()
-                max_len = input_ids.shape[1] + self.args.max_tokens
+                max_new_tokens = request.max_tokens if request is not None else self.args.max_tokens
+                max_len = input_ids.shape[1] + max_new_tokens
                 first_token_time = None
                 first_token_epoch = None
-                token_recorder = (final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, arrival_origin)
+                token_recorder = (final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, arrival_origin,
+                                                              worker_start=request_start)
                                   if final_run and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1" else None)
                 defer_token_record = token_recorder is not None and self.args.stop_policy == "dataset"
                 pipeline_enabled = bool(getattr(self.args, "enable_pipeline", True))
@@ -2246,7 +2233,7 @@ class EdgeRunner(Decoding):
                 final_token = None
                 reused_pending_tokens: List[int] = []
                 reused_pending_prob_rows: List[torch.Tensor] = []
-                current_gamma = min(int(self.args.gamma), int(self.args.max_tokens))
+                current_gamma = min(worker_gamma, int(max_new_tokens))
                 verify_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                 if executor_holder is not None:
                     executor_holder["executor"] = verify_executor
@@ -2362,6 +2349,8 @@ class EdgeRunner(Decoding):
                 pending_ahead_observation = None
                 first_round_pending = first_round_x is not None
                 while prefix.shape[1] < max_len:
+                    if request is not None and request.cancelled.is_set():
+                        raise InterruptedError("completion stream closed")
                     prefix_len = prefix.shape[1]
                     approx_model_cache.retain_probabilities(prefix_len - 1)
                     round_start = time.monotonic()
@@ -2607,6 +2596,7 @@ class EdgeRunner(Decoding):
                         )
 
                     verify_resp, measured_http_total = verify_future.result()
+                    target_eos = verify_resp.get("stop_reason") == "eos"
                     response_consumed_at = time.monotonic()
                     response_delay = max(0.0, response_consumed_at - verify_resp.get("_response_ready_monotonic", response_consumed_at))
                     response_consumption_delay_s += response_delay
@@ -2674,13 +2664,15 @@ class EdgeRunner(Decoding):
                     prefix, hit_eos = self._truncate_at_eos(
                         prefix, getattr(self.args, "eos_token_ids", tokenizer.eos_token_id), prefix_len
                     )
-                    output_at = time.monotonic() if token_recorder is not None else None
+                    output_at = time.monotonic() if token_recorder is not None or first_token_time is None else None
                     if first_token_time is None and prefix.shape[1] > input_ids.shape[1]:
-                        first_token_time = time.monotonic()
+                        first_token_time = output_at
                         first_token_epoch = time.time()
                     # The verified output survives a cutoff during draft cache maintenance.
                     if token_recorder is not None and not defer_token_record:
                         token_recorder.record(output_at, prefix.shape[1] - input_ids.shape[1])
+                    if request is not None:
+                        request.emit(prefix[0, prefix_len:].tolist())
                     reused_pending_tokens = []
                     reused_pending_prob_rows = []
 
@@ -2757,7 +2749,7 @@ class EdgeRunner(Decoding):
                             2,
                         )
                         break
-                    if self.args.stop_policy == "dataset" and self.args.dataset == "humaneval":
+                    if self.args.stop_policy == "dataset" and dataset == "humaneval":
                         current_text = tokenizer.decode(
                             prefix[0, input_ids.shape[1]:], skip_special_tokens=True
                         )
@@ -2775,7 +2767,7 @@ class EdgeRunner(Decoding):
                                 2,
                             )
                             break
-                    if self.args.stop_policy == "dataset" and self.args.dataset == "gsm8k":
+                    if self.args.stop_policy == "dataset" and dataset == "gsm8k":
                         current_text = tokenizer.decode(
                             prefix[0, input_ids.shape[1]:], skip_special_tokens=True
                         )
@@ -2805,7 +2797,10 @@ class EdgeRunner(Decoding):
                     executor_holder["executor"] = None
                 completion_time = time.monotonic()
                 completion_epoch = time.time()
-                DIAG.emit("request_complete", task_id=task_id, index=idx, start_s=request_start, completion_s=completion_time, local_t0=arrival_origin, pending_arrived=diag_backlog(arrival_offsets or [], completion_time-arrival_origin if arrival_origin else 0, global_idx))
+                DIAG.emit("request_complete", task_id=task_id, index=idx, start_s=request_start,
+                          completion_s=completion_time, local_t0=arrival_origin,
+                          pending_arrived=None if central else diag_backlog(
+                              arrival_offsets or [], completion_time - arrival_origin if arrival_origin else 0, global_idx))
                 transport_after = client.snapshot_transport_stats()
                 transport_delta = {
                     key: int(transport_after[key] - transport_before[key])
@@ -2841,12 +2836,13 @@ class EdgeRunner(Decoding):
                 decode_e2e_ms = elapsed_ms(decode_start, completion_time)
                 ttft_value, tpot_value, ttft_fallback = request_latency(
                     request_e2e_ms,
-                    elapsed_ms(request_start, first_token_time) if first_token_time is not None else None,
+                    elapsed_ms(request_start, first_token_time) if first_token_time is not None and generated_tokens else None,
                     generated_tokens,
+                    fallback_to_e2e=False,
                 )
                 decode_ttft_value = (
                     elapsed_ms(decode_start, first_token_time)
-                    if first_token_time is not None
+                    if first_token_time is not None and generated_tokens
                     else None
                 )
                 completion_s = completion_time - processing_origin
@@ -2869,7 +2865,7 @@ class EdgeRunner(Decoding):
                     "input_token_count": int(input_ids.shape[1]),
                     "prompt_sha256": sample.get("prompt_sha256"),
                     "input_ids_sha256": input_ids_hash,
-                    "max_tokens": int(self.args.max_tokens),
+                    "max_tokens": int(max_new_tokens),
                     "temperature": self.args.temp,
                     "top_p": self.args.top_p,
                     "top_k": self.args.top_k,
@@ -2924,6 +2920,8 @@ class EdgeRunner(Decoding):
                     "target_arrival_epoch_ns": target_arrival_ns,
                     "target_completion_epoch_ns": target_completion_ns,
                     "ttft_ms": ttft_value,
+                    "dataset": dataset,
+                    "ttft_basis": final_metrics.TTFT_BASIS,
                     "ttft_fallback_to_e2e": ttft_fallback,
                     "decode_ttft_ms": decode_ttft_value,
                     "tpot_ms": tpot_value,
@@ -2992,25 +2990,35 @@ class EdgeRunner(Decoding):
                     per_task["method"] = comparison_method
                 with open(self._metrics_path(proc_id), "a") as f:
                     f.write(json.dumps(per_task, ensure_ascii=True) + "\n")
+                if request is not None:
+                    request.finish(generated_text, per_task["output_token_ids"], per_task["stop_reason"])
                 if final_run:
                     offered_e2e = elapsed_ms(arrival_origin + scheduled_arrival_s, completion_time)
                     offered_ttft = (elapsed_ms(arrival_origin + scheduled_arrival_s, first_token_time)
-                                    if first_token_time is not None else None)
+                                    if ttft_value is not None else None)
                     final_metrics.record_request(self.args.exp_name, proc_id, {
                         **per_task, "sample_id": sample["sample_id"], "session_id": session_id,
+                        "worker_gamma": worker_gamma,
                         "campaign_index": sample["campaign_index"], "status": "ok", "success": True,
-                        "ttft_ms": offered_ttft, "e2e_ms": offered_e2e,
-                        "tpot_ms": ((offered_e2e - offered_ttft) / (generated_tokens - 1)
-                                    if offered_ttft is not None and generated_tokens > 1 else None),
+                        "ttft_ms": ttft_value, "arrival_ttft_ms": offered_ttft, "e2e_ms": offered_e2e,
+                        "tpot_ms": tpot_value if generated_tokens > 1 else None,
                         "service_e2e_ms": request_e2e_ms,
-                        "service_ttft_ms": None if ttft_fallback else ttft_value,
+                        "service_ttft_ms": ttft_value,
                         "ttft_fallback_to_e2e": False, "latency_basis": "offered_arrival",
                         "accepted_tokens": accepted_total, "draft_proposed_tokens": drafted_total,
                     })
             except Exception as exc:
+                if request is not None:
+                    executor = executor_holder.get("executor") if executor_holder is not None else None
+                    if executor is not None:
+                        _shutdown_executor(executor, wait=True)
+                        executor_holder["executor"] = None
+                    request.fail(exc)
+                    continue
                 if final_run:
                     final_metrics.record_request(self.args.exp_name, proc_id, dict(
                         sample_id=sample["sample_id"], proc_id=proc_id, status=final_metrics.window_stop_status(exc), success=False,
+                        worker_gamma=worker_gamma, dataset=dataset, ttft_basis=final_metrics.TTFT_BASIS,
                         campaign_index=sample["campaign_index"],
                         processing_start_epoch_s=request_start_epoch, completion_epoch_s=time.time(),
                         scheduled_arrival_s=scheduled_arrival_s, actual_arrival_s=actual_arrival_s,
@@ -3020,11 +3028,6 @@ class EdgeRunner(Decoding):
                     if executor is not None:
                         _shutdown_executor(executor, wait=True)
                         executor_holder["executor"] = None
-                    if session_id is not None:
-                        try:
-                            client.release_session(session_id)
-                        except Exception as release_error:
-                            self.color_print(f"Failed to release {session_id}: {release_error}", 2)
                     continue
                 if self.args.server_sched_mode == "specedge" or os.environ.get("FASTSD_COMPARISON_METHOD"):
                     failure = dict(
@@ -3035,6 +3038,13 @@ class EdgeRunner(Decoding):
                     with open(path, "a", encoding="utf-8") as stream:
                         stream.write(json.dumps(failure) + "\n")
                 raise
+            finally:
+                # Persist completion before releasing edge-terminated sessions.
+                if session_id is not None and not target_eos:
+                    try:
+                        client.release_session(session_id)
+                    except Exception as release_error:
+                        self.color_print(f"Failed to release {session_id}: {release_error}", 2)
 
 
 
@@ -3045,11 +3055,15 @@ def parse_edge_arguments() -> argparse.Namespace:
         "--case", type=str, default=os.environ.get("EDGE_CASE", "sd"),
     )
     edge_parser.add_argument("--dataset", type=str, default=None)
-    edge_parser.add_argument("--dataset-assignment", choices=("replicate", "shard", "assign"), default="shard")
+    edge_parser.add_argument("--dataset-assignment", choices=("replicate", "shard", "assign", "central"), default="shard")
     edge_parser.add_argument("--server_url", type=str, default="http://127.0.0.1:8001")
     edge_parser.add_argument("--request_timeout", type=float)
     edge_parser.add_argument("--edge_gpu_start", type=int, default=0)
     edge_parser.add_argument("--edge_gpus", type=int, default=1)
+    edge_parser.add_argument("--edge_backend", choices=("cuda", "npu"), default="cuda")
+    edge_parser.add_argument("--openai-port", type=int, help="serve OpenAI-compatible completions from the draft workers")
+    edge_parser.add_argument("--openai-host", default="127.0.0.1")
+    edge_parser.add_argument("--served-model-name")
     edge_parser.add_argument(
         "--max_tasks_per_draft",
         type=int,
@@ -3058,9 +3072,11 @@ def parse_edge_arguments() -> argparse.Namespace:
     )
 
     edge_args, remaining = edge_parser.parse_known_args()
+    if edge_args.edge_gpus < 1 or edge_args.edge_gpu_start < 0:
+        edge_parser.error("edge_gpus must be positive and edge_gpu_start must be nonnegative")
     if edge_args.request_timeout is None:
         timeout = os.environ.get("EDGE_REQUEST_TIMEOUT_S", "86400")
-        if edge_args.case in {"ar", "target-only", "target_only"}:
+        if edge_args.case in {"ar", "vllm-ar", "target-only", "target_only"}:
             timeout = os.environ.get("AR_REQUEST_TIMEOUT_S", timeout)
         edge_args.request_timeout = float(timeout)
 
@@ -3075,6 +3091,10 @@ def parse_edge_arguments() -> argparse.Namespace:
     base_args.request_timeout = edge_args.request_timeout
     base_args.edge_gpu_start = edge_args.edge_gpu_start
     base_args.edge_gpus = edge_args.edge_gpus
+    base_args.edge_backend = edge_args.edge_backend
+    base_args.openai_port = edge_args.openai_port
+    base_args.openai_host = edge_args.openai_host
+    base_args.served_model_name = edge_args.served_model_name
     base_args.case = edge_args.case
     base_args.dataset_assignment = edge_args.dataset_assignment
     if edge_args.dataset is not None:
@@ -3094,4 +3114,12 @@ def parse_edge_arguments() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_edge_arguments()
     runner = EdgeRunner(args)
-    runner.eval()
+    if args.openai_port is not None:
+        if __package__:
+            from .openai_service import serve
+        else:
+            from openai_service import serve
+
+        serve(runner)
+    else:
+        runner.eval()

@@ -1,4 +1,4 @@
-"""Eager, in-process Qwen3 tensor parallelism using the official attention and KVCache."""
+"""Eager in-process tensor parallelism for the official Qwen3 and Llama decoders."""
 
 from contextlib import ExitStack, contextmanager
 from copy import copy
@@ -7,7 +7,18 @@ import torch
 from torch import nn
 
 
-from src.qwen3_tp_weights import SHARDED_PROJECTIONS, check_tp, split_block
+from src.qwen3_tp_weights import SHARDED_PROJECTIONS, check_tp as check_qwen3_tp, split_block
+
+
+def check_tp(config, size):
+    if config.model_type != "llama" or size == 1:
+        return check_qwen3_tp(config, size)
+    if size != 2 or getattr(config, "sliding_window", None):
+        raise ValueError("SpecEdge Llama TP supports two devices and full attention")
+    if any(getattr(config, name) % size for name in (
+        "num_attention_heads", "num_key_value_heads", "intermediate_size",
+    )):
+        raise ValueError("attention heads, KV heads and MLP width must divide target TP size")
 
 
 def parameter_bytes(model, dtype_bytes, size):
@@ -37,9 +48,10 @@ class TPBlock(nn.Module):
 
     def forward(self, hidden_states, **kwargs):
         outputs = []
-        cache = kwargs.get("past_key_values")
+        cache_arg = "past_key_value" if "past_key_value" in kwargs else "past_key_values"
+        cache = kwargs.get(cache_arg)
         for rank, (device, shard) in enumerate(zip(self.devices, self.shards)):
-            args = cache.attention_args(rank, kwargs) if cache is not None else {}
+            args = cache.attention_args(rank, kwargs, cache_arg) if cache is not None else {}
             outputs.append(shard(hidden_states.to(device, non_blocking=True), **args))
         return outputs[0] + outputs[1].to(self.devices[0], non_blocking=True)
 
@@ -97,12 +109,12 @@ class ShardedCache:
     def v_cache(self):
         return ShardedSlots(cache.v_cache for cache in self.shards)
 
-    def attention_args(self, rank, kwargs):
+    def attention_args(self, rank, kwargs, cache_arg):
         if rank not in self.cached_args:
             cache = self.shards[rank]
             self.cached_args[rank] = dict(
-                past_key_values=cache,
                 position_embeddings=tuple(tensor.to(cache.device, non_blocking=True) for tensor in kwargs["position_embeddings"]),
+                **{cache_arg: cache},
                 **{name: kwargs[name].to(cache.device, non_blocking=True) for name in (
                     "cache_batch_indices", "cache_seq_indices", "attention_mask",
                 )},

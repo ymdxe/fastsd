@@ -9,7 +9,8 @@ from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta 
 import weakref
 import torch
 from .runtime import accelerator_runtime, is_accelerator, is_pinned_for, pinned_buffer_like
-from .cache_views import dynamic_cache_from_views
+from .cache_views import dynamic_cache_from_views, transfer_views
+from .paged_kv import PageCapacityError, PagedHostCache, PagedKVCache
 from .cache_devices import kv_copy_group, kv_copy_stream, kv_layer_device, record_cache_consumer
 from .cache_protocol import CacheSnapshot, CacheLease, KVTransferTicket
 
@@ -493,7 +494,10 @@ class CacheTransferManager:
 
     @staticmethod
     def _storage_ranges(cache):
+        # Paged caches are owned by their block pool, never by the slab arena.
         ranges = []
+        if isinstance(cache, (PagedKVCache, PagedHostCache)):
+            return ranges
         for layer in cache.to_legacy_cache():
             for tensor in layer:
                 if tensor.numel():
@@ -530,11 +534,15 @@ class CacheTransferManager:
 
     @staticmethod
     def mark_computed(cache, *, producer_stream):
-        legacy = cache.to_legacy_cache()
-        if legacy and is_accelerator(legacy[0][0].device):
+        if isinstance(cache, PagedKVCache):
+            device = cache.pool.devices[0]
+        else:
+            legacy = transfer_views(cache)
+            device = legacy[0][0].device if legacy else torch.device("cpu")
+        if is_accelerator(device):
             if producer_stream is None:
                 raise ValueError("CUDA KV requires its actual producer stream")
-            event = accelerator_runtime(legacy[0][0].device).Event()
+            event = accelerator_runtime(device).Event()
             event.record(producer_stream)
             cache._fastsd_ready_event = event
             return event
@@ -667,8 +675,31 @@ class CacheTransferManager:
             if io_started is not None:
                 DIAG.kv_io_host_wait(io_started, "d2h", "submit")
 
+    def drain_paged_offloads(self, pool):
+        return self.drain_offloads(pool=pool)
+
+    def drain_offloads(self, *, pool=None):
+        """Wait for D2H fences before reusing their source storage."""
+        with self.lock:
+            events = [ticket.copy_done for ticket in self.pending
+                      if ticket.direction == "d2h" and ticket.copy_done is not None
+                      and (pool is None or getattr(ticket.source_lease, "pool", None) is pool)]
+        for event in events:
+            event.synchronize()
+        if events:
+            self.poll_completed()
+        return bool(events)
+
+    def pending_d2h_bytes(self):
+        """GPU source bytes retained while an offload is in flight."""
+        with self.lock:
+            tickets = list(self.pending)
+        return sum(ticket.bytes_reserved for ticket in tickets
+                   if ticket.direction == "d2h" and not ticket.ready())
+
     def _prepare(self, snapshot, device, purpose):
-        cache, legacy = snapshot.cache, snapshot.cache.to_legacy_cache()
+        cache = snapshot.cache
+        legacy = transfer_views(cache)
         size = sum(t.numel() * t.element_size() for layer in legacy for t in layer)
         ticket = KVTransferTicket(snapshot, purpose, source_lease=cache,
                                   bytes_reserved=size,
@@ -700,20 +731,44 @@ class CacheTransferManager:
             # offloaded production KV is already pinned for asynchronous H2D.
             self.metrics["prefetch_deferred_cpu_staging"] += 1
             return None
+        paged_restore = device.type != "cpu" and isinstance(cache, PagedHostCache)
+        if speculative and paged_restore:
+            raise ValueError("Paged KV speculative transfers require H1")
         if speculative and not self._reserve_speculation(size):
             return None
+
+        def wrap_copies(copies):
+            if isinstance(cache, PagedKVCache):
+                return cache.host_copy(copies)
+            return dynamic_cache_from_views(copies, devices=devices)
+
         pinned = []
         storage_lease = None
         try:
             with self.lock:
                 for source_storage in ticket._source_storage_leases:
                     source_storage.owners.add(("dma-source", id(ticket)))
+            paged_targets = None
+            if paged_restore:
+                try:
+                    ticket.destination_cache = cache.pool.create(snapshot.valid_len)
+                except PageCapacityError:
+                    # An evicted sequence owns its source pages until its DMA
+                    # completes. Wait only on actual pressure in the page pool.
+                    self.drain_paged_offloads(cache.pool)
+                    ticket.destination_cache = cache.pool.create(snapshot.valid_len)
+                paged_targets = transfer_views(ticket.destination_cache)
             if not self.enabled:
                 if ticket.producer_ready is not None:
                     ticket.producer_ready.synchronize()
-                copied = [tuple(t.to(kv_layer_device(cache, index, device)) for t in pair)
-                          for index, pair in enumerate(legacy)]
-                ticket.destination_cache = dynamic_cache_from_views(copied, devices=devices)
+                if paged_targets is not None:
+                    for sources, targets in zip(legacy, paged_targets, strict=True):
+                        for source, target in zip(sources, targets, strict=True):
+                            target.copy_(source)
+                else:
+                    copied = [tuple(t.to(kv_layer_device(cache, index, device)) for t in pair)
+                              for index, pair in enumerate(legacy)]
+                    ticket.destination_cache = wrap_copies(copied)
                 ticket.copy_state = "ready"
             else:
                 if is_accelerator(legacy[0][0].device) and ticket.producer_ready is None:
@@ -735,7 +790,7 @@ class CacheTransferManager:
                 for layer_index, layer in enumerate(legacy):
                     layer_device = kv_layer_device(cache, layer_index, device)
                     pair = []
-                    for source in layer:
+                    for component, source in enumerate(layer):
                         if device.type == "cpu":
                             target = self.pool.acquire(source)
                             pinned.append(target)
@@ -749,7 +804,9 @@ class CacheTransferManager:
                                 staged.copy_(source)
                                 pinned.append(staged)
                                 source = staged
-                            if not speculative:
+                            if paged_targets is not None:
+                                target = paged_targets[layer_index][component]
+                            elif not speculative:
                                 stream = self.h2d_stream
                                 if devices:
                                     stream = kv_copy_stream(self.runtime, stream,
@@ -775,7 +832,8 @@ class CacheTransferManager:
                                           dst.narrow(dim, half, dst.shape[dim] - half)))
                             views.append((src.narrow(dim, 0, half), dst.narrow(dim, 0, half)))
                     copied.append(tuple(pair))
-                ticket.destination_cache = dynamic_cache_from_views(copied, devices=devices)
+                if paged_targets is None:
+                    ticket.destination_cache = wrap_copies(copied)
             ticket.destination_cache._fastsd_valid_length = snapshot.valid_len
             if pinned:
                 lease = _Lease(pinned)

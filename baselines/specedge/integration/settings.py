@@ -42,7 +42,7 @@ def method_for(structure, offload=False, draft_tokens=None):
 
 def check_official_checkout(root):
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=str(root), text=True).strip()
 
     if (Path(git("rev-parse", "--show-toplevel")).resolve() != root.resolve()
             or git("rev-parse", "HEAD") != OFFICIAL_REVISION
@@ -76,7 +76,7 @@ def check_comparison_sampling(temperature, top_p, top_k, verify_method):
 
 def apply_runtime_options(config):
     names = {"SPECEDGE_KV_OFFLOAD", "SPECEDGE_KV_OFFLOAD_POLICY", "SPECEDGE_DRAFT_STRUCTURE", "SPECEDGE_DRAFT_TOKENS"}
-    if not names.intersection(os.environ):
+    if config.get("integration", {}).get("campaign") or not names.intersection(os.environ):
         return config
     from copy import deepcopy
 
@@ -109,6 +109,12 @@ def check_sampling(temperature, top_p, top_k):
         raise ValueError("sampling requires temperature >= 0, 0 < top_p <= 1, and top_k >= 0")
 
 
+def validate_context_fit(max_len, max_new_tokens, verifier_budget, prompt_tokens=2):
+    if prompt_tokens < 2 or prompt_tokens + verifier_budget + max_new_tokens > max_len:
+        raise ValueError(f"prompt={prompt_tokens}, gamma={verifier_budget}, max_tokens={max_new_tokens} "
+                         f"must fit SPECEDGE_MAX_CONTEXT={max_len} with at least two prompt tokens")
+
+
 def validate_config(config):
     server, client, base = (config[name] for name in ("server", "client", "base"))
     integration = config.get("integration", {})
@@ -134,9 +140,18 @@ def validate_config(config):
     if expected == OFFICIAL and (len(devices) != 1 or server.get("allow_memory_clamp", False)
                                  or (float(server['temperature']), float(server.get("top_p", 0.8)), int(server.get("top_k", 0))) != SAMPLING):
         raise ValueError("native SpecEdge uses one GPU, official sampling, and no memory clamp")
-    if offload and (len(devices) != 1 or server.get("allow_memory_clamp", False)):
-        raise ValueError("SpecEdge LRU requires one target device and a fixed requested batch")
-    if offload and not 1 <= gpu_slots(config) <= int(server["num_clients"]):
+    if offload and server.get("allow_memory_clamp", False):
+        raise ValueError("SpecEdge LRU requires a fixed requested batch")
+    if server.get("kv_layout", "slots") not in {"slots", "paged"}:
+        raise ValueError("SpecEdge KV layout must be slots or paged")
+    if paged_kv_enabled(config):
+        if not offload or structure != "single_chain" or tokens < 1:
+            raise ValueError("paged SpecEdge KV requires the LRU single-chain verifier")
+        if int(server.get("kv_budget_bytes", 0)) <= 0:
+            raise ValueError("paged SpecEdge KV requires a positive KV budget")
+        if int(server.get("kv_block_tokens", 16)) <= 0:
+            raise ValueError("SpecEdge KV block size must be positive")
+    elif offload and not 1 <= gpu_slots(config) <= int(server["num_clients"]):
         raise ValueError("gpu_slots must be between 1 and num_clients")
     if isinstance(server.get("allow_memory_clamp", False), bool) is False:
         raise ValueError("allow_memory_clamp must be a boolean")
@@ -155,6 +170,16 @@ def validate_config(config):
         or client["max_budget"] != tokens or client["max_beam_len"] != tokens or client["proactive"]["type"] != "disabled"
     ):
         raise ValueError("single_chain requires one beam, one child, budget=gamma, and proactive disabled")
+    if integration.get("campaign"):
+        if structure != "single_chain" or tokens < 1:
+            raise ValueError("SpecEdge campaign requires a positive-depth single_chain")
+        if not offload or int(server.get("kv_budget_bytes", 0)) <= 0:
+            raise ValueError("SpecEdge campaign requires a positive KV budget for LRU offload")
+    if structure == "single_chain":
+        validate_context_fit(int(base["max_len"]), int(client["max_new_tokens"]), tokens)
+    verify_method = server.get("verify_method", "rejection")
+    if structure == "single_chain" and verify_method not in {"rejection", "greedy"}:
+        raise ValueError("single_chain supports rejection or greedy verification")
     if integration and server.get("cache_prefill", False):
         raise ValueError("adapted SpecEdge requires runtime prefill")
     if integration and server.get("batch_type") != "dynamic":
@@ -166,6 +191,10 @@ def validate_config(config):
     return expected, devices
 
 
+def paged_kv_enabled(config):
+    return config["server"].get("kv_layout", "slots") == "paged"
+
+
 def gpu_slots(config):
     server = config["server"]
     instances = int(server["num_clients"])
@@ -175,7 +204,9 @@ def gpu_slots(config):
 def verify_method_for(config, method):
     if config["client"].get("draft_structure") != "single_chain" or method == OFFICIAL:
         return "target_sample_match"
-    return "rejection" if int(config["client"]["max_beam_len"]) else "target_only"
+    if not int(config["client"]["max_beam_len"]):
+        return "target_only"
+    return config["server"].get("verify_method", "rejection")
 
 
 def result_metadata(config, budget):
@@ -190,7 +221,10 @@ def result_metadata(config, budget):
         "offload": server.get("offload", False),
         "cuda_graph": backend == "cuda" and not server.get("offload", False) and len(devices) == 1,
         "target_backend": backend,
-        "gpu_slots": gpu_slots(config),
+        "gpu_slots": None if paged_kv_enabled(config) else gpu_slots(config),
+        "kv_layout": "paged" if paged_kv_enabled(config) else "slots",
+        "kv_block_tokens": int(server.get("kv_block_tokens", 16)) if paged_kv_enabled(config) else None,
+        "kv_budget_effective_bytes": budget.get("effective_kv_bytes"),
         "instances": int(server["num_clients"]),
         "client_count": int(server["num_clients"]),
         "arrival_distribution": integration.get("arrival_distribution"),

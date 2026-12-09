@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # FastSD/prefetch experiment runner.
 #
-# Run this on node1 CPU after copying the repository there:
+# Run on node1 or use --controller-node npu from the 910B3 checkout.
 #   cd /home/zhangh/workspace/new_new_fastsd
 #   bash scripts/zjh_ab/runall_humaneval_128.sh
 #
-# The runner runs on node1 CPU and syncs runtime files to the target and edges.
+# The controller syncs runtime files to the remote target and edges.
 # A persistent supervisor owns each target, edge and tunnel process tree.
 # A dropped control connection therefore does not kill the remote jobs.  The
 # tunnel guard uses ordinary ssh keepalives and reconnects without autossh.
@@ -23,13 +23,17 @@ cli_options() {
   cat <<'EOF'
 Suite and workload|
 suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, standard_sd_only, final
-method|FINAL_METHOD|final suite: ar, fastsd, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
+method|FINAL_METHOD|final suite: ar, fastsd, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_prefetch_driven, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
 mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: use existing SSH tunnels and --port-base)
+specedge-python|SPECEDGE_PYTHON|official SpecEdge target runtime (default: target Python)
+specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
+specedge-kv-block-tokens|SPECEDGE_KV_BLOCK_TOKENS|SpecEdge on-demand KV page size in tokens (default: 16)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
 run-tag|RUN_TAG|unique campaign name
 dataset|DATASET|humaneval, or gsm8k/mgsm/mt_bench with --suite final
 dataset-source|DATASET_SOURCE|source JSONL file
-dataset-assignment|DATASET_ASSIGNMENT|replicate (full dataset per draft, default) or shard
+dataset-placement|DATASET_PLACEMENT|JSON file assigning datasets to nodes or local workers (final static replicas)
+dataset-assignment|DATASET_ASSIGNMENT|replicate (default), shard, or central with fastsd_central_queue
 total-requests|TOTAL_REQUESTS|total request count in shard mode
 n1-requests|N1_REQUESTS|node1 requests in shard mode
 n2-requests|N2_REQUESTS|node2 requests in shard mode
@@ -42,13 +46,14 @@ arrival-seed|ARRIVAL_SEED|arrival seed (default 1234)
 ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses --arrival and --arrival-scope)
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
-duration-s|DURATION_S|enable fixed-duration final round, 600–1500 seconds (default 900)
+duration-s|DURATION_S|enable fixed-duration final round, 600–2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
-max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (default 1800)
-snapshot-lookback-s|SNAPSHOT_LOOKBACK_S|token throughput and latency lookback at duration-s (four_methods default 30)
+max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
+snapshot-lookback-s|SNAPSHOT_LOOKBACK_S|token throughput and latency lookback at duration-s (four_methods default 600)
 Inference and scheduling|
-gamma|DIAG_GAMMA|fallback draft tokens per step (default 8)
+gamma|DIAG_GAMMA|fallback draft tokens per step (default 8; supports 4, 6, 8, 12, 16)
+gamma-policy|FASTSD_GAMMA_POLICY|JSON draft-depth policy with node-local worker IDs or inclusive ranges
 n1-gamma|N1_GAMMA|node1 draft tokens per step (default uses --gamma)
 n2-gamma|N2_GAMMA|node2 draft tokens per step (default uses --gamma)
 n3-gamma|N3_GAMMA|node3 draft tokens per step (default uses --gamma)
@@ -62,17 +67,15 @@ target-dtype|TARGET_DTYPE|target model precision (default bfloat16)
 draft-dtype|DRAFT_DTYPE|draft model precision (default bfloat16)
 stop-policy|STOP_POLICY|eos (default) or dataset
 batch-size|BATCH_SIZE|maximum batch size (default 32)
-token-budget|DIAG_BUDGET|forward tokens per batch (default batch_size * (max active gamma + 1), minimum 16)
+ar-prefill-chunk-tokens|AR_PREFILL_CHUNK_TOKENS|max prompt tokens per request per AR iteration (default 128)
+token-budget|DIAG_BUDGET|forward tokens per batch (default 4096, minimum 16)
 max-tokens|MAX_TOKENS|maximum generated tokens per request
 wait-lambda|WAIT_LAMBDA|scheduler wait aging coefficient
 wait-linear-until-s|WAIT_LINEAR_UNTIL_S|scheduler linear aging window in seconds
 wait-linear-alpha|WAIT_LINEAR_ALPHA|scheduler linear aging coefficient
 session-idle-timeout|SESSION_IDLE_TIMEOUT|target session idle timeout in seconds
-kv-idle-offload-s|KV_IDLE_OFFLOAD_S|seconds before idle accelerator KV moves to CPU (0 disables)
 KV cache|
 kv-cache-budget|DIAG_KV_BUDGET_MB|MiB or G/GiB suffix (default 4GiB), 0 disables offload
-kv-high|KV_HIGH|upper residency ratio (default 0.90)
-kv-low|KV_LOW|lower residency ratio (default 0.75)
 prefetch-implementation|KV_PREFETCH_IMPLEMENTATION|h1 (default) or legacy
 prefetch-mib|KV_PREFETCH_MB|prefetch budget in MiB
 prefetch-chunk-kib|KV_PREFETCH_CHUNK_KB|prefetch chunk size in KiB
@@ -105,7 +108,8 @@ cpu-reserve-cores|CPU_RESERVE_CORES|reserved CPU cores
 cpu-load-warn-only|CPU_LOAD_WARN_ONLY|0 or 1
 expected-draft-cpu-model|EXPECTED_DRAFT_CPU_MODEL|required CPU model substring
 target-backend|TARGET_BACKEND|cuda or npu
-target-attention-backend|TARGET_ATTENTION_BACKEND|sdpa_per_sequence, flash_attn_varlen or npu_fused_varlen
+target-attention-backend|TARGET_ATTENTION_BACKEND|target attention (sdpa_per_sequence, flash_attn_varlen, npu_fused_varlen, flash_attn_paged or npu_fused_paged)
+target-compile|TARGET_COMPILE|target MLP compilation (eager, torchair or inductor)
 target-gpu|TARGET_TP_GPUS|single physical device index
 target-tp-gpus|TARGET_TP_GPUS|comma-separated physical device indices
 target-tp-size|TARGET_TP_SIZE|number of target devices (default 1)
@@ -117,6 +121,9 @@ gpu-host|GPU_HOST|target SSH host
 gpu-repo|GPU_REPO|target checkout
 gpu-python|GPU_PY|target Python
 gpu-exp-root|GPU_EXP_ROOT|target experiment output directory
+controller-node|RUNALL_CONTROLLER|node1 or npu (default npu when the local NPU Python wrapper exists)
+n1-host|N1_HOST|node1 SSH host when the controller is on 910B3
+n1-repo|N1_REPO|node1 checkout
 n1-python|N1_PY|node1 Python
 n1-exp-root|N1_EXP_ROOT|node1 experiment output directory
 n2-host|N2_HOST|node2 SSH host
@@ -131,6 +138,8 @@ n4-host|N4_HOST|node4 SSH host
 n4-repo|N4_REPO|node4 checkout
 n4-python|N4_PY|node4 Python
 n4-exp-root|N4_EXP_ROOT|node4 experiment output directory
+n4-draft-devices|N4_DRAFT_DEVICES|physical NPU indices for node4 drafts, up to seven cards
+n4-draft-layout|N4_DRAFT_LAYOUT|exact CPU and physical NPU draft counts on node4, e.g. cpu=40,5=8,6=9,7=9
 npu-proxy-jump|NPU_PROXY_JUMP|SSH jump host for node4 target
 n2-npu-host|N2_NPU_HOST|node4 address as seen from node2
 n1-relay-ip|N1_RELAY_IP|node1 relay address
@@ -247,6 +256,33 @@ if [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-}" == mindie ]]; then
   fi
 fi
 
+if [[ -z "${RUNALL_CONTROLLER:-}" ]]; then
+  RUNALL_CONTROLLER=node1
+  [[ ! -x "$ROOT/run_npu_python.sh" ]] || RUNALL_CONTROLLER=npu
+fi
+NPU_CONTROLLER=0
+case "$RUNALL_CONTROLLER" in
+  node1) ;;
+  npu)
+    NPU_CONTROLLER=1
+    TARGET_BACKEND=npu TARGET_ON_N2=0 GPU_HOST=local N4_HOST=local
+    N4_REPO="$ROOT" GPU_REPO="$ROOT"
+    N4_PY="${N4_PY:-$ROOT/run_npu_python.sh}"
+    GPU_PY="${GPU_PY:-$N4_PY}" LOCAL_PY="${LOCAL_PY:-$N4_PY}"
+    N1_HOST="${N1_HOST:-zhangh@202.199.13.149}"
+    N1_REPO="${N1_REPO:-/home/zhangh/workspace/new_new_fastsd}"
+    N2_HOST="${N2_HOST:-zhangh@node2.sanzo.top}"
+    N2_REPO="${N2_REPO:-/home/hdd/zhangh/workspace/new_new_fastsd}"
+    N3_HOST="${N3_HOST:-zhangh@10.66.0.2}"
+    N3_REPO="${N3_REPO:-/home/zhangh/workspace/new_new_fastsd}"
+    N1_EXP_ROOT="${N1_EXP_ROOT:-/dev/shm/fastsd_exp/node1}"
+    NPU_PROXY_JUMP=""
+    ;;
+  *) cli_error 'controller-node must be node1 or npu' ;;
+esac
+N1_HOST="${N1_HOST:-local}" N1_REPO="${N1_REPO:-$ROOT}"
+N4_DRAFT_DEVICES="${N4_DRAFT_DEVICES:-}"
+N4_DRAFT_LAYOUT="${N4_DRAFT_LAYOUT:-}"
 N4_DRAFTS="${N4_DRAFTS:-0}"
 N4_REQUESTS="${N4_REQUESTS:-0}"
 N4_HOST="${N4_HOST:-npu}"
@@ -255,11 +291,11 @@ N4_PY="${N4_PY:-/home/zhangh/venvs/fastsd_npu/bin/python}"
 N4_EXP_ROOT="${N4_EXP_ROOT:-$N4_REPO/runtime/node4}"
 NPU_TARGET_DEVICE="${NPU_TARGET_DEVICE:-npu:0}"
 NPU_SYNC_RUNTIME="${NPU_SYNC_RUNTIME:-1}"
-NPU_PROXY_JUMP="${NPU_PROXY_JUMP:-${N2_HOST:-}}"
+NPU_PROXY_JUMP="${NPU_PROXY_JUMP-${N2_HOST:-}}"
 N2_NPU_HOST="${N2_NPU_HOST:-$N4_HOST}"
 N1_RELAY_IP="${N1_RELAY_IP:-202.199.13.149}"
 RELAY_BIND=127.0.0.1
-if [[ "$N4_DRAFTS" != 0 ]]; then
+if (( ! NPU_CONTROLLER )) && [[ "$N4_DRAFTS" != 0 ]]; then
   GPU_HOST="$N4_HOST" GPU_REPO="$N4_REPO" GPU_PY="$N4_PY"
   TARGET_BACKEND="${TARGET_BACKEND:-npu}"
 fi
@@ -271,7 +307,7 @@ if [[ "$TARGET_BACKEND" == npu ]]; then
     NODE4_TARGET=1
     GPU_REPO="${GPU_REPO:-$N4_REPO}" GPU_PY="${GPU_PY:-$N4_PY}"
     TARGET_ON_N2=0
-    RELAY_BIND=0.0.0.0
+    (( NPU_CONTROLLER )) || RELAY_BIND=0.0.0.0
   fi
   TARGET_ATTENTION_BACKEND="${TARGET_ATTENTION_BACKEND:-npu_fused_varlen}"
 else
@@ -286,6 +322,7 @@ N1_PY="${N1_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 LOCAL_PY="${LOCAL_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 GPU_PY="${GPU_PY:-/home/hdd/zhangh/envs/new_fastsd/bin/python}"
 TARGET_TP_GPUS="${TARGET_TP_GPUS:-${TARGET_GPU:-}}"
+if (( NPU_CONTROLLER )); then TARGET_TP_GPUS="${TARGET_TP_GPUS:-0}"; fi
 TARGET_GPU="$TARGET_TP_GPUS"
 TARGET_MIN_FREE_MB="${TARGET_MIN_FREE_MB:-20000}"
 COLLECT_RETRIES="${COLLECT_RETRIES:-5}"
@@ -297,7 +334,7 @@ TUNNEL_BASE="${TUNNEL_BASE:-40004}"
 TUNNEL_PORT="${TUNNEL_PORT:-$TUNNEL_BASE}"
 N2_TUNNEL_PORT="${N2_TUNNEL_PORT:-$TUNNEL_BASE}"
 N3_TUNNEL_PORT="${N3_TUNNEL_PORT:-$TUNNEL_BASE}"
-if (( NODE4_TARGET )); then
+if (( NODE4_TARGET && ! NPU_CONTROLLER )); then
   N2_TUNNEL_PORT="$PORT"
 fi
 NFS_ROOT="${NFS_ROOT:-/mnt/nfs0/zhangh/fastsd_exp}"
@@ -362,32 +399,55 @@ VERIFY_METHOD="${VERIFY_METHOD:-rejection}"
 DATASET_ASSIGNMENT="${DATASET_ASSIGNMENT:-replicate}"
 WINDOW_MODE=0
 TOKEN_SNAPSHOT=0
-if [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOOKBACK_S:-}" ]]; then
+if [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOOKBACK_S:-}" || "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
   WINDOW_MODE=1
-  DATASET_ASSIGNMENT=replicate
+  if [[ "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
+    DATASET_ASSIGNMENT=central
+  else
+    DATASET_ASSIGNMENT=replicate
+  fi
   WARMUP_REQUESTS=0
+  if [[ -n "${SNAPSHOT_LOOKBACK_S:-}" || "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
+    TOKEN_SNAPSHOT=1
+    DURATION_S="${DURATION_S:-2400}"
+    MAX_ROUND_S="${MAX_ROUND_S:-3600}"
+    GRACE_S=0
+  fi
   DURATION_S="${DURATION_S:-900}" WARMUP_S="${WARMUP_S:-60}" GRACE_S="${GRACE_S:-120}" MAX_ROUND_S="${MAX_ROUND_S:-1800}"
   for setting in DURATION_S WARMUP_S GRACE_S MAX_ROUND_S; do
     [[ "${!setting}" =~ ^(0|[1-9][0-9]{0,3})$ ]] || cli_error "$setting must be integer seconds"
   done
-  (( 600 <= DURATION_S && DURATION_S <= 1500 && WARMUP_S < DURATION_S )) ||
-    cli_error 'require 600 <= duration-s <= 1500 and 0 <= warmup-s < duration-s'
-  if [[ -n "${SNAPSHOT_LOOKBACK_S:-}" ]]; then
+  (( 600 <= DURATION_S && DURATION_S <= 2700 && WARMUP_S < DURATION_S )) ||
+    cli_error 'require 600 <= duration-s <= 2700 and 0 <= warmup-s < duration-s'
+  if (( TOKEN_SNAPSHOT )); then
+    if [[ -z "${SNAPSHOT_LOOKBACK_S:-}" ]]; then
+      SNAPSHOT_LOOKBACK_S=$(( DURATION_S - WARMUP_S < 600 ? DURATION_S - WARMUP_S : 600 ))
+    fi
     [[ "$SNAPSHOT_LOOKBACK_S" =~ ^[1-9][0-9]{0,3}$ ]] && (( SNAPSHOT_LOOKBACK_S <= DURATION_S - WARMUP_S )) ||
       cli_error 'require 1 <= snapshot-lookback-s <= duration-s - warmup-s'
-    TOKEN_SNAPSHOT=1
-    GRACE_S=0
     export FASTSD_REPORT_SNAPSHOT_LOOKBACK_S="$SNAPSHOT_LOOKBACK_S"
   fi
   (( DURATION_S + WARMUP_S + GRACE_S <= MAX_ROUND_S && MAX_ROUND_S <= 3600 )) ||
-    cli_error 'require duration-s + warmup-s + effective grace-s <= max-round-s <= 1800'
-  [[ "$RUNALL_SUITE" == final && "$DATASET" == humaneval && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd)$ ]] ||
-    cli_error 'fixed-duration rounds use --suite final, HumanEval and a four_methods method'
+    cli_error 'require duration-s + warmup-s + effective grace-s <= max-round-s <= 3600'
+  export FASTSD_REPORT_DURATION_S="$DURATION_S" FASTSD_REPORT_WARMUP_S="$WARMUP_S" \
+    FASTSD_REPORT_GRACE_S="$GRACE_S" FASTSD_REPORT_MAX_ROUND_S="$MAX_ROUND_S"
+  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|fastsd_kv_budget(_lru)?|fastsd_prefetch_driven)$ ]] ||
+    cli_error 'fixed-duration rounds use --suite final and a four_methods method'
   [[ -z "$AR_ARRIVAL_RATE" ]] || cli_error 'fixed-duration rounds use the shared --arrival for every method'
 fi
-[[ "$DATASET_ASSIGNMENT" =~ ^(replicate|shard)$ ]] || cli_error 'dataset assignment must be replicate or shard'
+[[ "$DATASET_ASSIGNMENT" =~ ^(replicate|shard)$ || "${FINAL_METHOD:-}" == fastsd_central_queue ]] ||
+  cli_error 'dataset assignment must be replicate or shard (central requires fastsd_central_queue)'
 DATASET_SIZE=""
-if [[ "$DATASET_ASSIGNMENT" == replicate ]]; then
+DATASET_PLACEMENT_JSON="${DATASET_PLACEMENT_JSON:-null}"
+if [[ -n "${DATASET_PLACEMENT:-}" ]]; then
+  [[ -r "$DATASET_PLACEMENT" ]] || cli_error "cannot read dataset placement: $DATASET_PLACEMENT"
+  DATASET_PLACEMENT_JSON=$(<"$DATASET_PLACEMENT")
+fi
+if [[ "$DATASET_PLACEMENT_JSON" != null ]]; then
+  [[ "$FINAL_METRICS" == 1 && "$DATASET_ASSIGNMENT" == replicate ]] ||
+    cli_error 'dataset placement requires --suite final and static replicas'
+fi
+if [[ "$DATASET_ASSIGNMENT" != shard ]]; then
   count_python="$LOCAL_PY"
   if [[ ! -x "$count_python" ]]; then
     count_python=python3
@@ -397,8 +457,18 @@ if [[ "$DATASET_ASSIGNMENT" == replicate ]]; then
   for node in N1 N2 N3 N4; do
     drafts="${node}_DRAFTS"
     [[ "${!drafts}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || cli_error "$drafts must be a nonnegative integer"
-    printf -v "${node}_REQUESTS" '%s' "$((DATASET_SIZE * ${!drafts}))"
   done
+  if [[ "$DATASET_PLACEMENT_JSON" != null ]]; then
+    mixed_counts=$("$count_python" "$ROOT/scripts/zjh_ab/final_workload.py" placement-counts "$DATASET" "$DATASET_SOURCE" \
+      "$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS" --placement-json "$DATASET_PLACEMENT_JSON") ||
+      cli_error 'invalid dataset placement'
+    read -r N1_REQUESTS N2_REQUESTS N3_REQUESTS N4_REQUESTS <<<"$mixed_counts"
+  else
+    for node in N1 N2 N3 N4; do
+      drafts="${node}_DRAFTS"
+      printf -v "${node}_REQUESTS" '%s' "$((DATASET_SIZE * ${!drafts}))"
+    done
+  fi
   TOTAL_REQUESTS=$((N1_REQUESTS + N2_REQUESTS + N3_REQUESTS + N4_REQUESTS))
 else
   TOTAL_REQUESTS="${TOTAL_REQUESTS:-164}"
@@ -465,7 +535,7 @@ done
 
 log() { printf '%s %s\n' "$(date -Ins)" "$*" >&2; }
 
-if (( NODE4_TARGET )) && [[ -z "$NPU_PROXY_JUMP" ]]; then
+if (( NODE4_TARGET && ! NPU_CONTROLLER )) && [[ -z "$NPU_PROXY_JUMP" ]]; then
   NPU_PROXY_JUMP="$N2_HOST"
 fi
 
@@ -514,8 +584,13 @@ if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
     cli_error 'TP master port must be an integer between 0 and 65535'
 fi
 case "$TARGET_BACKEND:$TARGET_ATTENTION_BACKEND" in
-  cuda:sdpa_per_sequence|cuda:flash_attn_varlen|npu:sdpa_per_sequence|npu:npu_fused_varlen) ;;
+  cuda:sdpa_per_sequence|cuda:flash_attn_varlen|cuda:flash_attn_paged|npu:sdpa_per_sequence|npu:npu_fused_varlen|npu:npu_fused_paged) ;;
   *) log "unsupported target attention configuration: $TARGET_BACKEND/$TARGET_ATTENTION_BACKEND"; exit 2 ;;
+esac
+TARGET_COMPILE="${TARGET_COMPILE:-eager}"
+case "$TARGET_BACKEND:$TARGET_COMPILE" in
+  cuda:eager|cuda:inductor|npu:eager|npu:torchair) ;;
+  *) log "unsupported target compile configuration: $TARGET_BACKEND/$TARGET_COMPILE"; exit 2 ;;
 esac
 RUN_GAMMA="${DIAG_GAMMA:-8}"
 KV_PREFETCH_IMPLEMENTATION="${KV_PREFETCH_IMPLEMENTATION:-h1}"
@@ -523,22 +598,36 @@ for setting in RUN_GAMMA BATCH_SIZE MAX_TOKENS DRAFT_TOP_K; do
   [[ "${!setting}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error "$setting must be a positive integer"
 done
 TARGET_GAMMA=0
-for node in N1 N2 N3 N4; do
-  gamma_setting="${node}_GAMMA"
-  drafts_setting="${node}_DRAFTS"
-  node_gamma="${!gamma_setting:-$RUN_GAMMA}"
-  [[ "$node_gamma" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error "$gamma_setting must be a positive integer"
-  printf -v "$gamma_setting" '%s' "$node_gamma"
-  if (( ${!drafts_setting} > 0 && node_gamma > TARGET_GAMMA )); then
-    TARGET_GAMMA="$node_gamma"
-  fi
-done
-# Verification may consume gamma proposals and one pipeline bridge per sequence.
-auto_budget=$((BATCH_SIZE * (TARGET_GAMMA + 1)))
-(( auto_budget >= 16 )) || auto_budget=16
-RUN_BUDGET="${DIAG_BUDGET:-${TOKEN_BUDGET_OVERRIDE:-$auto_budget}}"
+GAMMA_RUNTIME_JSON=""
+if [[ -n "${FASTSD_GAMMA_POLICY:-}" ]]; then
+  resolved_gammas=$("$LOCAL_PY" "$ROOT/src/experiment_gamma.py" "$RUN_GAMMA" "$FASTSD_GAMMA_POLICY" \
+    "$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS" \
+    "${N1_GAMMA:-}" "${N2_GAMMA:-}" "${N3_GAMMA:-}" "${N4_GAMMA:-}") || cli_error 'invalid gamma policy'
+  mapfile -t gamma_rows <<<"$resolved_gammas"
+  TARGET_GAMMA="${gamma_rows[0]}"
+  RUN_GAMMA="${gamma_rows[1]}"
+  GAMMA_RUNTIME_JSON="${gamma_rows[2]}"
+  for index in 1 2 3 4; do
+    read -r "N${index}_GAMMA" "N${index}_WORKER_GAMMAS" <<<"${gamma_rows[index + 2]}"
+  done
+else
+  for node in N1 N2 N3 N4; do
+    gamma_setting="${node}_GAMMA"
+    drafts_setting="${node}_DRAFTS"
+    node_gamma="${!gamma_setting:-$RUN_GAMMA}"
+    [[ "$node_gamma" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error "$gamma_setting must be a positive integer"
+    printf -v "$gamma_setting" '%s' "$node_gamma"
+    if (( ${!drafts_setting} > 0 && node_gamma > TARGET_GAMMA )); then
+      TARGET_GAMMA="$node_gamma"
+    fi
+  done
+fi
+RUN_BUDGET="${DIAG_BUDGET:-${TOKEN_BUDGET_OVERRIDE:-4096}}"
 [[ "$RUN_BUDGET" =~ ^[1-9][0-9]{0,18}$ ]] && (( RUN_BUDGET >= 16 )) ||
   cli_error 'token budget must be an integer of at least 16 (minimum prefill chunk)'
+if [[ -n "$GAMMA_RUNTIME_JSON" && "${FINAL_METHOD:-}" != ar && "${FINAL_METHOD:-}" != mindie ]]; then
+  (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'token budget must fit the maximum active gamma plus one bridge token'
+fi
 case "${DIAG_KV_BUDGET_MB:-4096}" in
   *[gG]|*[gG][iI][bB]|*[gG][bB])
     kv_gib="${DIAG_KV_BUDGET_MB%%[gG]*}"
@@ -590,10 +679,27 @@ case "$RUNALL_SUITE" in
     case "${FINAL_METHOD:-fastsd}" in
       ar) ROUNDS=('ar ar disabled') ;;
       fastsd) ROUNDS=('fastsd fastsd h1') ;;
+      fastsd_central_queue) ROUNDS=('fastsd_central_queue fastsd h1') ;;
+      fastsd_frozen_batch) ROUNDS=('fastsd_frozen_batch fastsd-frozen-batch h1') ;;
+      fastsd_kv_budget|fastsd_kv_budget_lru)
+        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
+        (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} h1") ;;
+      fastsd_prefetch_driven)
+        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_prefetch_driven requires H1 prefetch'
+        (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'fastsd_prefetch_driven requires a positive KV budget'
+        ROUNDS=('fastsd_prefetch_driven fastsd-prefetch-driven h1') ;;
       no_prefetch) ROUNDS=('no_prefetch fastsd-noprefetch disabled') ;;
-      no_robin) ROUNDS=('no_robin fastsd-norobin h1') ;;
+      no_robin)
+        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'no_robin requires H1 prefetch'
+        ROUNDS=('no_robin fastsd-norobin h1') ;;
       standard_sd) ROUNDS=('standard_sd sd-cpu disabled') ;;
-      specedge) ROUNDS=('specedge specedge disabled') ;;
+      specedge)
+        [[ "${SPECEDGE_MAX_CONTEXT:-2048}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_MAX_CONTEXT must be a positive integer'
+        [[ "${SPECEDGE_KV_BLOCK_TOKENS:-16}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_KV_BLOCK_TOKENS must be a positive integer'
+        (( TARGET_GAMMA + MAX_TOKENS + 2 <= ${SPECEDGE_MAX_CONTEXT:-2048} )) || cli_error 'SpecEdge context must fit gamma, output budget, and a prompt'
+        (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'SpecEdge requires a positive KV budget'
+        ROUNDS=('specedge specedge-single-chain lru') ;;
       lru) ROUNDS=('lru fastsd-noprefetch-lru disabled') ;;
       lru_prefetch) ROUNDS=('lru_prefetch fastsd-lru h1') ;;
       no_offload) ROUNDS=('no_offload fastsd h1'); RUN_KV_BUDGET_MB=0 ;;
@@ -651,6 +757,8 @@ if (( WINDOW_MODE )); then
   ROUND_TIMEOUT="$MAX_ROUND_S"
 fi
 AR_REQUEST_TIMEOUT_S="${AR_REQUEST_TIMEOUT_S:-86400}"
+AR_PREFILL_CHUNK_TOKENS="${AR_PREFILL_CHUNK_TOKENS:-128}"
+[[ "$AR_PREFILL_CHUNK_TOKENS" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error "AR prefill chunk tokens must be a positive integer"
 INSTANCE_SPLIT="$N1_DRAFTS/$N2_DRAFTS/$N3_DRAFTS"
 REQUEST_SPLIT="$N1_REQUESTS/$N2_REQUESTS/$N3_REQUESTS"
 NODE_ARRIVAL_RATES="$N1_ARRIVAL_RATE/$N2_ARRIVAL_RATE/$N3_ARRIVAL_RATE"
@@ -672,9 +780,21 @@ print_run_plan() {
       "$DATASET" "${GPU_HOST:-unset}" "${TARGET_GPU:-unset}" "$TARGET_TP_SIZE" "$RUN_KV_BUDGET_MB" "$RUN_GAMMA" "$RUN_BUDGET" "$TARGET_BACKEND"
     printf 'target_gamma=%s n1_gamma=%s n2_gamma=%s n3_gamma=%s n4_gamma=%s\n' \
       "$TARGET_GAMMA" "$N1_GAMMA" "$N2_GAMMA" "$N3_GAMMA" "$N4_GAMMA"
-    printf 'target_attention_backend=%s\n' "$TARGET_ATTENTION_BACKEND"
+    if [[ -n "$GAMMA_RUNTIME_JSON" ]]; then
+      printf 'gamma_assignment=%s\n' "$GAMMA_RUNTIME_JSON"
+    fi
+    case "${FINAL_METHOD:-}" in
+      ar) printf 'target_runtime=cloud_service target_mode=ar ar_scheduler=decode_first_continuous_batching ar_prefill_chunk_tokens=%s\n' "$AR_PREFILL_CHUNK_TOKENS" ;;
+      ar) printf 'target_runtime=vllm target_mode=ar vllm_python=%q\n' "${VLLM_PYTHON:-$GPU_PY}" ;;
+      no_prefetch) printf 'batch_planner=robin kv_restore_mode=demand_only\n' ;;
+      no_robin) printf 'batch_planner=standard_sd_fifo kv_restore_mode=h1\n' ;;
+      specedge) printf 'target_runtime=specedge-single-chain specedge_max_context=%s specedge_kv_block_tokens=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}" "${SPECEDGE_KV_BLOCK_TOKENS:-16}" ;;
+      *)
+        printf 'target_attention_backend=%s\n' "$TARGET_ATTENTION_BACKEND"
+        printf 'target_compile=%s\n' "$TARGET_COMPILE" ;;
+    esac
   fi
-  if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+  if [[ "$TARGET_BACKEND" == cuda && "${FINAL_METHOD:-}" != specedge ]] && (( TARGET_TP_SIZE > 1 )); then
     printf 'target_launcher=torchrun --nproc_per_node=%s --master_addr=127.0.0.1 --master_port=%s' \
       "$TARGET_TP_SIZE" "$TP_MASTER_PORT"
     if [[ "$TP_MASTER_PORT" == 0 ]]; then
@@ -696,18 +816,38 @@ print_run_plan() {
     printf 'arrival_scope=%s verify=%s temperature=%s top_p=%s top_k=%s draft_top_k=%s\n' \
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
-    printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s kv_high=%s kv_low=%s\n' \
+    printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
       "$KV_PREFETCH_IMPLEMENTATION" "${KV_PREFETCH_MB:-256}" "${KV_PREFETCH_CHUNK_KB:-4096}" \
-      "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}" \
-      "${KV_HIGH:-0.90}" "${KV_LOW:-0.75}"
+      "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
   fi
   printf 'warmup_requests=%s measure_energy=%s power_monitor=%s\n' "${WARMUP_REQUESTS:-0}" "$MEASURE_ENERGY" "$POWER_MONITOR"
+  local planned_split="$REQUEST_SPLIT"
+  [[ "$DATASET_ASSIGNMENT" != central ]] || planned_split=global-queue
   printf 'instances=%s split=%s threads=%s requests=%s (total=%s)\n' \
-    "$TOTAL_DRAFTS" "$INSTANCE_SPLIT" "$EDGE_THREADS" "$REQUEST_SPLIT" "$TOTAL_REQUESTS"
-  if (( NODE4_TARGET )) && [[ -z "$MINDIE_URL" || "$MINDIE" == 0 ]]; then
+    "$TOTAL_DRAFTS" "$INSTANCE_SPLIT" "$EDGE_THREADS" "$planned_split" "$TOTAL_REQUESTS"
+  if (( NPU_CONTROLLER )); then
+    printf 'controller=npu target=local node1=%s node2=%s node3=%s node4=local n4_draft_devices=%s\n' \
+      "$N1_HOST" "$N2_HOST" "$N3_HOST" "${N4_DRAFT_DEVICES:-cpu}"
+    printf 'remote_edges=reverse-ssh:127.0.0.1:%s local_edge=http://127.0.0.1:%s\n' "$TUNNEL_BASE" "$PORT_BASE"
+  elif (( NODE4_TARGET )) && [[ -z "$MINDIE_URL" || "$MINDIE" == 0 ]]; then
     printf 'proxy_jump=%s relay_bind=%s\n' "$NPU_PROXY_JUMP" "$RELAY_BIND"
     printf 'node1_url=http://127.0.0.1:%s node2_url=http://127.0.0.1:%s node3_url=http://%s:%s node4_url=http://127.0.0.1:%s\n' \
       "$TUNNEL_BASE" "$PORT_BASE" "$N1_RELAY_IP" "$TUNNEL_BASE" "$PORT_BASE"
+  fi
+  if [[ -n "$N4_DRAFT_LAYOUT" ]]; then
+    printf 'node4_draft_layout=%s\n' "$N4_DRAFT_LAYOUT"
+    printf 'draft_cpu=node4 workers=%s\n' "$N4_CPU_WORKERS"
+  fi
+  if (( NPU_CONTROLLER )) || [[ -n "$N4_DRAFT_LAYOUT" ]]; then
+    for index in "${!N4_DRAFT_CARDS[@]}"; do
+      local card_workers
+      if [[ -n "$N4_DRAFT_LAYOUT" ]]; then
+        card_workers="${N4_CARD_WORKERS[index]}"
+      else
+        card_workers=$((N4_DRAFTS / ${#N4_DRAFT_CARDS[@]} + (index < N4_DRAFTS % ${#N4_DRAFT_CARDS[@]})))
+      fi
+      printf 'draft_npu=%s workers=%s\n' "${N4_DRAFT_CARDS[index]}" "$card_workers"
+    done
   fi
   if [[ "$TARGET_BACKEND" == npu ]] && (( ! MINDIE )); then
     printf 'npu_device=%s target_model=%s\n' "$NPU_TARGET_DEVICE" "$N4_TARGET_MODEL"
@@ -728,17 +868,28 @@ print_run_plan() {
     printf 'run_tag=%s port_base=%s tunnel_base=%s batch_size=%s max_tokens=%s seed=%s wait_lambda=%s wait_linear_until_s=%s wait_linear_alpha=%s\n' \
       "$RUN_TAG" "$PORT_BASE" "$TUNNEL_BASE" "$BATCH_SIZE" "$MAX_TOKENS" "$SEED" "$WAIT_LAMBDA" "$WAIT_LINEAR_UNTIL_S" "$WAIT_LINEAR_ALPHA"
   fi
-  printf 'node_arrival_rates=%s node_arrival_seeds=%s\n' "$NODE_ARRIVAL_RATES" "$NODE_ARRIVAL_SEEDS"
-  printf 'dataset_assignment=%s samples_per_draft=%s round_timeout=%s\n' \
-    "$DATASET_ASSIGNMENT" "${DATASET_SIZE:-sharded}" "$ROUND_TIMEOUT"
+  if [[ "$DATASET_ASSIGNMENT" == central ]]; then
+    printf 'dataset_assignment=central source_samples=%s global_arrival_seed=%s round_timeout=%s\n' \
+      "$DATASET_SIZE" "$ARRIVAL_SEED" "$ROUND_TIMEOUT"
+  else
+    printf 'node_arrival_rates=%s node_arrival_seeds=%s\n' "$NODE_ARRIVAL_RATES" "$NODE_ARRIVAL_SEEDS"
+    local samples_per_draft="${DATASET_SIZE:-sharded}"
+    [[ "$DATASET_PLACEMENT_JSON" == null ]] || samples_per_draft=by_worker_dataset
+    printf 'dataset_assignment=%s samples_per_draft=%s round_timeout=%s\n' \
+      "$DATASET_ASSIGNMENT" "$samples_per_draft" "$ROUND_TIMEOUT"
+  fi
   if (( WINDOW_MODE )); then
     printf 'duration_s=%s warmup_s=%s grace_s=%s max_round_s=%s window_s=%s\n' \
       "$DURATION_S" "$WARMUP_S" "$GRACE_S" "$MAX_ROUND_S" "$((DURATION_S - WARMUP_S))"
     if (( TOKEN_SNAPSHOT )); then
-      printf 'snapshot_at_s=%s snapshot_lookback_s=%s\n' "$DURATION_S" "$SNAPSHOT_LOOKBACK_S"
+      printf 'snapshot_at_s=%s snapshot_lookback_s=%s snapshot_start_s=%s\n' \
+        "$DURATION_S" "$SNAPSHOT_LOOKBACK_S" "$((DURATION_S - SNAPSHOT_LOOKBACK_S))"
     fi
   fi
   printf 'Dataset source: %s\n' "$DATASET_SOURCE"
+  if [[ "$DATASET_PLACEMENT_JSON" != null ]]; then
+    printf 'Dataset placement: %s\n' "$DATASET_PLACEMENT_JSON"
+  fi
   printf 'label serve_mode prefetch\n'
   printf '%s\n' "${ROUNDS[@]}"
 }
@@ -749,6 +900,10 @@ model_hint="${model_hint##*/}"
 target_launch_error=''
 if (( MINDIE )); then
   : # The deployed service owns its model, TP and attention configuration.
+elif [[ "${FINAL_METHOD:-}" =~ ^(fastsd_prefetch_driven|fastsd_kv_budget(_lru)?)$ && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+  target_launch_error="$FINAL_METHOD supports Ascend TP and single-device CUDA"
+elif [[ "$TARGET_ATTENTION_BACKEND" == flash_attn_paged && "${FINAL_METHOD:-}" != specedge ]] && (( TARGET_TP_SIZE > 1 )); then
+  target_launch_error='flash_attn_paged uses a single CUDA process. Use flash_attn_varlen for CUDA process TP.'
 elif (( TARGET_TP_SIZE > 1 )); then
   if [[ "$TARGET_BACKEND" == npu ]] && (( TARGET_TP_SIZE != 2 )); then
     target_launch_error='Qwen3 NPU TP requires exactly two selected devices'
@@ -764,6 +919,36 @@ if [[ "$TARGET_BACKEND" == npu && "$NPU_TARGET_DEVICE" != npu:0 ]]; then
   target_launch_error='NPU target must use npu:0 after remapping the physical device list'
 elif [[ "$N4_DRAFTS" != 0 ]] && (( ! NODE4_TARGET )) && [[ "${ALLOW_EXTERNAL_N4_EDGE:-0}" != 1 ]]; then
   target_launch_error='node4 drafts require the colocated NPU target (or ALLOW_EXTERNAL_N4_EDGE=1)'
+fi
+N4_WORKER_DEVICES=""
+N4_CARD_WORKERS=()
+if [[ -n "$N4_DRAFT_LAYOUT" ]]; then
+  [[ -z "$N4_DRAFT_DEVICES" ]] || cli_error 'choose one of --n4-draft-layout and --n4-draft-devices'
+  layout_python="$LOCAL_PY"
+  [[ -x "$layout_python" ]] || layout_python=python3
+  layout_output=$("$layout_python" "$ROOT/src/experiment_devices.py" "$N4_DRAFT_LAYOUT" "$N4_DRAFTS") ||
+    cli_error 'invalid --n4-draft-layout'
+  mapfile -t layout_lines <<<"$layout_output"
+  N4_DRAFT_DEVICES="${layout_lines[0]}"
+  N4_WORKER_DEVICES="${layout_lines[1]}"
+  N4_CPU_WORKERS="${layout_lines[2]}"
+  read -r -a N4_CARD_WORKERS <<<"${layout_lines[3]:-}"
+fi
+N4_DRAFT_CARDS=()
+if [[ -n "$N4_DRAFT_DEVICES" ]]; then
+  [[ "$N4_DRAFT_DEVICES" =~ ^[0-7](,[0-7]){0,6}$ ]] || cli_error 'n4-draft-devices requires one to seven physical indices in 0..7'
+  IFS=',' read -r -a N4_DRAFT_CARDS <<<"$N4_DRAFT_DEVICES"
+  declare -A seen_draft_cards=()
+  for card in "${N4_DRAFT_CARDS[@]}"; do
+    [[ -z "${seen_draft_cards[$card]:-}" ]] || cli_error "duplicate NPU draft card $card"
+    seen_draft_cards[$card]=1
+    if (( NODE4_TARGET )); then
+      for target_card in "${TARGET_PHYSICAL_GPUS[@]}"; do
+        [[ "$card" != "$target_card" ]] || cli_error "NPU $card is assigned to both target and drafts"
+      done
+    fi
+  done
+  (( ! N4_DRAFTS || N4_DRAFTS >= ${#N4_DRAFT_CARDS[@]} )) || cli_error 'n4-drafts must be at least the number of draft cards'
 fi
 if (( PLAN_ONLY )); then
   print_run_plan
@@ -790,7 +975,7 @@ if [[ "$RUNALL_SUITE" == fastsd_abba && "$SKIP_SYNC" == 1 ]]; then
 fi
 NPU_SSH_OPTS=()
 NPU_RSYNC_SSH="$RSYNC_SSH"
-if (( NODE4_TARGET )); then
+if (( NODE4_TARGET && ! NPU_CONTROLLER )); then
   NPU_SSH_OPTS=(-J "$NPU_PROXY_JUMP")
   NPU_RSYNC_SSH+=" '-J' '${NPU_PROXY_JUMP//\'/\'\'}'"
 fi
@@ -798,6 +983,10 @@ fi
 ssh_host() {
   local host="$1"
   shift
+  if [[ "$host" == local ]]; then
+    bash -c "$1"
+    return
+  fi
   local bound=()
   if (( WINDOW_MODE )); then
     bound=(timeout 60)
@@ -810,10 +999,22 @@ ssh_host() {
 }
 
 copy_from_target() {
-  if [[ "$TARGET_BACKEND" == npu ]]; then
+  if [[ "$GPU_HOST" == local ]]; then
+    cp -a -- "$1" "$2"
+  elif [[ "$TARGET_BACKEND" == npu ]]; then
     timeout "$COLLECT_TIMEOUT" rsync -az -e "$NPU_RSYNC_SSH" "$GPU_HOST:$1" "$2"
   else
     timeout "$COLLECT_TIMEOUT" scp "${SSH_OPTS[@]}" "$GPU_HOST:$1" "$2"
+  fi
+}
+
+copy_host_artifacts() {
+  local host="$1" src="$2" dest="$3" transport="${4:-$RSYNC_SSH}"
+  shift 4
+  if [[ "$host" == local ]]; then
+    timeout "$COLLECT_TIMEOUT" rsync -a "$@" "$src" "$dest"
+  else
+    timeout "$COLLECT_TIMEOUT" rsync -az -e "$transport" "$@" "$host:$src" "$dest"
   fi
 }
 
@@ -853,6 +1054,12 @@ check_sshd_capacity_host() {
 check_sshd_capacity() {
   [[ "$SSH_CHECK_SSHD" == 1 ]] || { log "SSH_CHECK_SSHD=0; skipping sshd capacity check"; return 0; }
   local failed=0
+  if (( NPU_CONTROLLER )); then
+    (( ! N1_DRAFTS )) || check_sshd_capacity_host "$N1_HOST" || failed=1
+    (( ! N2_DRAFTS )) || check_sshd_capacity_host "$N2_HOST" || failed=1
+    (( ! N3_DRAFTS )) || check_sshd_capacity_host "$N3_HOST" || failed=1
+    return "$failed"
+  fi
   check_sshd_capacity_host "$GPU_HOST" || failed=1
   [[ "$N2_HOST" == "$GPU_HOST" ]] || check_sshd_capacity_host "$N2_HOST" || failed=1
   [[ "$N3_HOST" == "$GPU_HOST" || "$N3_HOST" == "$N2_HOST" ]] || check_sshd_capacity_host "$N3_HOST" || failed=1
@@ -861,6 +1068,7 @@ check_sshd_capacity() {
 
 sync_host() {
   local host="$1" dest="$2" transport="${3:-$RSYNC_SSH}"
+  [[ "$host" != local || "$dest" != "$ROOT" ]] || return 0
   log "sync runtime files -> $host:$dest"
   remote_command "$host" mkdir -p "$dest/scripts/zjh_ab"
   rsync -az -e "$transport" --exclude='params.env' --exclude='__pycache__/' --exclude='*.pyc' \
@@ -874,10 +1082,21 @@ sync_host() {
     "$ROOT/scripts/zjh_ab/" "$host:$dest/scripts/zjh_ab/"
   rsync -az -e "$transport" --ignore-existing "$ROOT/scripts/zjh_ab/params.env" "$host:$dest/scripts/zjh_ab/"
   rsync -az -e "$transport" "$ROOT/scripts/monitor_gpu_power.py" "$host:$dest/scripts/monitor_gpu_power.py"
+  if (( NPU_CONTROLLER )) || [[ "${FINAL_METHOD:-}" == specedge ]]; then
+    remote_command "$host" mkdir -p "$dest/baselines/specedge/integration"
+    rsync -az -e "$transport" --exclude='__pycache__/' --exclude='*.pyc' --exclude='test_*.py' \
+      "$ROOT/baselines/specedge/integration/" "$host:$dest/baselines/specedge/integration/"
+  fi
 }
 
 sync_all() {
   [[ "$SKIP_SYNC" == 1 ]] && { log "SKIP_SYNC=1; workload files only"; return; }
+  if (( NPU_CONTROLLER )); then
+    (( ! N1_DRAFTS )) || sync_host "$N1_HOST" "$N1_REPO"
+    (( ! N2_DRAFTS )) || sync_host "$N2_HOST" "$N2_REPO"
+    (( ! N3_DRAFTS )) || sync_host "$N3_HOST" "$N3_REPO"
+    return
+  fi
   if [[ "$TARGET_BACKEND" == npu ]]; then
     if [[ "$NPU_SYNC_RUNTIME" == 1 ]]; then
       sync_host "$GPU_HOST" "$GPU_REPO" "$NPU_RSYNC_SSH"
@@ -1049,7 +1268,7 @@ check_cpu_host() {
 
 check_edge_cpu() {
   local failed=0
-  (( ! N1_DRAFTS )) || check_cpu_host node1 local "$N1_DRAFTS" || failed=1
+  (( ! N1_DRAFTS )) || check_cpu_host node1 "$N1_HOST" "$N1_DRAFTS" || failed=1
   (( ! N2_DRAFTS )) || check_cpu_host node2 "$N2_HOST" "$N2_DRAFTS" || failed=1
   (( ! N3_DRAFTS )) || check_cpu_host node3 "$N3_HOST" "$N3_DRAFTS" || failed=1
   if [[ "$N4_DRAFTS" != 0 ]]; then
@@ -1059,6 +1278,15 @@ check_edge_cpu() {
 }
 
 check_output_dirs() {
+  if (( NPU_CONTROLLER )); then
+    local probe='mkdir -p "$1" && test -w "$1"'
+    remote_command local bash -c "$probe" _ "$GPU_EXP_ROOT" || return 1
+    (( ! N1_DRAFTS )) || remote_command "$N1_HOST" bash -c "$probe" _ "$N1_EXP_ROOT" || return 1
+    (( ! N2_DRAFTS )) || remote_command "$N2_HOST" bash -c "$probe" _ "$N2_EXP_ROOT" || return 1
+    (( ! N3_DRAFTS )) || remote_command "$N3_HOST" bash -c "$probe" _ "$N3_EXP_ROOT" || return 1
+    (( ! N4_DRAFTS )) || remote_command local bash -c "$probe" _ "$N4_EXP_ROOT" || return 1
+    return 0
+  fi
   ssh_gpu "mkdir -p '$GPU_EXP_ROOT' && touch '$GPU_EXP_ROOT/.write_test' && rm -f '$GPU_EXP_ROOT/.write_test'"     || { log "GPU output root not writable: $GPU_EXP_ROOT"; return 1; }
   mkdir -p "$N1_EXP_ROOT" && touch "$N1_EXP_ROOT/.write_test" && rm -f "$N1_EXP_ROOT/.write_test"     || { log "node1 output root not writable: $N1_EXP_ROOT"; return 1; }
   ssh_n2 "mkdir -p '$N2_EXP_ROOT' && touch '$N2_EXP_ROOT/.write_test' && rm -f '$N2_EXP_ROOT/.write_test'"     || { log "node2 output root not writable: $N2_EXP_ROOT"; return 1; }
@@ -1098,6 +1326,7 @@ kill_tunnel_port() {
 }
 
 cleanup_tunnels() {
+  (( ! NPU_CONTROLLER )) || return 0 # Reverse forwards belong to the recorded local guard jobs.
   (( ! MINDIE )) || return 0 # MindIE rounds only stop their registered tunnel jobs.
   local failed=0
   if [[ "$MANUAL_TUNNEL" != 1 ]]; then
@@ -1115,6 +1344,14 @@ cleanup_tunnels() {
 ensure_round_ports_free() {
   local wait_seconds="${1:-0}" failed=0
   (( MINDIE )) || check_host_port "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$PORT" target "$wait_seconds" || failed=1
+  if (( NPU_CONTROLLER )); then
+    if [[ "$MANUAL_TUNNEL" != 1 ]]; then
+      (( ! N1_DRAFTS )) || check_host_port "$N1_HOST" "$N1_PY" "$N1_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
+      (( ! N2_DRAFTS )) || check_host_port "$N2_HOST" "$N2_PY" "$N2_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
+      (( ! N3_DRAFTS )) || check_host_port "$N3_HOST" "$N3_PY" "$N3_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
+    fi
+    return "$failed"
+  fi
   if [[ "$MANUAL_TUNNEL" != 1 ]]; then
     check_host_port local "$LOCAL_PY" "$ROOT" "$TUNNEL_PORT" tunnel "$wait_seconds" "$RELAY_BIND" || failed=1
     if [[ "$TARGET_ON_N2" != 1 ]]; then
@@ -1134,20 +1371,40 @@ start_target() {
   local target_device="${FASTSD_TARGET_DEVICE:-cuda:0}" target_monitor="$POWER_MONITOR" energy="$MEASURE_ENERGY"
   local target_model="${TARGET_MODEL_NODE2:-/mnt/nfs0/zhangh/models/Qwen3-8B}"
   local target_draft_model="$N2_DRAFT_MODEL"
-  local visibility=()
+  local visibility=() draft_work_env=()
+  if [[ "$DATASET_ASSIGNMENT" == central ]]; then
+    local manifest="$GPU_EXP_ROOT/$run/draft-workload.jsonl" transport="$RSYNC_SSH"
+    remote_command "$GPU_HOST" mkdir -p "$(dirname "$manifest")" || return 1
+    if [[ "$GPU_HOST" == local ]]; then
+      cp -- "$WORKLOAD_MANIFEST" "$manifest" || return 1
+    else
+      [[ "$TARGET_BACKEND" != npu ]] || transport="$NPU_RSYNC_SSH"
+      retry rsync -az -e "$transport" "$WORKLOAD_MANIFEST" "$GPU_HOST:$manifest" || return 1
+    fi
+    draft_work_env=(FASTSD_DRAFT_WORK_MANIFEST="$manifest" FASTSD_DRAFT_WORK_GATE="$GPU_EXP_ROOT/$run/draft-work-gate"
+                    FASTSD_DRAFT_WORK_SPLIT="$N1_DRAFTS,$N2_DRAFTS,$N3_DRAFTS,$N4_DRAFTS")
+  fi
   if [[ "$TARGET_BACKEND" == npu ]]; then
     target_device="$NPU_TARGET_DEVICE" target_model="$N4_TARGET_MODEL" target_draft_model="$N4_DRAFT_MODEL"
-    visibility=(ASCEND_RT_VISIBLE_DEVICES="$TARGET_GPU")
+    visibility=(ASCEND_RT_VISIBLE_DEVICES="${TARGET_TP_GPUS:-$TARGET_GPU}")
   fi
-  [[ "$case_name" != ar ]] || request_timeout="$AR_REQUEST_TIMEOUT_S"
+  if [[ "$case_name" == ar ]]; then
+    request_timeout="$AR_REQUEST_TIMEOUT_S"
+  fi
   TARGET_STATE="$GPU_EXP_ROOT/$run/target.job.json"
   TARGET_LOG="$GPU_EXP_ROOT/logs/${run}.target.log"
   launch_job "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE" "$TARGET_LOG" env \
     NODE2_PY="$GPU_PY" TARGET_GPU="$TARGET_GPU" TARGET_TP_SIZE="$TARGET_TP_SIZE" TARGET_TP_GPUS="$TARGET_TP_GPUS" \
     TP_MASTER_PORT="$TP_MASTER_PORT" \
     TARGET_MODEL_NODE2="$target_model" TARGET_BACKEND="$TARGET_BACKEND" FASTSD_TARGET_DEVICE="$target_device" "${visibility[@]}" \
-    TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" \
-    SESSION_IDLE_TIMEOUT="${SESSION_IDLE_TIMEOUT:-0}" KV_IDLE_OFFLOAD_S="${KV_IDLE_OFFLOAD_S:-30}" \
+    TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" TARGET_COMPILE="$TARGET_COMPILE" \
+    AR_PREFILL_CHUNK_TOKENS="$AR_PREFILL_CHUNK_TOKENS" \
+    DATASET="$DATASET" SPECEDGE_PYTHON="${SPECEDGE_PYTHON:-}" \
+    SPECEDGE_CAMPAIGN_CLIENTS="$TOTAL_DRAFTS" SPECEDGE_CAMPAIGN_WORKLOAD="$RUN_TAG" \
+    SPECEDGE_MAX_CONTEXT="${SPECEDGE_MAX_CONTEXT:-2048}" \
+    SPECEDGE_KV_BLOCK_TOKENS="${SPECEDGE_KV_BLOCK_TOKENS:-16}" \
+    MT_BENCH_TURNS=1 \
+    SESSION_IDLE_TIMEOUT="${SESSION_IDLE_TIMEOUT:-0}" \
     EXP_ROOT="$GPU_EXP_ROOT" RUN_NAME="$run" \
     FASTSD_IDEMPOTENCY_MAX_ENTRIES="$FASTSD_IDEMPOTENCY_MAX_ENTRIES" \
     FASTSD_IDEMPOTENCY_TTL_S="$FASTSD_IDEMPOTENCY_TTL_S" \
@@ -1160,7 +1417,7 @@ start_target() {
     KV_PREFETCH_IMPLEMENTATION="${KV_PREFETCH_IMPLEMENTATION:-h1}" \
     KV_PREFETCH_LOOKAHEAD_ROUNDS="${KV_PREFETCH_LOOKAHEAD_ROUNDS:-1}" KV_PREFETCH_HORIZON_LIMIT="${KV_PREFETCH_HORIZON_LIMIT:-1}" \
     KV_PREFETCH_H2_MAX_PIDS="${KV_PREFETCH_H2_MAX_PIDS:-0}" \
-    KV_RESIDENCY_BUDGET_MB="$residency_budget" KV_HIGH="${KV_HIGH:-0.90}" KV_LOW="${KV_LOW:-0.75}" KV_PREFETCH_MB="${KV_PREFETCH_MB:-256}" \
+    KV_RESIDENCY_BUDGET_MB="$residency_budget" KV_PREFETCH_MB="${KV_PREFETCH_MB:-256}" \
     KV_PREFETCH_BEFORE_SUBMIT="${KV_PREFETCH_BEFORE_SUBMIT:-0}" \
     KV_PREFETCH_RATE_MB_S="$rate" KV_PREFETCH_IDLE_RATE_MB_S="$idle" \
     KV_PREFETCH_ONLINE_FRACTION="$online" KV_PREFETCH_CHUNK_KB="${KV_PREFETCH_CHUNK_KB:-4096}" \
@@ -1169,6 +1426,7 @@ start_target() {
     MEASURE_ENERGY="$energy" \
     FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE=target \
     FASTSD_WINDOW_ROUND="$WINDOW_MODE" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
+    "${draft_work_env[@]}" \
     POWER_MONITOR="$target_monitor" POWER_SAMPLE_INTERVAL_MS="$POWER_SAMPLE_INTERVAL_MS" \
     CLOUD_SERVICE_HOST=127.0.0.1 CLOUD_SERVICE_PORT="$PORT" \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
@@ -1186,6 +1444,13 @@ start_guard() {
     bash scripts/zjh_ab/ssh_tunnel_guard.sh "$target_host" "$port" "$PORT" 2 "$bind_address" "$jump_host"
 }
 
+start_reverse_guard() {
+  local host="$1" node="$2" run="$3"
+  local directory="$GPU_EXP_ROOT/$run"
+  launch_job local "$LOCAL_PY" "$ROOT" "$directory/$node.reverse.job.json" "$GPU_EXP_ROOT/logs/$run.$node.reverse.log" \
+    bash scripts/zjh_ab/ssh_tunnel_guard.sh "$host" "$TUNNEL_PORT" "$PORT" 2 127.0.0.1 '' reverse
+}
+
 start_edge() {
   local host="$1" py="$2" repo="$3" exp="$4" model="$5" data="$6" url="$7" seed="$8"
   local num_drafts="$9" req_count="${10}"
@@ -1193,20 +1458,49 @@ start_edge() {
   local run="$1" gamma="$2" budget="$3" case_name="$4" arrival_rate="${5:-$ARRIVAL_RATE}" node="${6:-}"
   local request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
   local client_script="scripts/zjh_ab/client.sh"
-  local window_env=()
+  local worker_setting="N${node#node}_WORKER_GAMMAS" worker_depths=""
+  if [[ -n "$GAMMA_RUNTIME_JSON" ]]; then
+    worker_depths="${!worker_setting}"
+  fi
+  local window_env=() device_env=(EDGE_DRAFT_BACKEND=cpu FASTSD_WORKER_DEVICES=)
   if (( WINDOW_MODE )); then
     window_env=(FASTSD_WINDOW_DURATION_S="$DURATION_S" FASTSD_WINDOW_CUTOFF_EPOCH="$WINDOW_CUTOFF_EPOCH")
   fi
-  [[ "$case_name" != ar ]] || request_timeout="$AR_REQUEST_TIMEOUT_S"
   if [[ "$case_name" == ar ]]; then
+    request_timeout="$AR_REQUEST_TIMEOUT_S"
     arrival_rate="${AR_ARRIVAL_RATE:-$arrival_rate}"
     client_script="scripts/zjh_ab/client_ar.sh"
+  fi
+  if [[ "$node" == node4 && -n "$N4_DRAFT_DEVICES" && "$case_name" != ar && "$case_name" != mindie ]]; then
+    device_env=(EDGE_DRAFT_BACKEND=npu EDGE_NPU_DEVICES="$N4_DRAFT_DEVICES" PYTHON_BIN="$py"
+                FASTSD_WORKER_DEVICES="$N4_WORKER_DEVICES")
+  fi
+  if [[ "$case_name" == specedge-single-chain ]]; then
+    local client_offset=0
+    case "$node" in
+      node2) client_offset=$N1_DRAFTS ;;
+      node3) client_offset=$((N1_DRAFTS + N2_DRAFTS)) ;;
+      node4) client_offset=$((N1_DRAFTS + N2_DRAFTS + N3_DRAFTS)) ;;
+    esac
+    launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
+      SPECEDGE_CAMPAIGN_CLIENTS="$TOTAL_DRAFTS" SPECEDGE_CAMPAIGN_WORKLOAD="$RUN_TAG" SPECEDGE_CLIENT_OFFSET="$client_offset" \
+      SPECEDGE_MAX_CONTEXT="${SPECEDGE_MAX_CONTEXT:-2048}" VERIFY_METHOD="$VERIFY_METHOD" DRAFT_TOP_K="$DRAFT_TOP_K" \
+      KV_RESIDENCY_BUDGET_MB="$RUN_KV_BUDGET_MB" \
+      TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" \
+      DATASET="$DATASET" DATA_PATH="$data" DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" MT_BENCH_TURNS=1 \
+      INSTANCES="$num_drafts" EDGE_THREADS="$EDGE_THREADS" TARGET_URL="$url" SEED="$SEED" \
+      BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" MAX_TOKENS="$MAX_TOKENS" TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" \
+      FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
+      FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE="$node" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
+      "${window_env[@]}" "${device_env[@]}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+      "$py" baselines/specedge/integration/campaign.py edge "$exp/$run/edge"
+    return
   fi
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
     EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" \
-    BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
+    BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \
     TIMING_MAX_CLOCK_UNCERTAINTY_MS="${TIMING_MAX_CLOCK_UNCERTAINTY_MS:-100}" \
@@ -1215,6 +1509,7 @@ start_edge() {
     FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE="$node" \
     FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
     "${window_env[@]}" \
+    "${device_env[@]}" \
     FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
     EDGE_REQUEST_TIMEOUT_S="$request_timeout" AR_REQUEST_TIMEOUT_S="$AR_REQUEST_TIMEOUT_S" EDGE_MANAGED_TUNNEL=1 \
     TARGET_URL="$url" RUN_TIMEOUT_S="$ROUND_TIMEOUT" HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-900}" \
@@ -1222,34 +1517,74 @@ start_edge() {
     bash "$client_script" "$case_name"
 }
 
+edge_gate_readiness() {
+  local host="$1" directory="$2" expected="$3"
+  remote_command "$host" bash -c '
+    ready=0
+    missing=()
+    for (( worker=0; worker<$2; worker++ )); do
+      if [[ -f "$1/ready-$worker" ]]; then
+        ready=$((ready + 1))
+      else
+        missing+=("$worker")
+      fi
+    done
+    IFS=,
+    printf "%s/%s missing_workers=%s\n" "$ready" "$2" "${missing[*]:-none}"
+  ' _ "$directory" "$expected"
+}
+
 release_measurement() {
-  local run="$1" deadline=$((SECONDS + READY_TIMEOUT)) count status all_ready index epoch
-  local hosts=(local "$N2_HOST" "$N3_HOST" "$N4_HOST")
+  local run="$1" deadline=$((SECONDS + READY_TIMEOUT)) readiness status all_ready index epoch
+  local hosts=("$N1_HOST" "$N2_HOST" "$N3_HOST" "$N4_HOST")
   local roots=("$N1_EXP_ROOT" "$N2_EXP_ROOT" "$N3_EXP_ROOT" "$N4_EXP_ROOT")
   local counts=("$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS")
   local pythons=("$N1_PY" "$N2_PY" "$N3_PY" "$N4_PY")
-  local repos=("$ROOT" "$N2_REPO" "$N3_REPO" "$N4_REPO")
+  local repos=("$N1_REPO" "$N2_REPO" "$N3_REPO" "$N4_REPO")
+  local diagnostics="$REPORT_ROOT/$RUN_TAG/$run/measurement_gate.log"
+  local -a last_state=()
+  ROUND_FAILURE_REASON=edge_readiness_timeout
   while (( SECONDS < deadline )); do
     if (( WINDOW_MODE && ${EPOCHSECONDS:-$(date +%s)} >= WINDOW_CUTOFF_EPOCH )); then
-      log 'whole-round deadline reached before worker readiness'
+      log 'whole-round deadline reached before measurement gate release'
       return 124
+    fi
+    if [[ -n "$TARGET_STATE" ]]; then
+      status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") || {
+        ROUND_FAILURE_REASON=target_readiness_probe_failed; return 1;
+      }
+      if [[ "$status" != running ]]; then
+        log "target exited before measurement gate: status=$status"
+        ROUND_FAILURE_REASON=target_exited_before_gate
+        return 1
+      fi
     fi
     all_ready=1
     for index in "${!hosts[@]}"; do
       (( counts[index] )) || continue
-      status=$(job_status "${hosts[index]}" "${pythons[index]}" "${repos[index]}" "${roots[index]}/$run/edge.job.json") || return 1
-      [[ "$status" == running ]] || { log "edge exited before warm-up gate: node=$((index + 1)) status=$status"; return 1; }
-      count=$(remote_command "${hosts[index]}" bash -c 'shopt -s nullglob; files=("$1"/ready-*); printf "%s\n" "${#files[@]}"' _ "${roots[index]}/$run/edge") || return 1
-      [[ "$count" == "${counts[index]}" ]] || all_ready=0
+      status=$(job_status "${hosts[index]}" "${pythons[index]}" "${repos[index]}" "${roots[index]}/$run/edge.job.json") || status=probe_failed
+      readiness=$(edge_gate_readiness "${hosts[index]}" "${roots[index]}/$run/edge" "${counts[index]}") || readiness=probe_failed
+      local state="node=node$((index + 1)) edge_status=$status ready=$readiness"
+      if [[ "$state" != "${last_state[index]:-}" ]]; then
+        log "$state"
+        printf '%s %s\n' "$(date -Is)" "$state" >>"$diagnostics"
+        last_state[index]="$state"
+      fi
+      if [[ "$status" == probe_failed || "$readiness" == probe_failed ]]; then
+        ROUND_FAILURE_REASON=edge_readiness_probe_failed
+        return 1
+      fi
+      if [[ "$status" != running ]]; then
+        ROUND_FAILURE_REASON=edge_exited_before_gate
+        return 1
+      fi
+      [[ "$readiness" == "${counts[index]}/${counts[index]} missing_workers=none" ]] || all_ready=0
     done
-    if [[ -n "$TARGET_STATE" ]]; then
-      status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") || return 1
-      [[ "$status" == running ]] || { log "target exited before warm-up gate: $status"; return 1; }
-    fi
     (( all_ready )) && break
     sleep 2
   done
-  [[ "${all_ready:-0}" == 1 ]] || { log 'timed out waiting for all edge workers to finish warm-up'; return 1; }
+  [[ "${all_ready:-0}" == 1 ]] || { log 'timed out waiting for edge workers'; return 1; }
+  ROUND_FAILURE_REASON=measurement_gate_delivery_failed
   epoch=$("$LOCAL_PY" -c 'import sys,time; print(time.time() + float(sys.argv[1]))' "${FINAL_GATE_LEAD_S:-15}") || return 1
   if (( WINDOW_MODE )); then
     if (( ${epoch%.*} >= WINDOW_CUTOFF_EPOCH )); then
@@ -1263,6 +1598,10 @@ release_measurement() {
     printf '%s\n' "$WINDOW_DRAIN_EPOCH" >"$REPORT_ROOT/$RUN_TAG/$run/window-drain-epoch"
   fi
   printf '%s\n' "$epoch" >"$REPORT_ROOT/$RUN_TAG/$run/measurement-start"
+  if [[ "$DATASET_ASSIGNMENT" == central ]]; then
+    remote_command "$GPU_HOST" bash -c 'printf "%s\n" "$2" "$3" >"$1.tmp" && mv "$1.tmp" "$1"' _ \
+      "$GPU_EXP_ROOT/$run/draft-work-gate" "$epoch" "$WINDOW_END_EPOCH" || return 1
+  fi
   for index in "${!hosts[@]}"; do
     (( counts[index] )) || continue
     if (( WINDOW_MODE )); then
@@ -1287,7 +1626,7 @@ wait_edges() {
       fi
       return 0
     fi
-    (( ! N1_DRAFTS )) || a=$(job_status local "$N1_PY" "$ROOT" "$N1_EXP_ROOT/$run/edge.job.json") || return 1
+    (( ! N1_DRAFTS )) || a=$(job_status "$N1_HOST" "$N1_PY" "$N1_REPO" "$N1_EXP_ROOT/$run/edge.job.json") || return 1
     (( ! N2_DRAFTS )) || b=$(job_status "$N2_HOST" "$N2_PY" "$N2_REPO" "$N2_EXP_ROOT/$run/edge.job.json") || return 1
     (( ! N3_DRAFTS )) || c=$(job_status "$N3_HOST" "$N3_PY" "$N3_REPO" "$N3_EXP_ROOT/$run/edge.job.json") || return 1
     if [[ "$N4_DRAFTS" != 0 ]]; then
@@ -1355,6 +1694,7 @@ stop_round() {
   fi
   if [[ -n "${TARGET_STATE:-}" ]] && remote_command "$GPU_HOST" "$GPU_PY" "$GPU_REPO/scripts/zjh_ab/managed_job.py" owns-port "$TARGET_STATE" "$PORT"; then
     local exit_reply deadline=$((SECONDS + STOP_TIMEOUT))
+    if [[ "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]]; then
     exit_reply=$(ssh_gpu "curl --noproxy '*' -sf -m 5 -X POST http://127.0.0.1:${PORT}/exit") || exit_reply=""
     if [[ -z "$exit_reply" || "${exit_reply// /}" == *'"status":"worker_exited"'* ]]; then
       deadline=$SECONDS
@@ -1373,6 +1713,7 @@ sys.exit(scheduler.get("metrics_status", "complete") not in {"complete", "partia
         "$GPU_EXP_ROOT/$CURRENT_RUN/target/scheduler_metrics.json" && break
       sleep 2
     done
+    fi
   fi
   cleanup_jobs || cleanup_failed=1
   if (( WINDOW_MODE )); then
@@ -1472,7 +1813,7 @@ collect_power_round() {
 collect_window_round() {
   local run="$1" dest="$2/$1" index host transport pid failed=0
   local target_transport="$RSYNC_SSH" target_path="$GPU_EXP_ROOT/$run/target"
-  local hosts=(local "$N2_HOST" "$N3_HOST" "$N4_HOST")
+  local hosts=("$N1_HOST" "$N2_HOST" "$N3_HOST" "$N4_HOST")
   local roots=("$N1_EXP_ROOT" "$N2_EXP_ROOT" "$N3_EXP_ROOT" "$N4_EXP_ROOT")
   local counts=("$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS")
   local copies=()
@@ -1480,7 +1821,11 @@ collect_window_round() {
   [[ "$TARGET_BACKEND" != npu ]] || target_transport="$NPU_RSYNC_SSH"
   (
     local status=0
-    timeout "$COLLECT_TIMEOUT" rsync -az -e "$target_transport" "$GPU_HOST:$target_path/" "$dest/target/" || status=1
+    if (( MINDIE )); then
+      copy_from_target "$target_path/gpu_samples.csv" "$dest/target/" || log 'WARN: MindIE NPU samples unavailable'
+      exit 0
+    fi
+    copy_host_artifacts "$GPU_HOST" "$target_path/" "$dest/target/" "$target_transport" || status=1
     if [[ ! -s "$dest/target/target.log" ]]; then
       copy_from_target "$GPU_EXP_ROOT/logs/${run}.target.log" "$dest/target/target.log" || status=1
     fi
@@ -1495,19 +1840,29 @@ collect_window_round() {
     [[ "$index" != 3 ]] || transport="$NPU_RSYNC_SSH"
     (
       mkdir -p "$out" || exit 1
-      if [[ "$host" == local ]]; then
-        rsync -az "$path/$run/edge/" "$out/" && cp "$path/logs/${run}.edge.log" "$out/edge.log"
-      else
-        local status=0
-        timeout "$COLLECT_TIMEOUT" rsync -az -e "$transport" "$host:$path/$run/edge/" "$out/" || status=1
-        timeout "$COLLECT_TIMEOUT" rsync -az -e "$transport" "$host:$path/logs/${run}.edge.log" "$out/edge.log" || status=1
-        exit "$status"
-      fi
+      local status=0
+      copy_host_artifacts "$host" "$path/$run/edge/" "$out/" "$transport" || status=1
+      copy_host_artifacts "$host" "$path/logs/${run}.edge.log" "$out/edge.log" "$transport" || status=1
+      exit "$status"
     ) &
     copies+=("$!")
   done
   for pid in "${copies[@]}"; do
     wait "$pid" || failed=1
+  done
+  return "$failed"
+}
+
+collect_legacy_edge_metrics() {
+  local dest="$1" f base ext node failed=0
+  mkdir -p "$dest/edge" || return 1
+  for node in node1 node2 node3 node4; do
+    for f in "$dest/raw/$node"/edge_metrics*; do
+      [[ -f "$f" ]] || continue
+      base="${f##*/}"
+      ext="${base##*.}"
+      cp "$f" "$dest/edge/${base%.*}_${node}.${ext}" || failed=1
+    done
   done
   return "$failed"
 }
@@ -1520,6 +1875,16 @@ collect_round() {
   local run="$1" report="$2" failed=0
   local dest="$report/$run"
   local target_path="$GPU_EXP_ROOT/$run/target" artifact
+  if (( NPU_CONTROLLER )); then
+    collect_window_round "$@" || failed=1
+    if (( ! MINDIE )) && energy_enabled; then
+      "$LOCAL_PY" "$ROOT/scripts/monitor_gpu_power.py" --campaign-energy \
+        "$dest/target/gpu_samples.csv" "$dest/target/scheduler_metrics.json" \
+        --output "$dest/target/energy_metrics.json" || log "WARN: NPU energy unavailable for $run"
+    fi
+    collect_legacy_edge_metrics "$dest" || failed=1
+    return "$failed"
+  fi
   mkdir -p "$dest/target" "$dest/edge" "$dest/raw/"{node1,node2,node3} || return 1
   if (( MINDIE )); then
     if power_monitor_enabled || energy_enabled; then
@@ -1528,9 +1893,11 @@ collect_round() {
   elif [[ "$TARGET_BACKEND" == npu ]]; then
     collect_once "NPU target artifacts for $run" timeout "$COLLECT_TIMEOUT" rsync -az -e "$NPU_RSYNC_SSH" \
       --include='/scheduler_metrics.json' --include='/idempotency_metrics.json' \
-      --include='/worker_lifecycle.jsonl' --include='/target.log' --include='/gpu_samples.csv' --exclude='*' \
+      --include='/worker_lifecycle.jsonl' --include='/target.log' --include='/gpu_samples.csv' \
+      --include='/specedge_*.csv' --include='/specedge*.json' --include='/specedge_config.yaml' --exclude='*' \
       "$GPU_HOST:$target_path/" "$dest/target/" || failed=1
     for artifact in scheduler_metrics.json idempotency_metrics.json; do
+      [[ "$artifact" != idempotency_metrics.json || "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]] || continue
       if [[ ! -s "$dest/target/$artifact" ]]; then
         log "WARN: missing NPU $artifact for $run at $GPU_HOST:$target_path/$artifact"
         failed=1
@@ -1538,6 +1905,7 @@ collect_round() {
     done
   else
     for artifact in scheduler_metrics.json idempotency_metrics.json; do
+      [[ "$artifact" != idempotency_metrics.json || "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]] || continue
       collect_once "$artifact for $run" copy_from_target "$target_path/$artifact" "$dest/target/" || failed=1
     done
     copy_from_target "$target_path/worker_lifecycle.jsonl" "$dest/target/" || true
@@ -1572,15 +1940,7 @@ collect_round() {
       --include='/final_trace/' --include='/final_trace/**' --include='/*.csv' --exclude='*' \
       "$GPU_HOST:$target_path/" "$dest/target/" || failed=1
   fi
-  local f base ext node
-  for node in node1 node2 node3 node4; do
-    for f in "$dest/raw/$node"/edge_metrics*; do
-      [[ -f "$f" ]] || continue
-      base="${f##*/}"
-      ext="${base##*.}"
-      cp "$f" "$dest/edge/${base%.*}_${node}.${ext}" || failed=1
-    done
-  done
+  collect_legacy_edge_metrics "$dest" || failed=1
   return "$failed"
 }
 
@@ -1604,7 +1964,7 @@ run_round() {
   N2_TUNNEL_PORT="$TUNNEL_PORT"
   N3_TUNNEL_PORT="$TUNNEL_PORT"
   local n3_url="http://127.0.0.1:$N3_TUNNEL_PORT" relay_jump="" n2_jump="" n2_target="$GPU_HOST"
-  if (( NODE4_TARGET )); then
+  if (( NODE4_TARGET && ! NPU_CONTROLLER )); then
     N2_TUNNEL_PORT="$PORT"
     n3_url="http://$N1_RELAY_IP:$TUNNEL_PORT"
     N4_TARGET_URL="${N4_TARGET_URL:-http://127.0.0.1:$PORT}"
@@ -1617,6 +1977,9 @@ run_round() {
   ROUND_FAILURE_REASON=preflight_failed
   log "=== $run target_gamma=$gamma node_gammas=$N1_GAMMA/$N2_GAMMA/$N3_GAMMA/$N4_GAMMA budget=$budget residency=$residency_budget case=$case_name rate=$rate idle=$idle online=$online port=$PORT tunnel=$TUNNEL_PORT ==="
   mkdir -p "$REPORT_ROOT/$RUN_TAG/$run" || return 1
+  if [[ -n "$GAMMA_RUNTIME_JSON" ]]; then
+    printf '%s\n' "$GAMMA_RUNTIME_JSON" >"$REPORT_ROOT/$RUN_TAG/$run/gamma_assignment.json" || return 1
+  fi
   check_edge_cpu 2>&1 | tee "$REPORT_ROOT/$RUN_TAG/$run/cpu_preflight.txt" || return 1
   (( MINDIE )) || check_target_gpu || return 1
   ensure_round_ports_free || return 1
@@ -1628,20 +1991,30 @@ run_round() {
   fi
   # Check BEFORE model allocation. A conflict belongs to someone else (or an
   # older runner); report it, never kill an arbitrary port owner.
-  if [[ "$MANUAL_TUNNEL" != 1 ]]; then
-    start_guard local "$N1_PY" "$ROOT" "$N1_EXP_ROOT/$run/tunnel.job.json" "$N1_EXP_ROOT/logs/${run}.tunnel.log" "$TUNNEL_PORT" "$GPU_HOST" "$RELAY_BIND" "$relay_jump" || return 1
-  fi
-  local n2_url="http://127.0.0.1:$PORT"
-  if [[ "$TARGET_ON_N2" != 1 ]]; then
+  local n1_url="http://127.0.0.1:$TUNNEL_PORT" n2_url="http://127.0.0.1:$PORT" n4_url="${N4_TARGET_URL:-http://127.0.0.1:$PORT}"
+  local health_url="$n1_url"
+  if (( NPU_CONTROLLER )); then
+    n2_url="http://127.0.0.1:$TUNNEL_PORT"
+    health_url="http://127.0.0.1:$PORT"
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then
-      start_guard "$N2_HOST" "$N2_PY" "$N2_REPO" "$N2_EXP_ROOT/$run/tunnel.job.json" "$N2_EXP_ROOT/logs/${run}.tunnel.log" "$N2_TUNNEL_PORT" "$n2_target" 127.0.0.1 "$n2_jump" || return 1
+      (( ! N1_DRAFTS )) || start_reverse_guard "$N1_HOST" node1 "$run" || return 1
+      (( ! N2_DRAFTS )) || start_reverse_guard "$N2_HOST" node2 "$run" || return 1
+      (( ! N3_DRAFTS )) || start_reverse_guard "$N3_HOST" node3 "$run" || return 1
     fi
-    n2_url="http://127.0.0.1:$N2_TUNNEL_PORT"
-    if [[ "$MANUAL_TUNNEL" != 1 ]] && (( ! NODE4_TARGET )); then
-      start_guard "$N3_HOST" "$N3_PY" "$N3_REPO" "$N3_EXP_ROOT/$run/tunnel.job.json" "$N3_EXP_ROOT/logs/${run}.tunnel.log" "$N3_TUNNEL_PORT" || return 1
+  else
+    if [[ "$MANUAL_TUNNEL" != 1 ]]; then
+      start_guard local "$N1_PY" "$ROOT" "$N1_EXP_ROOT/$run/tunnel.job.json" "$N1_EXP_ROOT/logs/${run}.tunnel.log" "$TUNNEL_PORT" "$GPU_HOST" "$RELAY_BIND" "$relay_jump" || return 1
+    fi
+    if [[ "$TARGET_ON_N2" != 1 ]]; then
+      if [[ "$MANUAL_TUNNEL" != 1 ]]; then
+        start_guard "$N2_HOST" "$N2_PY" "$N2_REPO" "$N2_EXP_ROOT/$run/tunnel.job.json" "$N2_EXP_ROOT/logs/${run}.tunnel.log" "$N2_TUNNEL_PORT" "$n2_target" 127.0.0.1 "$n2_jump" || return 1
+      fi
+      n2_url="http://127.0.0.1:$N2_TUNNEL_PORT"
+      if [[ "$MANUAL_TUNNEL" != 1 ]] && (( ! NODE4_TARGET )); then
+        start_guard "$N3_HOST" "$N3_PY" "$N3_REPO" "$N3_EXP_ROOT/$run/tunnel.job.json" "$N3_EXP_ROOT/logs/${run}.tunnel.log" "$N3_TUNNEL_PORT" || return 1
+      fi
     fi
   fi
-  local n1_url="http://127.0.0.1:$TUNNEL_PORT" n4_url="${N4_TARGET_URL:-}"
   if (( MINDIE )); then
     if [[ -n "$MINDIE_URL" ]]; then
       n1_url="$MINDIE_URL" n2_url="$MINDIE_URL" n3_url="$MINDIE_URL" n4_url="$MINDIE_URL"
@@ -1650,7 +2023,7 @@ run_round() {
     # probes only check connectivity; actual generation is checked by warm-up.
     local deadline=$((SECONDS + TUNNEL_TIMEOUT))
     local probe=(curl --noproxy '*' -sS -m 3 -o /dev/null)
-    until { (( ! N1_DRAFTS )) || "${probe[@]}" "${n1_url%/}/"; } &&
+    until { (( ! N1_DRAFTS )) || remote_command "$N1_HOST" "${probe[@]}" "${n1_url%/}/"; } &&
           { (( ! N2_DRAFTS )) || remote_command "$N2_HOST" "${probe[@]}" "${n2_url%/}/"; } &&
           { (( ! N3_DRAFTS )) || remote_command "$N3_HOST" "${probe[@]}" "${n3_url%/}/"; } &&
           { (( ! N4_DRAFTS )) || remote_command "$N4_HOST" "${probe[@]}" "${n4_url%/}/"; }; do
@@ -1662,42 +2035,67 @@ run_round() {
     done
   else
     start_target "$run" "$gamma" "$budget" "$case_name" "$rate" "$idle" "$online" "$residency_budget" || return 1
-    local deadline=$((SECONDS + TUNNEL_TIMEOUT)) target_status
-    until curl --noproxy '*' -sf -m 3 "http://127.0.0.1:$TUNNEL_PORT/health" >/dev/null &&
-          {
-            remote_command "$N2_HOST" curl --noproxy '*' -sf -m 3 "$n2_url/health" >/dev/null &&
-            remote_command "$N3_HOST" curl --noproxy '*' -sf -m 3 "$n3_url/health" >/dev/null &&
-            { [[ "$N4_DRAFTS" == 0 ]] || remote_command "$N4_HOST" curl --noproxy '*' -sf -m 3 "$N4_TARGET_URL/health" >/dev/null; }
-          }; do
-      if (( SECONDS >= deadline )); then
-        log "tunnel readiness failed; cleaning this round"
-        tail -n 60 "$N1_EXP_ROOT/logs/${run}.tunnel.log" || true
-        return 1
-      fi
-      if target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") && [[ "$target_status" != running ]]; then
-        log "target exited before readiness: $target_status"
-        return 1
-      fi
-      sleep 2
-    done
-    deadline=$((SECONDS + READY_TIMEOUT))
-    local health_payload worker_status
-    while :; do
-      health_payload=$(curl --noproxy '*' -sf -m 3 "http://127.0.0.1:$TUNNEL_PORT/health") || health_payload='{}'
-      worker_status=$("$LOCAL_PY" -c 'import json,sys; print(json.load(sys.stdin).get("status", "unknown"))' \
-        <<< "$health_payload") || worker_status=unknown
-      [[ "$worker_status" != ok ]] || break
-      if [[ "$worker_status" == failed || "$worker_status" == draining ]] || (( SECONDS >= deadline )); then
-        log "target worker failed readiness: $worker_status"
-        return 1
-      fi
-      sleep 2
-    done
+    if [[ "$case_name" == specedge-single-chain ]]; then
+      # The gRPC listener is bound only after the inference worker loads the model.
+      local deadline=$((SECONDS + READY_TIMEOUT)) target_status
+      until remote_command "$GPU_HOST" "$GPU_PY" "$GPU_REPO/scripts/zjh_ab/managed_job.py" \
+        owns-port "$TARGET_STATE" "$PORT"; do
+        target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") || return 1
+        if [[ "$target_status" != running ]] || (( SECONDS >= deadline )); then
+          log "SpecEdge target failed readiness: $target_status"
+          return 1
+        fi
+        sleep 2
+      done
+    else
+      local startup_timeout="$TUNNEL_TIMEOUT" target_status
+      local deadline=$((SECONDS + startup_timeout))
+      until curl --noproxy '*' -sf -m 3 "$health_url/health" >/dev/null &&
+            {
+              { (( ! NPU_CONTROLLER || ! N1_DRAFTS )) || remote_command "$N1_HOST" curl --noproxy '*' -sf -m 3 "$n1_url/health" >/dev/null; } &&
+              { (( NPU_CONTROLLER && ! N2_DRAFTS )) || remote_command "$N2_HOST" curl --noproxy '*' -sf -m 3 "$n2_url/health" >/dev/null; } &&
+              { (( NPU_CONTROLLER && ! N3_DRAFTS )) || remote_command "$N3_HOST" curl --noproxy '*' -sf -m 3 "$n3_url/health" >/dev/null; } &&
+              { (( ! N4_DRAFTS )) || remote_command "$N4_HOST" curl --noproxy '*' -sf -m 3 "$n4_url/health" >/dev/null; }
+            }; do
+        if (( SECONDS >= deadline )); then
+          log "target HTTP or tunnel readiness failed within ${startup_timeout}s"
+          if (( NPU_CONTROLLER )); then
+            for logfile in "$GPU_EXP_ROOT/logs/$run".*.reverse.log; do
+              [[ ! -f "$logfile" ]] || tail -n 30 "$logfile"
+            done
+          else
+            tail -n 60 "$N1_EXP_ROOT/logs/${run}.tunnel.log" || true
+          fi
+          return 1
+        fi
+        if target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") && [[ "$target_status" != running ]]; then
+          log "target exited before readiness: $target_status"
+          return 1
+        fi
+        sleep 2
+      done
+      deadline=$((SECONDS + READY_TIMEOUT))
+      local health_payload worker_status
+      while :; do
+        if ! health_payload=$(curl --noproxy '*' -sf -m 3 "$health_url/health"); then
+          worker_status=unknown
+        else
+          worker_status=$("$LOCAL_PY" -c 'import json,sys; print(json.load(sys.stdin).get("status", "unknown"))' \
+            <<< "$health_payload") || worker_status=unknown
+        fi
+        [[ "$worker_status" != ok ]] || break
+        if [[ "$worker_status" == failed || "$worker_status" == draining ]] || (( SECONDS >= deadline )); then
+          log "target worker failed readiness: $worker_status"
+          return 1
+        fi
+        sleep 2
+      done
+    fi
   fi
   ROUND_FAILURE_REASON=edge_launch_failed
   (( ! N2_DRAFTS )) || start_edge "$N2_HOST" "$N2_PY" "$N2_REPO" "$N2_EXP_ROOT" "$N2_DRAFT_MODEL" "$N2_DATA_PATH" "$n2_url" "$N2_ARRIVAL_SEED" "$N2_DRAFTS" "$N2_REQUESTS" "$run" "$N2_GAMMA" "$budget" "$case_name" "$N2_ARRIVAL_RATE" node2 || return 1
   (( ! N3_DRAFTS )) || start_edge "$N3_HOST" "$N3_PY" "$N3_REPO" "$N3_EXP_ROOT" "$N3_DRAFT_MODEL" "$N3_DATA_PATH" "$n3_url" "$N3_ARRIVAL_SEED" "$N3_DRAFTS" "$N3_REQUESTS" "$run" "$N3_GAMMA" "$budget" "$case_name" "$N3_ARRIVAL_RATE" node3 || return 1
-  (( ! N1_DRAFTS )) || start_edge local "$N1_PY" "$ROOT" "$N1_EXP_ROOT" "$N1_DRAFT_MODEL" "$N1_DATA_PATH" "$n1_url" "$N1_ARRIVAL_SEED" "$N1_DRAFTS" "$N1_REQUESTS" "$run" "$N1_GAMMA" "$budget" "$case_name" "$N1_ARRIVAL_RATE" node1 || return 1
+  (( ! N1_DRAFTS )) || start_edge "$N1_HOST" "$N1_PY" "$N1_REPO" "$N1_EXP_ROOT" "$N1_DRAFT_MODEL" "$N1_DATA_PATH" "$n1_url" "$N1_ARRIVAL_SEED" "$N1_DRAFTS" "$N1_REQUESTS" "$run" "$N1_GAMMA" "$budget" "$case_name" "$N1_ARRIVAL_RATE" node1 || return 1
   if [[ "$N4_DRAFTS" != 0 ]]; then
     EDGE_TARGET_MODEL="$N4_TARGET_MODEL" start_edge "$N4_HOST" "$N4_PY" "$N4_REPO" "$N4_EXP_ROOT" "$N4_DRAFT_MODEL" "$N4_DATA_PATH" "$n4_url" "$N4_ARRIVAL_SEED" "$N4_DRAFTS" "$N4_REQUESTS" "$run" "$N4_GAMMA" "$budget" "$case_name" "$N4_ARRIVAL_RATE" node4 || return 1
   fi
@@ -1706,10 +2104,9 @@ run_round() {
     local gate_status=0
     release_measurement "$run" || gate_status=$?
     if (( gate_status != 0 )); then
+      (( gate_status != 124 )) || ROUND_FAILURE_REASON=max_round_reached
       if (( ${WINDOW_MODE:-0} )); then
-        local reason=measurement_gate_failed
-        (( gate_status != 124 )) || reason=max_round_reached
-        printf '%s\n' "$reason" >"$REPORT_ROOT/$RUN_TAG/$run/round_failure"
+        printf '%s\n' "$ROUND_FAILURE_REASON" >"$REPORT_ROOT/$RUN_TAG/$run/round_failure"
       fi
       return 1
     fi
@@ -1765,7 +2162,9 @@ printf '%s\n' "$RUN_TAG" >"$RUNALL_STATE_ROOT/latest"
 trap runner_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-[[ -x "$N1_PY" ]] || { log "node1 Python missing: N1_PY=$N1_PY"; exit 1; }
+if (( N1_DRAFTS )); then
+  remote_command "$N1_HOST" test -x "$N1_PY" || { log "node1 Python missing: N1_PY=$N1_PY"; exit 1; }
+fi
 [[ -r "$ROOT/scripts/zjh_ab/params.env" ]] || { log 'missing local scripts/zjh_ab/params.env'; exit 1; }
 workload="$(cd "$STATE_DIR" && pwd)/workload"
 if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
@@ -1777,13 +2176,18 @@ if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
     workload="$FASTSD_WINDOW_WORKLOAD"
   else
     "$LOCAL_PY" "$ROOT/scripts/zjh_ab/final_workload.py" "$DATASET_ASSIGNMENT" "$DATASET" "$DATASET_SOURCE" "$workload" \
-      "$ARRIVAL_RATE" "$ARRIVAL_SEED" "${workload_counts[@]}"
+      "$ARRIVAL_RATE" "$ARRIVAL_SEED" "${workload_counts[@]}" --placement-json "$DATASET_PLACEMENT_JSON"
   fi
   WORKLOAD_MANIFEST="$workload/all/$DATASET.jsonl"
   N1_DATA_PATH="$workload/node1"
   N2_DATA_PATH="runtime/final/$RUN_TAG/node2"
   N3_DATA_PATH="runtime/final/$RUN_TAG/node3"
   N4_DATA_PATH="$N4_REPO/runtime/final/$RUN_TAG/node4"
+  if (( N1_DRAFTS )) && [[ "$N1_HOST" != local ]]; then
+    N1_DATA_PATH="$N1_REPO/runtime/final/$RUN_TAG/node1"
+    remote_command "$N1_HOST" mkdir -p "$N1_DATA_PATH"
+    retry rsync -az -e "$RSYNC_SSH" "$workload/node1/" "$N1_HOST:$N1_DATA_PATH/"
+  fi
   if (( N2_DRAFTS )); then
     remote_command "$N2_HOST" mkdir -p "$N2_REPO/$N2_DATA_PATH"
     retry rsync -az -e "$RSYNC_SSH" "$workload/node2/" "$N2_HOST:$N2_REPO/$N2_DATA_PATH/"
@@ -1792,7 +2196,9 @@ if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
     remote_command "$N3_HOST" mkdir -p "$N3_REPO/$N3_DATA_PATH"
     retry rsync -az -e "$RSYNC_SSH" "$workload/node3/" "$N3_HOST:$N3_REPO/$N3_DATA_PATH/"
   fi
-  if (( N4_DRAFTS )); then
+  if [[ "$N4_HOST" == local ]]; then
+    N4_DATA_PATH="$workload/node4"
+  elif (( N4_DRAFTS )); then
     remote_command "$N4_HOST" mkdir -p "$N4_DATA_PATH"
     retry rsync -az -e "$NPU_RSYNC_SSH" "$workload/node4/" "$N4_HOST:$N4_DATA_PATH/"
   fi
@@ -1812,13 +2218,20 @@ fi
 N1_DATA_PATH="$workload/node1"
 N2_DATA_PATH="runtime/humaneval/$RUN_TAG/node2"
 N3_DATA_PATH="runtime/humaneval/$RUN_TAG/node3"
+if (( N1_DRAFTS )) && [[ "$N1_HOST" != local ]]; then
+  N1_DATA_PATH="$N1_REPO/runtime/humaneval/$RUN_TAG/node1"
+  remote_command "$N1_HOST" mkdir -p "$N1_DATA_PATH"
+  retry rsync -az -e "$RSYNC_SSH" "$workload/node1/" "$N1_HOST:$N1_DATA_PATH/"
+fi
 remote_command "$N2_HOST" mkdir -p "$N2_REPO/$N2_DATA_PATH"
 remote_command "$N3_HOST" mkdir -p "$N3_REPO/$N3_DATA_PATH"
 retry rsync -az -e "$RSYNC_SSH" "$workload/node2/humaneval.jsonl" "$N2_HOST:$N2_REPO/$N2_DATA_PATH/"
 retry rsync -az -e "$RSYNC_SSH" "$workload/node3/humaneval.jsonl" "$N3_HOST:$N3_REPO/$N3_DATA_PATH/"
 ssh_n2 "test -x '$N2_PY' && test -f '$N2_REPO/$N2_DATA_PATH/humaneval.jsonl'" || { log "node2 SSH/Python/dataset preflight failed"; exit 1; }
 ssh_n3 "test -x '$N3_PY' && test -f '$N3_REPO/$N3_DATA_PATH/humaneval.jsonl'" || { log "node3 SSH/Python/dataset preflight failed"; exit 1; }
-if [[ "$N4_DRAFTS" != 0 ]]; then
+if [[ "$N4_HOST" == local ]]; then
+  N4_DATA_PATH="$workload/node4"
+elif [[ "$N4_DRAFTS" != 0 ]]; then
   N4_DATA_PATH="${N4_DATA_PATH:-runtime/humaneval/$RUN_TAG/node4}"
   [[ "$N4_DATA_PATH" == /* ]] || N4_DATA_PATH="$N4_REPO/$N4_DATA_PATH"
   remote_command "$N4_HOST" mkdir -p "$N4_DATA_PATH"
@@ -1842,8 +2255,9 @@ CURRENT_RUN="startup"
 cleanup_tunnels || { log "startup tunnel cleanup failed; refusing to start rounds"; exit 1; }
 remote_command "$GPU_HOST" test -x "$GPU_PY" || { log "target Python missing: $GPU_PY"; exit 1; }
 remote_command "$GPU_HOST" test -r "$GPU_REPO/scripts/zjh_ab/params.env"
-remote_command "$N2_HOST" test -r "$N2_REPO/scripts/zjh_ab/params.env"
-remote_command "$N3_HOST" test -r "$N3_REPO/scripts/zjh_ab/params.env"
+(( ! N1_DRAFTS )) || remote_command "$N1_HOST" test -r "$N1_REPO/scripts/zjh_ab/params.env"
+(( ! N2_DRAFTS )) || remote_command "$N2_HOST" test -r "$N2_REPO/scripts/zjh_ab/params.env"
+(( ! N3_DRAFTS )) || remote_command "$N3_HOST" test -r "$N3_REPO/scripts/zjh_ab/params.env"
 check_output_dirs || exit 1
 [[ "$SYNC_ONLY" == 1 ]] && { log "SYNC_ONLY=1; sync complete"; exit 0; }
 

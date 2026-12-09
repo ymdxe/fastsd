@@ -27,6 +27,21 @@ class BudgetExceeded(MemoryError):
         super().__init__(f"SpecEdge KV preallocation exceeds GPU budget (reserve={reserve_bytes}): {rows}")
 
 
+def plan_paged_budget(devices, *, batch_size, page_bytes, kv_budget_bytes, reserve_bytes):
+    """Check model placement and one page. Live KV grows after startup."""
+    if not devices or min(batch_size, page_bytes, kv_budget_bytes) <= 0 or reserve_bytes < 0:
+        raise ValueError("invalid SpecEdge paged KV dimensions or reserve")
+    ranks = len(devices)
+    physical_limit = ranks * min(device.free - device.model_est - reserve_bytes for device in devices)
+    effective = max(0, min(kv_budget_bytes, physical_limit)) // page_bytes * page_bytes
+    if effective < page_bytes:
+        raise MemoryError(f"SpecEdge needs room for one {page_bytes}-byte KV page after model and reserve. "
+                          f"Configured KV budget is {kv_budget_bytes} bytes and estimated device room is {physical_limit} bytes.")
+    return dict(batch_size=batch_size, requested_batch_size=batch_size, prealloc_clamped=False,
+                prealloc_kv_bytes=0, effective_kv_bytes=effective, page_bytes=page_bytes,
+                reserve_bytes=reserve_bytes, devices=[vars(device) for device in devices])
+
+
 def plan_budget(devices, *, instances, batch_size, max_len, max_n_beams, verifier_width,
                 reserve_bytes, element_size, allow_memory_clamp=False, resident_slots=None):
     if not all(value > 0 for value in (instances, batch_size, max_len, max_n_beams, verifier_width, element_size)) or reserve_bytes < 0:

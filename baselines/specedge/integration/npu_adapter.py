@@ -9,6 +9,7 @@ import torch
 import log
 import util
 from model.cache import KVCache
+from cpu_adapter import CPUCompatibleSpecEdgeEngine
 from specedge.engine.graph import BatchGraphEngine
 
 
@@ -20,6 +21,11 @@ def load_npu_runtime():
     if not runtime.is_available():
         raise RuntimeError("SpecEdge NPU target requires an available NPU")
     return runtime
+
+
+class EagerNpuDraftEngine(CPUCompatibleSpecEdgeEngine):
+    device_type = "npu"
+    adapter_name = "specedge_npu_eager"
 
 
 class EagerBatchEngine(BatchGraphEngine):

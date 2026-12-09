@@ -1196,6 +1196,8 @@ class TargetSchedulerRuntime:
         changes; raise :class:`ShutdownRequested` on the ``None`` sentinel.
     ``build_plan()``
         Build an admission plan from the current stable queue snapshot.
+    ``build_shutdown_plan()``
+        Optional admission policy for draining after ingress has closed.
     ``submit_plan(plan)``
         Atomically reserve the plan and hand it to the executor.
     ``apply_outcome(outcome)``
@@ -1226,11 +1228,13 @@ class TargetSchedulerRuntime:
         terminate_unrunnable: Optional[Callable[[], int]] = None,
         wake_event: Optional[threading.Event] = None,
         maintenance: Optional[Callable[[], None]] = None,
+        build_shutdown_plan: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.executor = executor
         self.queues = queues
         self._poll_ingress = poll_ingress
         self._build_plan = build_plan
+        self._build_shutdown_plan = build_shutdown_plan or build_plan
         self._submit_plan = submit_plan
         self._apply_outcome = apply_outcome
         self._refresh_prefetch = refresh_prefetch
@@ -1347,7 +1351,7 @@ class TargetSchedulerRuntime:
                 continue
 
             try:
-                plan = self._build_plan()
+                plan = self._build_shutdown_plan()
                 if plan is not None and plan.selected_work_ids:
                     self._submit_plan(plan)
                     self.metrics["shutdown_drained_plans"] += 1

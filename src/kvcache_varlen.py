@@ -33,7 +33,11 @@ from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from .util import norm_logits, sample
 from .cache_views import dynamic_cache_from_views, reusable_cache_buffers
-from .attention_backend import PACKED_BACKENDS, PackedAttentionWorkspace, PhaseTimer, require_attention_backend
+from .attention_backend import (
+    PACKED_BACKENDS, PAGED_BACKENDS, PackedAttentionWorkspace, PagedAttentionWorkspace,
+    PhaseTimer, require_attention_backend,
+)
+from .paged_kv import PagedBatch, PagedKVCache
 
 
 
@@ -142,6 +146,8 @@ def _varlen_generate(
     if not getattr(kv_manager, '_attention_backend_checked', False):
         require_attention_backend(backend, device=device, dtype=model.dtype)
         kv_manager._attention_backend_checked = True
+    paged = backend in PAGED_BACKENDS
+    paged_caches = []
     timer = getattr(kv_manager, 'diagnostic_timer', None) or PhaseTimer(False)
 
     # ---- 1. per-seq cached lengths & flattened input ----------------------
@@ -154,8 +160,15 @@ def _varlen_generate(
         # A missing cache means fresh prefill: the engine resets (pops) the
         # entry before admission, exactly like the padded path.
         cached_lens.append(0 if cache is None else int(cache.get_seq_length()))
-        old_caches.append(cache.to_legacy_cache() if cache is not None else None)
-        old_buffers.append(reusable_cache_buffers(cache))
+        if paged:
+            if cache is None:
+                cache = PagedKVCache(kv_manager.paged_pool)
+            if not isinstance(cache, PagedKVCache):
+                raise ValueError("paged attention requires device-resident KV pages")
+            paged_caches.append(cache)
+        else:
+            old_caches.append(cache.to_legacy_cache() if cache is not None else None)
+            old_buffers.append(reusable_cache_buffers(cache))
         flat_parts.append(res.to(device).reshape(-1))
     flat_ids = torch.cat(flat_parts, dim=0)  # (total,)
 
@@ -175,7 +188,16 @@ def _varlen_generate(
     n_kv_heads = model.config.num_key_value_heads // head_shards
     head_dim = getattr(model.model.layers[0].self_attn, "head_dim", model.config.hidden_size // model.config.num_attention_heads)
     workspace = None
-    if backend in PACKED_BACKENDS:
+    if paged:
+        kv_manager._paged_in_use = paged_caches
+        page_batch = PagedBatch(paged_caches, seq_ranges)
+        if kv_manager._attention_workspace is None:
+            workspaces = [PagedAttentionWorkspace(backend) for _ in tp_devices]
+            kv_manager._attention_workspace = workspaces if parallel else workspaces[0]
+        workspaces = kv_manager._attention_workspace if parallel else [kv_manager._attention_workspace]
+        for workspace, shard_device in zip(workspaces, tp_devices):
+            workspace.prepare(page_batch, shard_device)
+    elif backend in PACKED_BACKENDS:
         if kv_manager._attention_workspace is None:
             workspaces = [PackedAttentionWorkspace(backend) for _ in tp_devices]
             kv_manager._attention_workspace = workspaces if parallel else workspaces[0]
@@ -200,7 +222,7 @@ def _varlen_generate(
         masks.append(
             (torch.arange(length, device=device)[:, None] + cached_len
              >= torch.arange(cached_len + length, device=device)[None, :])
-             if backend not in PACKED_BACKENDS and cached_len and length > 1 else None
+             if backend not in (*PACKED_BACKENDS, *PAGED_BACKENDS) and cached_len and length > 1 else None
         )
 
     # Retain the very same full K/V used by attention for cache writeback.
@@ -217,6 +239,11 @@ def _varlen_generate(
               for shard_device in tp_devices] if parallel else [(cos, sin)]
     local_masks = [[model.transfer(mask, shard_device) if mask is not None else None
                     for mask in masks] for shard_device in tp_devices] if parallel else [masks]
+    run_mlp = getattr(kv_manager, 'compiled_mlp', None)
+    if run_mlp is None:
+        def run_mlp(mlp, states):
+            return mlp(states)
+
     for layer_idx, layer in enumerate(model.model.layers):
         normed = layer.input_layernorm(hidden_states)
         contributions = []
@@ -239,71 +266,77 @@ def _varlen_generate(
                 k.unsqueeze(0).transpose(1, 2), local_cos, local_sin,
             )
 
-            attn_out = local_normed.new_empty((flat_ids.numel(), n_heads * head_dim)) if workspace is None else None
-            new_kv_layer = []
-            buffer_layer = []
-            for i, (s, e, cached_len) in enumerate(seq_ranges):
-                seq_len = e - s
-                qi = q[:, :, s:e, :]
-                ki = k[:, :, s:e, :]
-                vi = v[s:e].unsqueeze(0).transpose(1, 2)
-                required = cached_len + seq_len
-                existing = old_buffers[i][cache_index] if old_buffers[i] is not None else None
-                if existing is not None and existing[0].shape[-2] >= required:
-                    k_buffer, v_buffer = existing
-                else:
-                    capacity = ((required + block_size - 1) // block_size) * block_size
-                    shape = (1, n_kv_heads, capacity, head_dim)
-                    k_buffer, v_buffer = ki.new_empty(shape), vi.new_empty(shape)
-                    if cached_len:
-                        k_old, v_old = old_caches[i][cache_index]
-                        k_buffer[:, :, :cached_len].copy_(k_old)
-                        v_buffer[:, :, :cached_len].copy_(v_old)
-                k_buffer[:, :, cached_len:required].copy_(ki)
-                v_buffer[:, :, cached_len:required].copy_(vi)
-                k_full, v_full = k_buffer[:, :, :required], v_buffer[:, :, :required]
-                buffer_layer.append((k_buffer, v_buffer))
-
-                # Use the native GQA path where supported; older PyTorch keeps
-                # the explicit expansion fallback. Stored KV always uses KV heads.
-                n_groups = n_heads // n_kv_heads
-
-                # Causal masking by *global* position: query global position
-                # (cached_len + i) may attend key global positions <= itself.
-                # ``is_causal`` uses local indices and is only correct for a
-                # fresh prefill; multi-query cached continuations need a mask.
-                # A single last-position query may attend the entire KV history.
-                if workspace is None:
-                    k_exp = k_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else k_full
-                    v_exp = v_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else v_full
-                    with timer.measure('attention', device=shard_device):
-                        o = F.scaled_dot_product_attention(
-                            qi, k_exp, v_exp, attn_mask=local_masks[rank][i],
-                            is_causal=cached_len == 0,
-                            scale=getattr(attn, "scaling", head_dim ** -0.5),
-                            **({"enable_gqa": True} if native_gqa and n_groups > 1 else {}),
-                        )
-                    kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
-                    attn_out[s:e] = o.transpose(1, 2).reshape(seq_len, -1)
-                new_kv_layer.append((k_full, v_full))
-
-            if workspace is not None:
-                fresh_kv = (k.squeeze(0).transpose(0, 1), v) if use_fresh_kv else None
-                attn_out = workspace.attend(q, new_kv_layer,
-                                           scale=getattr(attn, 'scaling', head_dim ** -0.5), timer=timer,
-                                           fresh_kv=fresh_kv)
+            if paged:
+                attn_out = workspace.attend(q, k, v, cache_index, timer=timer,
+                                            scale=getattr(attn, 'scaling', head_dim ** -0.5))
                 kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
+            else:
+                attn_out = local_normed.new_empty((flat_ids.numel(), n_heads * head_dim)) if workspace is None else None
+                new_kv_layer = []
+                buffer_layer = []
+                for i, (s, e, cached_len) in enumerate(seq_ranges):
+                    seq_len = e - s
+                    qi = q[:, :, s:e, :]
+                    ki = k[:, :, s:e, :]
+                    vi = v[s:e].unsqueeze(0).transpose(1, 2)
+                    required = cached_len + seq_len
+                    existing = old_buffers[i][cache_index] if old_buffers[i] is not None else None
+                    if existing is not None and existing[0].shape[-2] >= required:
+                        k_buffer, v_buffer = existing
+                    else:
+                        capacity = ((required + block_size - 1) // block_size) * block_size
+                        shape = (1, n_kv_heads, capacity, head_dim)
+                        k_buffer, v_buffer = ki.new_empty(shape), vi.new_empty(shape)
+                        if cached_len:
+                            k_old, v_old = old_caches[i][cache_index]
+                            k_buffer[:, :, :cached_len].copy_(k_old)
+                            v_buffer[:, :, :cached_len].copy_(v_old)
+                    k_buffer[:, :, cached_len:required].copy_(ki)
+                    v_buffer[:, :, cached_len:required].copy_(vi)
+                    k_full, v_full = k_buffer[:, :, :required], v_buffer[:, :, :required]
+                    buffer_layer.append((k_buffer, v_buffer))
+
+                    # Use the native GQA path where supported; older PyTorch keeps
+                    # the explicit expansion fallback. Stored KV always uses KV heads.
+                    n_groups = n_heads // n_kv_heads
+
+                    # Causal masking by *global* position: query global position
+                    # (cached_len + i) may attend key global positions <= itself.
+                    # ``is_causal`` uses local indices and is only correct for a
+                    # fresh prefill; multi-query cached continuations need a mask.
+                    # A single last-position query may attend the entire KV history.
+                    if workspace is None:
+                        k_exp = k_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else k_full
+                        v_exp = v_full.repeat_interleave(n_groups, dim=1) if n_groups > 1 and not native_gqa else v_full
+                        with timer.measure('attention', device=shard_device):
+                            o = F.scaled_dot_product_attention(
+                                qi, k_exp, v_exp, attn_mask=local_masks[rank][i],
+                                is_causal=cached_len == 0,
+                                scale=getattr(attn, "scaling", head_dim ** -0.5),
+                                **({"enable_gqa": True} if native_gqa and n_groups > 1 else {}),
+                            )
+                        kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
+                        attn_out[s:e] = o.transpose(1, 2).reshape(seq_len, -1)
+                    new_kv_layer.append((k_full, v_full))
+
+                if workspace is not None:
+                    fresh_kv = (k.squeeze(0).transpose(0, 1), v) if use_fresh_kv else None
+                    attn_out = workspace.attend(q, new_kv_layer,
+                                               scale=getattr(attn, 'scaling', head_dim ** -0.5), timer=timer,
+                                               fresh_kv=fresh_kv)
+                    kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
             contributions.append(attn.o_proj(attn_out))
-            new_kv_per_layer.append(new_kv_layer)
-            buffers_per_layer.append(buffer_layer)
+            if not paged:
+                new_kv_per_layer.append(new_kv_layer)
+                buffers_per_layer.append(buffer_layer)
         hidden_states = hidden_states + (model.reduce(contributions) if parallel else contributions[0])
         normed = layer.post_attention_layernorm(hidden_states)
         if parallel:
-            contributions = [shard.mlp(model.transfer(normed, shard_device))
+            contributions = [run_mlp(shard.mlp, model.transfer(normed, shard_device))
                              for shard, shard_device in zip(shards, tp_devices)]
             hidden_states = hidden_states + model.reduce(contributions)
         else:
-            hidden_states = hidden_states + layer.mlp(normed)
+            hidden_states = hidden_states + run_mlp(layer.mlp, normed)
 
     hidden_states = model.model.norm(hidden_states)
     # Normalize and retain probabilities in FP32 even when the model runs in
@@ -313,8 +346,13 @@ def _varlen_generate(
     boundary_only = is_prefill and kv_manager.bounded_probabilities
     head_input = hidden_states[[e - 1 for _, e, _ in seq_ranges]] if boundary_only else hidden_states
     logits = model.lm_head(head_input)
+    greedy_ar = boundary_only and not sample_next and getattr(kv_manager, 'greedy_ar', False)
     if return_results:
-        logits = logits[:, :vocab_size].float()
+        logits = logits[:, :vocab_size]
+        if greedy_ar:
+            next_tokens = logits.argmax(dim=-1)
+        else:
+            logits = logits.float()
     else:
         # Peer ranks participate in the LM head collective and retain KV only.
         del logits
@@ -325,12 +363,19 @@ def _varlen_generate(
         s, e, cached_len = seq_ranges[i]
         seq_len = e - s
 
-        new_legacy = [layer[i] for layer in new_kv_per_layer]
-        kv_manager._past_key_values[pid] = dynamic_cache_from_views(
-            new_legacy, buffers=[layer[i] for layer in buffers_per_layer],
-            devices=tp_devices if parallel else ())
+        if paged:
+            paged_caches[i].length = cached_len + seq_len
+            kv_manager._past_key_values[pid] = paged_caches[i]
+        else:
+            new_legacy = [layer[i] for layer in new_kv_per_layer]
+            kv_manager._past_key_values[pid] = dynamic_cache_from_views(
+                new_legacy, buffers=[layer[i] for layer in buffers_per_layer],
+                devices=tp_devices if parallel else ())
         if not return_results:
             # lm_head already ran on every rank, including its TP collective.
+            continue
+        if greedy_ar:
+            new_x.append(torch.cat([flat_parts[i], next_tokens[i:i + 1]], dim=0))
             continue
         logits_i = (logits[i:i + 1] if boundary_only else logits[s:e]).unsqueeze(0)  # (1, Lq, V)
         # norm_logits normalizes every row independently, including greedy.
@@ -359,6 +404,14 @@ def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
         return _varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                                 is_prefill, input_lens, sample_next, return_results)
     finally:
+        paged_caches = getattr(kv_manager, '_paged_in_use', ())
+        if paged_caches:
+            events = kv_manager.paged_pool.fence()
+            for cache in paged_caches:
+                cache.events = events
+                # Release extensions from a partially failed forward.
+                cache.crop(cache.length)
+            kv_manager._paged_in_use = ()
         workspace = getattr(kv_manager, '_attention_workspace', None)
         if isinstance(workspace, list):
             for shard in workspace:

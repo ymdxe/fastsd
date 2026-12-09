@@ -23,9 +23,24 @@ bash scripts/zjh_ab/runall_five.sh --plan \
   --batch-size 32 --kv-cache-budget 4GiB --arrival 1.6
 ```
 
-`runall_five.sh` 和 `runall_final_experiments.sh` 都支持 `--n1-gamma` 至 `--n4-gamma`。也可设置 `N1_GAMMA` 至 `N4_GAMMA`，或在 campaign JSON 中配置 `"node_gammas": {"node1": 4, "node2": 8, "node3": 16}`。未覆盖的节点使用该轮的默认 gamma。SpecEdge 支持 gamma 16，target 按每个请求携带的深度验证，可在同一批处理不同深度。
+`runall_five.sh` 和 `runall_final_experiments.sh` 都支持 `--gamma` 以及独立的 `--n1-gamma` 至 `--n4-gamma`。FastSD、标准 SD 和单链 SpecEdge 均支持 `4、6、8、12、16`。也可设置 `N1_GAMMA` 至 `N4_GAMMA`，或在 campaign JSON 中配置 `"node_gammas": {"node1": 4, "node2": 6, "node3": 12, "node4": 16}`。没有节点覆盖时，默认深度为 8，`main` 阶段沿用 CPU profile 的默认值。Target 使用活跃 worker 的最大深度配置 verifier，按每个请求的实际深度验证。
 
-自动 token budget 为 `max(16, batch_size × (最大启用节点 gamma + 1))`，加一为每个验证窗口预留一个 bridge token。用 `--token-budget` 或 campaign 的 `token_budget` 可覆写。Campaign 将节点深度写入运行配置和 CSV。`five`、`fastsd_abba` 和 `standard_sd_only` 默认把 `--arrival` 解释为每节点速率，可通过 `--arrival-scope total` 分摊总速率。最终实验使用单一全局到达序列。
+在 campaign JSON 顶层添加 `gamma_policy` 可分配不同的 worker 深度。两个启动脚本也接受 `--gamma-policy`，其值为下例中 `gamma_policy` 对应的 JSON 对象。
+
+```json
+{
+  "gamma_policy": {
+    "mode": "node_worker",
+    "default": 6,
+    "nodes": {"node1": 6, "node2": 6, "node3": 8, "node4": 4},
+    "workers": {"node3": {"0-35": 8, "36-71": 6}}
+  }
+}
+```
+
+worker ID 从每个节点的 `0` 开始，区间包含两个端点。优先级为 worker、节点、默认值。当前轮未启动的 worker 不计入 target gamma，长度分桶留到第二阶段。显式指定 worker 策略时，token budget 须至少容纳最大活跃 gamma 加一个 bridge token，默认仍为 `4096`。每轮 summary 记录策略、节点和 worker 映射、分桶映射以及活跃 worker 的配置直方图。`csv/worker_gammas.csv` 记录测量开始前各 worker 上报的深度，`requests.csv` 的 `worker_gamma` 记录已上报请求所用的 worker 配置。AR 的实测 draft 深度为空。
+
+实验脚本的 token budget 固定默认 `4096`，可用 `--token-budget` 或 campaign 的 `token_budget` 覆盖。`--batch-size` 独立控制最大批大小。Campaign 将各节点的 gamma、target gamma 和 token budget 写入运行配置。`five`、`fastsd_abba` 和 `standard_sd_only` 默认把 `--arrival` 解释为每节点速率，可通过 `--arrival-scope total` 分摊总速率。最终实验使用单一全局到达序列。
 
 全量模式下，每个 draft 运行一遍完整数据集，每轮请求数为数据集样本数乘以 draft 数。各节点共享本地的完整 JSONL。最终实验为每个 draft 下发独立的到达计划，逐请求 CSV 保留原始样本 ID 和对应的 draft。`smoke` 阶段使用短负载。历史分片负载可用 `runall_five.sh --dataset-assignment shard` 或 campaign 配置的 `"dataset_assignment": "shard"` 运行。`four_methods` 使用下文的固定窗口负载。
 
@@ -86,7 +101,7 @@ bash "$runner" report --output "$output"
 
 `draft_splits` 中的四个位置对应 node1 至 node4。样例将 256 drafts 留为 `null`，因为当前仓库没有经本次验证的 256 部署拓扑。配置有效的 256 split 之后才可执行校准。跳过的实验单元带原因写入 `skipped.csv`。到达率扫描使用 `offered_rates_rps` 指定的序列。用吞吐是否进入平台及排队指标确认是否覆盖饱和区。KV 预算由 `kv_budget_mib` 指定，当前样例的两个档均为 3200 MiB。做压力对照时分别配置两个档的预算。启动日志和 CSV 记录实际策略，使用 `kv_offload_observed`、D2H 字节和显存数据确认压力是否形成。建立可行性后可在 `no_offload` 配置中启用高压力条件。
 
-`no_robin` 使用 FastSD planner 的 FIFO 选择，保留 pipeline、proactive drafting、KV 策略和批处理。`lru` 使用 LRU eviction 和按需恢复。`lru_prefetch` 保留 H1 预取，与 Full FastSD 的对比可以观察 victim policy 的差异。`no_offload` 将 KV residency budget 设为 0。标准 SD 使用 `sd-cpu`。每轮独立启动和预热，工作负载、请求预算和测量边界由同一配置产生。
+`no_robin` 使用 FastSD planner 的 FIFO 选择，保留 pipeline、proactive drafting、KV 策略和批处理。`lru` 使用 LRU eviction 和按需恢复。`lru_prefetch` 保留 H1 预取，与 Full FastSD 的对比可以观察 victim policy 的差异。`no_offload` 将 KV residency budget 设为 0。标准 SD 使用 `sd-cpu`，启动独立的 `standard_sd` planner。它按 worker 入队顺序选任务，遵守 batch size 和实际 forward token 预算，支持分块 prefill 并对可容纳的 verify proposal 做整段验证。超过整批 token 预算的 proposal 分批推进。`scheduler_metrics.json` 的 `scheduler` 字段记录为 `standard_sd`。每轮独立启动和预热，工作负载、请求预算和测量边界由同一配置产生。
 
 ## HumanEval 四方法固定时刻采样
 
@@ -95,13 +110,30 @@ bash "$runner" report --output "$output"
 ```bash
 bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
   --config /path/to/fastsd-final.json --output runtime/humaneval-window \
-  --workload M4 --duration-s 1500 --snapshot-lookback-s 30 \
-  --warmup-s 60 --max-round-s 1800
+  --workload M4 --duration-s 2400 --snapshot-lookback-s 600 \
+  --warmup-s 60 --max-round-s 3600
 ```
 
-在 `workloads.M4.launcher_env` 或运行环境中设置实际节点、设备和 910B3 的 `TARGET_BACKEND=npu`。各 worker 就绪后以共同 gate 为 `t0`。每轮在 `t0+duration_s` 采样一次，取该时刻之前 `snapshot_lookback_s` 秒内边缘收到或提交的输出 token。吞吐以该区间内的 token 数除以区间秒数，包含尚未结束的请求。TTFT 在每个请求首次产生输出时观测，从计划到达时刻起算。TPOT 以相邻两次输出的时间差除以当前批新增 token 数，并按 token 数加权统计。首批输出进入吞吐和 TTFT 统计，后续每批输出还提供 TPOT 样本。`output_gap_p95_ms` 表示未除以 token 数的批间等待。E2E 使用 `t0+warmup_s <= completion < t0+duration_s` 内的成功请求。
+在 `workloads.M4.launcher_env` 或运行环境中设置实际节点、设备和 910B3 的 `TARGET_BACKEND=npu`。各 worker 就绪后以共同 gate 为 `t0`。每轮记录两套时延和输出吞吐，时延字段包含平均值及 P50/P90/P95/P99。
 
-采样点一到即进入收尾，停止 edge 和 target，收集已落盘的数据。四方法的 `grace_s` 固定为 `0`，收尾时仍未完成的在途请求记为 `cancelled`。单轮上限从 launcher 开始计时，预留 60 秒给停止和收集。如果提前触及上限，`snapshot_reached=false`，快照吞吐、goodput 和 token 时延留空。到达采样点但没有输出时，吞吐和 goodput 为 `0`，缺少样本的时延留空。每个 worker 增量保存 `tokens-*.csv`，收集时合并为 `csv/token_events.csv`。逐请求状态保存在 `csv/requests.csv`。每轮生成 `window_summary.json` 和 `window_summary.csv`，四行趋势写入 `four_methods/window_trend.csv`。
+- `completion_*` 取 `t0+warmup_s` 至记录的测量截止时刻之间完成的成功请求，包含起点。TTFT、TPOT、E2E 从这批请求的逐请求记录计算。吞吐为这些请求的输出 token 总数除以该段测量时长，正常轮默认分母为 2340 秒。
+- `snapshot_*` 默认取 `t0` 后 `[1800, 2400)` 秒。吞吐为该段收到或提交的输出 token 数除以 600 秒，包含在途请求的输出。TTFT 按首个输出事件的时间筛选，从 worker 开始处理该请求算起。TPOT 取该段输出批次与上批的时间差除以当前批新增 token 数，并按 token 数加权。E2E 只使用该段内完成的成功请求，从计划到达算到完成。`output_gap_p95_ms` 表示批间等待。
+
+### TTFT 统计口径
+
+| 字段 | 起点与终点 | 统计样本 |
+|---|---|---|
+| `ttft_ms`、`service_ttft_ms` | worker 取到任务、开始处理，到第一个输出 token 在 edge 可见 | 逐请求，每个请求至多一个样本 |
+| `completion_ttft_*` | 同上 | 测量窗口内成功完成且有首 token 的请求 |
+| `snapshot_ttft_*` | 同上 | 首 token 落在回看区间的请求，包括截断时还在进行的请求 |
+| `arrival_ttft_ms`、旧版 edge 汇总的 `scheduled_ttft_ms` | 计划到达，到 edge 首个输出 | 排队诊断，包含 `arrival_lag_ms` |
+| `decode_ttft_ms` | edge 收到 prefill 完成，到首个输出 | 推测解码细分诊断 |
+
+FastSD、标准 SD 和消融轮次在 draft worker 开始初始化会话和准备输入前计时。首个输出以 edge 提交 target 验证结果的时刻为准。SpecEdge 在客户端开始构造本次请求前计时，以第一个经验证并写入输出前缀的 token 为准。自研 AR 在 edge 构造 prompt 前计时，读取 `/generate/stream` 的首个 token 事件。MindIE 的完成请求 TTFT 使用客户端开始处理到首个可见 SSE 输出，vLLM AR 适配器使用 OpenAI 流中携带首个输出 token ID 的事件。worker 起点排除等待到达和等待空闲 worker 的时间，包含处理开始后的网络、target 排队、prefill 和首轮生成。缺少首 token 观测时 TTFT 留空。target 内部的首 token 计时用于服务端诊断。
+
+固定窗口的 E2E 从计划到达计至完成。两套 TTFT 和 E2E 使用各自的样本条件，快照中的两个分位数可能来自不同的请求。新记录通过 `ttft_basis=worker_processing_start` 标记。基于旧 TTFT 的 SLO 锁需在新的报告目录重新校准。
+
+采样点一到即进入收尾，停止 edge 和 target，收集已落盘的数据。四方法的 `grace_s` 固定为 `0`，收尾时仍在途的请求记为 `cancelled`。单轮上限默认 3600 秒，从 launcher 开始计时，预留 60 秒用于停止和收集。提前触及上限时，`snapshot_reached=false`，快照指标留空。到达采样点但没有输出时，吞吐和 goodput 为 `0`，缺少样本的时延留空。`csv/token_events.csv` 的 `snapshot_included` 标记快照 token 样本。`csv/requests.csv` 的 `window_included` 和 `snapshot_e2e_included` 标记两组请求样本。每轮生成 `window_summary.json` 和 `window_summary.csv`，两组趋势写入 `four_methods/window_trend.csv`。快照模式下，无前缀的吞吐及三项时延列对应快照组。
 
 四方法快照的 `throughput_tok_s`、`goodput_s` 和 `goodput_tok_s` 均为 `n_snapshot_tokens / snapshot_lookback_s`，单位是 token/s。AR 在 edge 收到每个输出 token 时记录。推测解码记录验证通过并提交的 draft token，以及 target 采样后提交的 token，输出边界由 EOS 和生成长度决定。请求在快照时仍在途或随后被取消，已提交的输出照常计入。`n_ok` 等请求计数用于 E2E 样本核对。
 
@@ -110,6 +142,146 @@ bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
 `gpu_energy_j` 和 `gpu_avg_power_w` 对 token 快照的同一回看区间积分，取 target 参与运行的全部加速卡。在 910B3 上读 `npu-smi` 功耗，原始读数写入 `csv/gpu_samples.csv`。`throughput_tok_per_j` 和 `goodput_tok_per_j` 分别用各自计入的 token 数除以这段能耗。四方法当前用同一批已提交的输出 token，两个值相等。任一参与卡的功耗样本覆盖不足时，功耗汇总与 token/J 留空。两列 token/J、平均功耗、能耗和 I/O 阻塞时间都进入四方法趋势表。
 
 `--arrival` 控制四轮共用的全局到达速率。固定时刻采样结束后，尚未到达或开始的计划请求在报告中记为 `missing`。报告保留 `last_scheduled_arrival_s` 供核对。
+
+### 在同一轮按节点和 worker 混合数据集
+
+`--dataset-placement` 读取 JSON 配置。优先级为 `workers` → `nodes` → `default` → workload 配置的 `dataset`。`workers` 的 ID 在节点内从 0 开始，支持 `"0-3"` 形式的闭区间。配置中的 `sources` 可按数据集覆写 JSONL 路径，相对路径以仓库根目录为基准。每个 worker 按源文件顺序读完自己分到的完整数据集。四个方法共用同一份到达和归属清单。逐请求和 token CSV 均包含 `dataset`，轮次汇总记录实际 worker 分配和源文件哈希。未配置 placement 时沿用原有的单数据集。混合配置使用 final 的静态副本模式，中央队列使用独立的全局任务池。
+
+下面的配置将 MT-Bench 分配给 `node4` 的 worker 0–3，将 GSM8K 分配给该节点其余 worker。CPU 节点分配到 HumanEval 或 MGSM。数据集的指定由配置决定。模型对、生成上限和其他实验参数仍由所选 workload 决定。MT-Bench 需要 target tokenizer 的 chat template，SpecEdge 的 context 上限需容纳混合输入中最长的 prompt。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --config configs/evaluation/fastsd_final.example.json \
+  --output runtime/mixed-datasets --workload M1 --draft-split 18,18,72,20 \
+  --n4-draft-devices 1,2 \
+  --dataset-placement configs/evaluation/dataset_placement.example.json --plan
+```
+
+执行时移除 `--plan`。直接调用 `runall_five.sh --suite final` 时也可传入 `--dataset-placement`。
+
+最终实验的 `ar` 使用自研 target。每个 forward 后释放已完成请求的 KV，并从等待队列补位。每轮先给在跑的 decode 请求各分一个 token，再用剩余 token 和 KV 预算执行分块 prefill。支持 varlen 的模型把两类请求放进同一次 forward。`--ar-prefill-chunk-tokens` 控制单请求每轮最多处理的 prompt tokens，默认 128。`--batch-size` 限制在跑的请求数，`--token-budget` 限制每轮 query tokens。正 KV 预算使用按需 LRU，兼容的后端也可以使用分页 KV。
+
+AR 沿用自研 target 的 greedy 采样。`window_summary.csv` 记录多请求 forward、混合 prefill/decode forward 和各阶段 query token 数。快照吞吐按边缘收到的输出 token 计算。标准 SD 使用实验框架的按预算 LRU。
+
+SpecEdge edge 就绪失败时，轮目录的 `measurement_gate.log` 记录 `node`、`edge_status`、ready/expected 和缺失 worker ID。对应的 `raw/node*/edge.log` 可查单个 client 的退出码与启动异常。
+
+SpecEdge 复用固定版本的官方 gRPC 验证器和 draft 树结构，四方法入口配置为单链，beam 和分支宽度均为 1，并关闭 proactive drafting。target 启动时 KV 分配为零，按实际输入分配 KV 页，超出预算时按 LRU 将有效前缀移到 CPU。`--specedge-kv-block-tokens` 控制每页 token 数，默认 16。注意力沿用官方 SDPA，每层将该批的有效 KV 前缀拷入临时张量。RPC 传输实际提案，target 按当前批次的最大实际提案宽度填充。`specedge_batches.csv` 分别记录 prefill 和 verify forward、执行张量 token 数与有效 token 数，以及 KV 占用。
+
+M4 的 DeepSeek-Coder-6.7B-Instruct 和 1.3B-Instruct 均声明 `model_type=llama`，共用官方 SpecEdge Llama forward。两端的配置沿用 `max_position_embeddings=16384`、`rope_theta=100000` 和线性 RoPE 倍率 `4.0`。HumanEval 直接编码原始代码 prompt，使用 tokenizer 默认的特殊 token 处理，EOS 为 `<|EOT|>`（32021），生成上限为 400 token。`--specedge-max-context` 默认 2048，至少应覆盖最长 prompt 的 token 数、最大活跃 gamma 和生成上限之和。
+
+FastSD 和标准 SD 可用 `--target-attention-backend npu_fused_paged` 启用共享的分页 KV 执行层，或在模型的 `launcher_env` 设置 `TARGET_ATTENTION_BACKEND=npu_fused_paged`。Ascend 每页 128 token，TP 各 shard 共享逻辑页号，显存预算按分配页数计算，H2D/D2H 只搬运有效前缀。FastSD 的预取使用 H1，标准 SD 继续用自己的批规划和按需 LRU。启动检查覆盖跨页续写和因果掩码。CUDA 单卡可选 `flash_attn_paged`，CUDA 多进程 TP 使用现有 varlen 后端。
+
+`--target-compile torchair` 可在 Ascend 编译 decoder MLP，CUDA 单卡可用 `inductor`。默认 `eager`。编译范围是 MLP，调度、分页 metadata、attention 和 collective 在 eager 路径执行。结果记录实际执行后端、编译配置和页池统计。分页和 TorchAir 仍需 910B3 实机验证。
+
+SpecEdge 的实验节点需要同一个固定的 `baselines/specedge/official` 子模块版本 `1edcaf02ffc41a7b57726450c5357ed216a3b9bc`。运行时使用各节点现有的 Torch、Transformers 和设备插件，gRPC 生成文件要求 `grpcio>=1.70` 和 `protobuf>=5.29`。目标进程可用 `--specedge-python` 指定独立解释器或环境脚本。SpecEdge 的 KV 传输 CSV 按 TP 两端的实际已提交前缀字节数记录 H2D/D2H。显存汇总单独记录生效的页预算、已分配页的峰值和启动时的预分配量。
+
+FastSD、AR、标准 SD 和 SpecEdge 识别到 EOS 后直接释放该会话的 KV。达到生成上限时，AR 由 target 释放，推测方法由 edge 在保存完成记录后请求释放。数据集停止标记等由 edge 判定的结束条件走同一条释放路径。
+
+## Robin 锁批与 KV 预算对照实验
+
+两轮共用一份 HumanEval 到达计划、同一个 seed、相同的 draft 配置和 KV 预算。每轮运行一次，在 25 分钟处取最近 300 秒的 token 快照。
+
+| 方法 | 下一批如何选 | KV 如何回收 |
+|---|---|---|
+| `fastsd` | Prefill 和 Verify 独立组批。Robin 从 KV 就绪的 Verify 请求中按 `batch_size` 和 token budget 补位。H1 优先预测已排队的 Verify 请求，再用空余名额预测已有 KV 的会话 | 按预算缺口回收，按 `(draft_total_time + transport_rtt) - idle_time` 从高到低选 victim |
+| `fastsd_frozen_batch` | Robin 选出预测批，开算时按原成员和顺序执行。失效成员移除，整批失效时重新选批 | 同上 |
+| `fastsd_kv_budget` | Robin 按开算时的 ready 队列组批。H1 根据已提交的请求预测下一批 | 同上 |
+
+默认 `fastsd` 的会话预测适用于单进程 H1 路径，含 Ascend TP。预测名额上限为 `batch_size`，按最近一轮的 draft 和传输耗时估计新 proposal 到达时间。会话额外预取使用现有 KV 预算内的剩余空间。实际组批需要空间时，优先回收本批用不到的预取副本。可在 `target_events.csv` 中通过 `session_lookahead_prediction` 和 `session_lookahead_prefetch` 查看预测及实际提交。
+
+默认 `fastsd` 的 Prefill 和 Verify 各自使用完整的 `batch_size` 和 token budget。两个阶段都能执行时交替提交，每次 forward 只执行一个阶段。Prefill 沿用原有分块和按需恢复。Verify 接纳显存常驻 KV、版本匹配且 H2D 已完成的 KV。冷 KV 请求留在 Verify 队列中，预取完成后唤醒调度器。没有就绪的 Verify KV 且预取无法提交时，空闲 target 用单请求按需恢复来继续推进。`plan_built` 记录 `planned_task_type`、`device_ready_only` 与 `cpu_kv_deferred`，target 调度指标记录空闲恢复批次数 `device_ready_idle_demand_plans`。
+
+启用 KV residency 后，target 在 forward 前按即将使用的空间回收 KV。整批 H1 预取同时估算预测批和在途批的空间，包括 KV 增长。默认 `fastsd` 只将 Verify 纳入 H1 预测批，在途 Prefill 的 KV 需求仍计入预算。出现缺口时，保护两批使用的 KV，按各自的 victim 策略腾出所需空间，再提交整批预取。若来源不可用、空间不足或提交失败，`prefetch_budget_check` 记录原因，forward 时按需恢复。EOS 后在会话的执行保留解除时直接丢弃 KV。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --method fastsd_frozen_batch --method fastsd_kv_budget \
+  --kv-budget-mb 4096 --duration-s 1500 --snapshot-lookback-s 300 \
+  --output runtime/fastsd-policy-compare
+```
+
+加 `--plan` 可预览两轮配置。`four_methods/window_trend.csv` 汇总快照指标和 KV 统计。`csv/transfers.csv` 保留逐次搬运，`csv/target_events.csv` 可按 `prediction_id` 核对锁批，按 `reason` 核对预算卸载和 EOS 释放。KV 搬运量和卸载次数按 warmup 结束至截止时刻统计，峰值 KV 来自全轮 target 统计。
+
+### FastSD 的 LRU 卸载对照
+
+`fastsd_kv_budget_lru` 和 `fastsd_kv_budget` 共用 Robin、H1 预取和按缺口回收。两轮只切换待卸载 KV 的排序，分别使用 LRU 和重计算成本减空闲时间。`four_methods/window_trend.csv` 的 `target_kv_reclaim_policy` 和 `target_kv_victim_policy` 记录 target 实际使用的策略。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --method fastsd_kv_budget --method fastsd_kv_budget_lru \
+  --kv-budget-mb 4096 --duration-s 1500 --snapshot-lookback-s 300 \
+  --output runtime/fastsd-kv-lru-compare
+```
+
+## FastSD 批后卸载对照实验
+
+`fastsd_prefetch_driven` 使用现有 FastSD 的 draft 协议。target 执行当前批时用原 FastSD 的 Robin 和优先级规则预测、锁定下一批，对其中来源稳定的 CPU KV 提交 H1 预取。执行时沿用锁定的成员和顺序，跳过因后续队列变化而重新选批的步骤。已取消或状态失效的 slices 会被移除，仍有效的 slices 按原顺序执行。首批或预测批全部失效时走普通 FastSD 选批。已提交的预取在该批第一阶段前等待完成。受预算限制、来源仍被当前批使用或预取失败的行在各自阶段按需恢复。每个 forward 在 KV 回滚和版本更新后提交整批 D2H，搬运事件完成后释放设备副本。运行需要正 KV 预算和正 H1 预取预算。
+
+下面两轮使用同一份 HumanEval 到达计划、相同 seed 和采样区间。先加 `--plan` 可检查两轮配置。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --method fastsd --method fastsd_prefetch_driven \
+  --duration-s 1500 --snapshot-lookback-s 300 \
+  --output runtime/fastsd-prefetch-driven-compare
+```
+
+`csv/target_events.csv` 可用 `prediction_id` 将预测批关联到实际发出的批。`window_summary.csv` 记录测量窗口内的预测数、执行数、批后卸载数和从发压开始累计的预取等待时间。两轮的快照吞吐、延迟、能耗和 I/O 阻塞继续写入 `four_methods/window_trend.csv`。
+
+## Draft 中心队列对照
+
+`fastsd_central_queue` 在 target HTTP 进程维护全局队列，沿用 FastSD 的 Robin 和 KV 策略。各节点持有完整数据集，空闲 draft 通过现有 HTTP 通道依次领取已到达的请求，每次领取一条。领取结果先落盘，网络重试时复用同一分配。达到采样截止点后停止派发。
+
+与 `fastsd` 静态组配对时，两轮使用相同的请求 ID、样本顺序和全局到达时间。128 个 drafts 的计划请求总量为 20,992。动态组按实际空闲情况分配，各 draft 完成的数量可以不同。请求 ID 保留静态组的原始副本标识，实际执行者见 CSV 的 `node` 和 `proc_id`。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --method fastsd --method fastsd_central_queue \
+  --duration-s 1500 --snapshot-lookback-s 300
+```
+
+`csv/draft_claims.csv` 记录请求领取时间和领取者，`csv/draft_dispatch.csv` 汇总各 draft 的领取、开始和完成数。`csv/requests.csv` 保留未领取请求，其执行者字段为空。快照指标沿用现有的 token 口径，写入 `four_methods/window_trend.csv`。
+
+## 在 910B3 上运行控制器和 Draft
+
+从 `zhangh@219.216.64.157` 的 `/home/zhangh/workspace/code` 启动。脚本发现仓库根目录下可执行的 `run_npu_python.sh` 后自动选用 NPU 控制器。也可显式设 `RUNALL_CONTROLLER=npu`，或给 `runall_five.sh` 传 `--controller-node npu`。本机启动 target 和 node4 worker。控制器向活跃的 CPU 节点发起 SSH，反向转发各节点的 `127.0.0.1:40004` 到本机 target 的 `127.0.0.1:40003`。SSH 配置需要支持免密登录和远程端口转发。各节点原有的 `scripts/zjh_ab/params.env` 在同步时予以保留。
+
+| Edge 节点 | 默认 SSH 地址 | 仓库 | Python |
+|---|---|---|---|
+| node1 | `zhangh@202.199.13.149` | `/home/zhangh/workspace/new_new_fastsd` | `/home/zhangh/venvs/fastsd_cpu/bin/python` |
+| node2 | `zhangh@node2.sanzo.top` | `/home/hdd/zhangh/workspace/new_new_fastsd` | `/home/hdd/zhangh/envs/new_fastsd/bin/python` |
+| node3 | `zhangh@10.66.0.2` | `/home/zhangh/workspace/new_new_fastsd` | `/home/zhangh/envs/fastsd_cpu/bin/python` |
+| node4 | 本机 | `/home/zhangh/workspace/code` | `/home/zhangh/workspace/code/run_npu_python.sh` |
+
+下例保留 128 个 worker。物理卡 `0` 给 target，卡 `1`–`7` 给 node4 的 70 个 draft 进程，每卡 10 个。`--draft-split 12,12,20,84` 会在这 7 张卡上每卡放 12 个。进程按本地逻辑设备号轮转分配，各自载入一份 draft 模型。每卡可用的实例数取决于模型权重、上下文长度和显存。target 使用多卡时，从 draft 列表移除分给 target 的卡。
+
+```bash
+cd /home/zhangh/workspace/code
+RUNALL_CONTROLLER=npu TARGET_TP_GPUS=0 TARGET_TP_SIZE=1 \
+  bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --draft-split 18,18,22,70 --n4-draft-devices 1,2,3,4,5,6,7 \
+  --duration-s 1500 --snapshot-lookback-s 300 --plan
+```
+
+`--plan` 输出配置，去掉后开始实验。`ar` 在相同分布下运行请求客户端。token/J 使用 target 卡能耗。通过 `N1_HOST`、`N2_HOST`、`N3_HOST` 可覆盖默认 SSH 地址，包括直接使用 `~/.ssh/config` 定义的别名。
+
+同一台 910B3 主机可同时运行 CPU 和 NPU draft。用 `--n4-draft-layout` 指定各设备的 worker 数量，合计等于 `--draft-split` 的第四项。设备按参数顺序分配连续的 node4 worker ID，数据集和 gamma 都可用这些 ID 指定。以下配置一共启动 126 个 worker，node4 的 `0–39` 在 CPU，`40–47` 在物理卡 5，`48–56` 在卡 6，`57–65` 在卡 7。
+
+```bash
+RUNALL_CONTROLLER=npu TARGET_TP_GPUS=0,1 TARGET_TP_SIZE=2 \
+  bash scripts/zjh_ab/run_four_methods.sh \
+  --draft-split 10,10,40,66 --n4-draft-layout cpu=40,5=8,6=9,7=9 --plan
+```
+
+M2 的 NPU 配置默认使用物理卡 `0,1` 做 TP2。以下四方法预览把剩余六张卡分给 node4，每张卡 10 个 draft。
+
+```bash
+RUNALL_CONTROLLER=npu WORKLOAD=M2 bash scripts/zjh_ab/run_four_methods.sh \
+  --draft-split 18,18,32,60 --n4-draft-devices 2,3,4,5,6,7 \
+  --n1-gamma 4 --n2-gamma 6 --n3-gamma 12 --n4-gamma 16 \
+  --batch-size 32 --token-budget 4096 \
+  --duration-s 1500 --snapshot-lookback-s 300 --plan
+```
 
 ## MindIE 对照组（910B / 910B3）
 

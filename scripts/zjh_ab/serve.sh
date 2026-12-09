@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # serve.sh — run the cloud target on node2. Foreground; Ctrl-C stops it.
 #
-#   ./serve.sh sd-cpu                  # FCFS, no speculation, no prefetch
+#   ./serve.sh sd-cpu                   # Standard speculative decoding with batch admission
 #   ./serve.sh fastsd                  # FastSD default configuration
 #   KV_RESIDENCY_BUDGET_MB=256 RUN_NAME=pressure-fastsd ./serve.sh fastsd
 #
@@ -61,6 +61,10 @@ mkdir -p "$EXP_DIR"
 POWER_MONITOR_PID=""
 HOST_SAMPLE_PID=""
 stop_power_monitor() {
+  if [[ -n "${VLLM_METRICS_PID:-}" ]]; then
+    kill "$VLLM_METRICS_PID" 2>/dev/null || true
+    wait "$VLLM_METRICS_PID" 2>/dev/null || true
+  fi
   if [[ -n "$HOST_SAMPLE_PID" ]]; then
     kill "$HOST_SAMPLE_PID" 2>/dev/null || true
     wait "$HOST_SAMPLE_PID" 2>/dev/null || true
@@ -109,7 +113,39 @@ case "${TARGET_BACKEND:-cuda}" in
   *) echo "unknown TARGET_BACKEND: $TARGET_BACKEND" >&2; exit 2 ;;
 esac
 
+if [[ "$CASE" == vllm-ar ]]; then
+  vllm_python="${VLLM_PYTHON:-$NODE2_PY}"
+  kv_per_rank=$(( ${KV_RESIDENCY_BUDGET_MB:-0} * 1024 * 1024 / TARGET_TP_SIZE ))
+  vllm_args=(--host "$CLOUD_SERVICE_HOST" --port "$CLOUD_SERVICE_PORT"
+             --model "$TARGET_MODEL_NODE2" --served-model-name fastsd-ar
+             --tensor-parallel-size "$TARGET_TP_SIZE" --dtype "${TARGET_DTYPE:-bfloat16}"
+             --max-num-seqs "$BATCH_SIZE" --max-num-batched-tokens "$TOKEN_BUDGET"
+             --max-model-len "${VLLM_MAX_MODEL_LEN:-4096}"
+             --generation-config vllm --seed "$SEED" --trust-remote-code)
+  (( ! kv_per_rank )) || vllm_args+=(--kv-cache-memory-bytes "$kv_per_rank")
+  if [[ -n "${VLLM_KV_OFFLOADING_SIZE_GIB:-}" ]]; then
+    vllm_args+=(--kv-offloading-size "$VLLM_KV_OFFLOADING_SIZE_GIB")
+  fi
+  start_power_monitor
+  "$NODE2_PY" -m src.vllm_ar "$EXP_DIR" "$$" "http://$CLOUD_SERVICE_HOST:$CLOUD_SERVICE_PORT" \
+    "${TARGET_BACKEND:-cuda}" "$TARGET_VISIBLE_GPUS" "$TARGET_TP_SIZE" "$BATCH_SIZE" "$TOKEN_BUDGET" \
+    "$kv_per_rank" "${VLLM_KV_OFFLOADING_SIZE_GIB:-}" "${VLLM_MAX_MODEL_LEN:-4096}" >"$EXP_DIR/vllm_metrics.log" 2>&1 &
+  VLLM_METRICS_PID=$!
+  printf 'vLLM launcher:' >&2
+  printf ' %q' "$vllm_python" -m vllm.entrypoints.openai.api_server "${vllm_args[@]}" >&2
+  printf '\n' >&2
+  "$vllm_python" -m vllm.entrypoints.openai.api_server "${vllm_args[@]}"
+  exit
+fi
+
 TARGET_LAUNCH=("$NODE2_PY")
+if [[ "$CASE" == specedge-single-chain ]]; then
+  export TARGET_MODEL_NODE2 DRAFT_MODEL DATASET TARGET_BACKEND TARGET_DTYPE BATCH_SIZE GAMMA
+  export MAX_TOKENS SEED TEMPERATURE TOP_K TOP_P DRAFT_TOP_K VERIFY_METHOD KV_RESIDENCY_BUDGET_MB
+  start_power_monitor
+  "${SPECEDGE_PYTHON:-$NODE2_PY}" baselines/specedge/integration/campaign.py target "$EXP_DIR"
+  exit
+fi
 if [[ "${TARGET_BACKEND:-cuda}" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   if [[ "$FASTSD_TARGET_DEVICE" != cuda:0 ]]; then
     echo 'CUDA TP requires FASTSD_TARGET_DEVICE=cuda:0 after device remapping' >&2
@@ -144,8 +180,6 @@ fi
 
 RESIDENCY=(
   --kv_residency_budget_mb "$KV_RESIDENCY_BUDGET_MB"
-  --kv_residency_high_ratio "$KV_HIGH"
-  --kv_residency_low_ratio "$KV_LOW"
   --kv_prefetch_online_fraction "$KV_PREFETCH_ONLINE_FRACTION"
   --kv_prefetch_mb "$KV_PREFETCH_MB"
   --kv_prefetch_implementation "${KV_PREFETCH_IMPLEMENTATION:-h1}"
@@ -175,10 +209,13 @@ COMMON=(
   --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   "${ENERGY[@]}" --no-pipeline_gamma_adapt
   --target_attention_backend "$TARGET_ATTENTION_BACKEND" --kv_batch_mode varlen
-  --session_idle_timeout "${SESSION_IDLE_TIMEOUT:-0}" --kv_idle_offload_s "${KV_IDLE_OFFLOAD_S:-30}"
+  --target_compile "${TARGET_COMPILE:-eager}"
+  --session_idle_timeout "${SESSION_IDLE_TIMEOUT:-0}"
   --exp_name "$EXP_DIR"
   "${RESIDENCY[@]}"
 )
+
+BASELINE_RESIDENCY=(--kv_residency_victim_policy lru)
 
 case "$CASE" in
   ar|target-only|target_only)
@@ -186,23 +223,23 @@ case "$CASE" in
     start_power_monitor
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
       --profile vanilla --server_sched_mode vanilla --scheduler_policy fcfs \
+      --prefill_chunk_quantum "${AR_PREFILL_CHUNK_TOKENS:-128}" \
       --no-enable_pipeline --no-enable_proactive_draft \
       --no-enable_latency_priority --no-overlap_prefill_first_draft \
       --no-kv_prefetch --kv_prefetch_mode overlap \
-      --kv_residency_victim_policy lru
+      "${BASELINE_RESIDENCY[@]}"
     ;;
   sd-cpu)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     start_power_monitor
-    # Standard SD baseline: batched FIFO target without FastSD pipeline,
-    # proactive drafting, latency priority, or KV prefetch.
+    # Standard SD uses its own budgeted batch planner and demand KV restores.
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
-      --profile custom --server_sched_mode fastsd --scheduler_policy fifo \
+      --profile vanilla --server_sched_mode standard_sd \
       --no-enable_pipeline --no-overlap_prefill_first_draft \
       --no-enable_proactive_draft --no-enable_latency_priority \
       --no-kv_prefetch --kv_prefetch_mode overlap \
-      --kv_residency_victim_policy lru
+      "${BASELINE_RESIDENCY[@]}"
     ;;
   specedge)
     export FASTSD_TARGET_MODE=speculative
@@ -213,16 +250,28 @@ case "$CASE" in
       --enable_pipeline --overlap_prefill_first_draft \
       --enable_proactive_draft \
       --no-kv_prefetch --kv_prefetch_mode overlap \
-      --kv_residency_victim_policy lru
+      "${BASELINE_RESIDENCY[@]}"
     ;;
   fastsd*)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     policy=legacy
     [[ "$CASE" != *norobin* ]] || policy=fifo
-    FASTSD_FLAGS=(--profile custom --server_sched_mode fastsd --scheduler_policy "$policy")
+    scheduler=fastsd
+    [[ "$CASE" != fastsd-prefetch-driven ]] || scheduler=prefetch_driven
+    FASTSD_FLAGS=(--profile custom --server_sched_mode "$scheduler" --scheduler_policy "$policy")
+    if [[ "$CASE" == *norobin* ]]; then
+      FASTSD_FLAGS+=(--batch_planner standard_sd_fifo --kv_residency_victim_policy cost_minus_idle_descending)
+    fi
+    if [[ "$CASE" == fastsd-frozen-batch ]]; then
+      FASTSD_FLAGS+=(--freeze_prefetch_batch --kv_residency_victim_policy cost_minus_idle_descending)
+    elif [[ "$CASE" == fastsd ]]; then
+      FASTSD_FLAGS+=(--prefetch_session_lookahead --kv_residency_victim_policy cost_minus_idle_descending)
+    fi
     if [[ "$CASE" == *-lru ]]; then
       FASTSD_FLAGS+=(--kv_residency_victim_policy lru)
+    elif [[ "$CASE" == fastsd-kv-budget ]]; then
+      FASTSD_FLAGS+=(--kv_residency_victim_policy cost_minus_idle_descending)
     fi
     if [[ "$CASE" == *nopipeline* ]]; then
       FASTSD_FLAGS+=(--no-enable_pipeline --no-overlap_prefill_first_draft)

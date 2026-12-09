@@ -510,11 +510,8 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
                     "cache_transfers": {"h2d_bytes": 2048, "d2h_bytes": 1024, "copies": 2,
                                         "kv_transfer_h2d_samples": 1, "kv_transfer_h2d_total_s": .006,
                                         "kv_transfer_h2d_avg_s": .006},
-                    "kv_residency": {"mode": "active", "activation_mode": "lazy",
-                                     "high_watermark_bytes": 900, "residency_evictions": 3},
-                    "lazy_activation_reason": "budget",
-                    "shadow_pressure_samples": 2,
-                    "shadow_live_kv_bytes_max": 600,
+                    "kv_residency": {"mode": "active", "activation_mode": "eager",
+                                     "budget_bytes": 1000, "residency_evictions": 3},
                     "prefetch_ready_hit": int(prefetch),
                     "prefetch_copy_ms": 1.0 if prefetch else 0.0,
                     "prefetch_copy_count": int(prefetch),
@@ -555,9 +552,8 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
         self.assertEqual(rows[2]["io_stall"]["avg_ms"], 2.0)
         self.assertEqual(rows[2]["evictions"], 3)
         self.assertEqual(rows[2]["ready_hit"], 1)
-        self.assertEqual(rows[2]["shadow_live_kv_bytes_max"], 600)
-        self.assertIn("policy=lazy mode=active reason=budget shadow_samples=2 shadow_peak=600.0B high=900.0B", text)
-        self.assertIn("policy=n/a mode=n/a reason=n/a shadow_samples=n/a shadow_peak=n/a high=n/a", text)
+        self.assertEqual(rows[2]["kv_budget_bytes"], 1000)
+        self.assertIn("policy=eager mode=active budget=1000.0B", text)
         self.assertIn("gpus=[0]", text)
 
 

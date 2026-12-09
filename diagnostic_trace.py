@@ -48,8 +48,9 @@ class DiagnosticTrace:
         if self.closing or not (self.enabled or (self.final_dir and kind in {
             "cuda_span", "gpu_clock_origin", "plan_built", "target_batch_done",
             "target_queue", "kv_consumed", "kv_state", "kv_copy_submit", "trace_closing",
-            "window_forward_done", "window_target_request_done", "window_kv_activity",
+            "window_forward_done", "window_target_request_done", "window_kv_activity", "kv_rebalance",
             "window_kv_io_start", "kv_io_host_wait",
+            "prefetch_driven_dispatch",
         })):
             return
         start = time.perf_counter_ns()

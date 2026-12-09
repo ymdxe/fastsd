@@ -1,6 +1,7 @@
 import torch
-from .util import norm_logits, sample
+from .util import norm_logits
 from .probability_window import append_rows, select_rows, crop_rows
+from .speculative_sampling import sample_with_generator
 import time
 
 
@@ -132,7 +133,7 @@ class KVCacheModel():
             if return_prob_rows:
                 sampled_rows.append(q.detach().float())
             if sample_next:
-                next_tok = sample(q, generator=self._generator)
+                next_tok = sample_with_generator(q, generator=self._generator)
             else:
                 # Target verification only needs the forward probabilities;
                 # its correction token is sampled by the shared rejection

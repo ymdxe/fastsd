@@ -1,0 +1,14 @@
+{
+  "default": "humaneval",
+  "nodes": {
+    "node1": "humaneval",
+    "node2": "mgsm",
+    "node3": "humaneval",
+    "node4": "gsm8k"
+  },
+  "workers": {
+    "node4": {
+      "0-3": "mt_bench"
+    }
+  }
+}

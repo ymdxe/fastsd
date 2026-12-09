@@ -19,13 +19,18 @@ from scripts.zjh_ab.final_report import (
     WINDOW_TREND_FIELDS, add_snapshot_goodput, calibrate, campaign_report, collect, csv_write,
     json_file, json_lines, read_csv, read_lock,
 )
-from scripts.zjh_ab.final_workload import read_dataset, replicate
-from src.final_metrics import WINDOW_DEFAULTS, validate_window
+from scripts.zjh_ab.final_workload import placement_counts, placement_inputs, read_dataset, replicate
+from baselines.specedge.integration.settings import validate_context_fit
+from src.final_metrics import SNAPSHOT_LOOKBACK_DEFAULT_S, TTFT_BASIS, WINDOW_DEFAULTS, validate_window
+from src.experiment_devices import parse_node4_draft_layout
+from src.experiment_gamma import resolve_gamma
 
 STAGES = ("smoke", "main", "calibrate", "scalability", "goodput", "scheduling", "kv", "ablation", "four_methods")
 DRAFT_COUNTS = (8, 16, 32, 64, 96, 128, 256)
 METHODS = ("ar", "fastsd", "standard_sd", "specedge", "no_prefetch", "no_robin", "no_offload", "lru", "lru_prefetch")
 FOUR_METHODS = ("ar", "standard_sd", "specedge", "fastsd")
+FOUR_METHODS_OPTIONS = (*FOUR_METHODS, "no_prefetch", "no_robin", "fastsd_frozen_batch", "fastsd_kv_budget", "fastsd_kv_budget_lru",
+                        "fastsd_prefetch_driven", "fastsd_central_queue")
 NODES = (1, 2, 3, 4)
 
 
@@ -40,24 +45,20 @@ def request_split(drafts, count):
 
 
 def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filter=None):
+    requested_workloads = workload_ids
     rows = []
     skipped = []
     node_gammas = config.get("node_gammas", {})
-    if not isinstance(node_gammas, dict) or node_gammas.keys() - {f"node{node}" for node in NODES}:
-        raise ValueError("node_gammas must be an object with keys node1 through node4")
-    for node, depth in node_gammas.items():
-        if type(depth) is not int or not 1 <= depth <= 999_999_999:
-            raise ValueError(f"{node} gamma must be a positive integer of at most 9 digits")
     workload_ids = workload_ids or (list(config["workloads"]) if stage in {"main", "calibrate"} else config["priority_workloads"])
     if stage == "smoke":
         workload_ids = workload_ids[:1]
     window = {}
     if stage == "four_methods":
-        workload_ids = ["M4"]
+        workload_ids = requested_workloads or ["M4"]
         window = {key: config.get(key, default) for key, default in WINDOW_DEFAULTS.items()}
         window["grace_s"] = 0  # The snapshot is the end of the workload.
         validate_window(**window)
-        lookback = config.get("snapshot_lookback_s", 30)
+        lookback = config.get("snapshot_lookback_s", min(SNAPSHOT_LOOKBACK_DEFAULT_S, window["duration_s"] - window["warmup_s"]))
         if type(lookback) is not int or not 1 <= lookback <= window["duration_s"] - window["warmup_s"]:
             raise ValueError("require 1 <= snapshot-lookback-s <= duration-s - warmup-s")
         window["snapshot_lookback_s"] = lookback
@@ -74,6 +75,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
     }
     for workload in workload_ids:
         model = config["workloads"][workload]
+        placement = model.get("dataset_placement", config.get("dataset_placement"))
         default_drafts = config["mechanism_drafts"]
         rate = config["base_rate_rps"]
         mindie = model.get("mindie")
@@ -94,8 +96,6 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
         elif stage == "mindie":
             cells = [(default_drafts, rate, "mindie", "low", None, None)]
         elif stage == "four_methods":
-            if model["dataset"] != "humaneval":
-                raise ValueError("four_methods requires HumanEval")
             assignment = "replicate"
             methods = tuple(method_filter) if method_filter else FOUR_METHODS
             cells = [(default_drafts, rate, method, "low", None, None) for method in methods]
@@ -134,37 +134,116 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 raise ValueError(f"invalid draft split {split} for {drafts} workers")
             if not math.isfinite(offered) or offered <= 0:
                 raise ValueError("offered rates must be finite and positive")
-            if assignment == "replicate":
+            placement_settings = {}
+            if placement is not None:
+                if assignment != "replicate" or method == "fastsd_central_queue":
+                    raise ValueError("dataset placement requires static replicas with fixed worker ownership")
+                by_node, sources, datasets = placement_inputs(model["dataset"], source, split, placement)
+                requests = placement_counts(by_node, datasets)
+                placement_settings = dict(dataset_placement=placement, worker_dataset_map=by_node,
+                                          dataset_sources={name: str(path) for name, path in sources.items()},
+                                          dataset_hashes={name: sha256(path) for name, path in sources.items()})
+            elif assignment == "replicate":
                 requests = [workers * dataset_size for workers in split]
             else:
                 count = (model["main_requests"] if stage == "main" else 8 if stage == "smoke"
                          else min(config["sweep_requests"], int(model.get("sweep_requests", model["main_requests"]))))
                 requests = request_split(split, count)
             gamma = cpu["gamma"] if cpu else config.get("gamma", 8)
-            if type(gamma) is not int or not 1 <= gamma <= 999_999_999:
-                raise ValueError("gamma must be a positive integer of at most 9 digits")
-            depths = [node_gammas.get(f"node{node}", gamma) for node in NODES]
-            target_gamma = max(depth for depth, workers in zip(depths, split) if workers)
+            gamma_settings = resolve_gamma(gamma, split, node_gammas, config.get("gamma_policy"))
+            gamma = gamma_settings["gamma_policy"]["default"]
+            target_gamma = gamma_settings["target_gamma"]
+            depths = list(gamma_settings["node_gamma_map"].values())
             token_budget = config.get("token_budget")
             if token_budget is None:
-                token_budget = max(16, batch_size * (target_gamma + 1))
-            settings = {**label, **sampling, **window, "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
+                token_budget = 4096
+            if type(token_budget) is not int or not 16 <= token_budget <= 2**63 - 1:
+                raise ValueError("token_budget must be an integer between 16 and 2**63 - 1")
+            if config.get("gamma_policy") is not None and method not in {"ar", "mindie"} and token_budget <= target_gamma:
+                raise ValueError("token_budget must fit the maximum active gamma plus one bridge token")
+            settings = {**label, **sampling, **window, **placement_settings, "ttft_basis": TTFT_BASIS,
+                        "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
                         "dataset_source": str(source), "dataset_sha256": dataset_sha256,
-                        "dataset_assignment": assignment, "dataset_size": dataset_size,
+                        "dataset_assignment": "central" if method == "fastsd_central_queue" else assignment,
+                        "dataset_size": dataset_size,
                         "cpu_model_expected": cpu["cpu_model"] if cpu else None,
                         "gamma": gamma, "batch_size": batch_size, "token_budget": token_budget,
                         "edge_threads": config["edge_threads"], "max_tokens": 16 if stage == "smoke" else config["max_tokens"],
                         "warmup_requests_per_worker": 0 if window else config["warmup_requests"],
-                        "requests": sum(requests), "draft_split": split, "request_split": requests,
+                        "requests": sum(requests), "draft_split": split,
+                        "request_split": None if method == "fastsd_central_queue" else requests,
                         "kv_budget_mib": 0 if method == "no_offload" else config["kv_budget_mib"][pressure]}
             if method == "mindie":
                 settings.update(mindie=mindie, kv_budget_mib=None)
+            if method == "no_prefetch":
+                settings.update(batch_planner="robin", kv_restore_mode="demand_only")
+            elif method == "no_robin":
+                settings.update(batch_planner="standard_sd_fifo", kv_restore_mode="h1",
+                                kv_reclaim_policy="budget",
+                                kv_victim_policy="cost_minus_idle_descending")
+            if method in {"standard_sd", "specedge"} and settings["kv_budget_mib"] > 0:
+                settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
+            if method == "ar":
+                ar_chunk = config.get("ar_prefill_chunk_tokens", 128)
+                if type(ar_chunk) is not int or not 1 <= ar_chunk <= 999_999_999:
+                    raise ValueError("ar_prefill_chunk_tokens must be a positive integer of at most 9 digits")
+                settings.update(target_verify_method="target_only", target_runtime="cloud_service",
+                                ar_scheduler="decode_first_continuous_batching", ar_sampling="greedy", ar_prefill_chunk_tokens=ar_chunk)
+                if settings["kv_budget_mib"] > 0:
+                    settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
+            if method == "specedge":
+                max_context = config.get("specedge_max_context", 2048)
+                if type(max_context) is not int or not 1 <= max_context <= 999_999_999:
+                    raise ValueError("specedge_max_context must be a positive integer of at most 9 digits")
+                block_tokens = config.get("specedge_kv_block_tokens", 16)
+                if type(block_tokens) is not int or not 1 <= block_tokens <= 999_999_999:
+                    raise ValueError("specedge_kv_block_tokens must be a positive integer of at most 9 digits")
+                if settings["kv_budget_mib"] <= 0:
+                    raise ValueError("SpecEdge requires a positive KV budget")
+                validate_context_fit(max_context, settings["max_tokens"], target_gamma)
+                settings.update(target_verify_method=settings["verify_method"], draft_structure="single_chain",
+                                specedge_max_context=max_context, specedge_kv_layout="paged",
+                                specedge_kv_block_tokens=block_tokens,
+                                specedge_revision="1edcaf02ffc41a7b57726450c5357ed216a3b9bc")
+            if model["dataset"] == "mt_bench" or "mt_bench" in placement_settings.get("dataset_sources", {}):
+                settings["mt_bench_turn_policy"] = "first_turn_only"
+            if method in {"fastsd", "fastsd_central_queue"}:
+                settings.update(freeze_prefetch_batch=False, prefetch_session_lookahead=True,
+                                batch_planner="robin")
+                if settings["kv_budget_mib"] > 0:
+                    settings.update(kv_reclaim_policy="budget", kv_victim_policy="cost_minus_idle_descending")
+            if method == "fastsd_frozen_batch":
+                settings.update(freeze_prefetch_batch=True, kv_reclaim_policy="budget",
+                                kv_victim_policy="cost_minus_idle_descending")
+            elif method in {"fastsd_kv_budget", "fastsd_kv_budget_lru"}:
+                if settings["kv_budget_mib"] <= 0:
+                    raise ValueError(f"{method} requires a positive KV budget")
+                settings.update(freeze_prefetch_batch=False, kv_reclaim_policy="budget",
+                                kv_victim_policy="lru" if method == "fastsd_kv_budget_lru"
+                                else "cost_minus_idle_descending")
+            if config.get("runall_controller") == "npu":
+                settings["runall_controller"] = "npu"
+            if config.get("n4_draft_layout"):
+                if config.get("n4_draft_devices"):
+                    raise ValueError("choose one of n4_draft_layout and n4_draft_devices")
+                layout = config["n4_draft_layout"]
+                counts, cards, devices, _ = parse_node4_draft_layout(layout, split[3])
+                settings.update(n4_draft_layout=",".join(f"{device}={count}" for device, count in counts.items()),
+                                n4_draft_devices=[int(card) for card in cards], n4_worker_device_map=devices)
+            elif split[3] and config.get("n4_draft_devices"):
+                cards = config["n4_draft_devices"]
+                if split[3] < len(cards):
+                    raise ValueError("node4 worker count must cover every configured draft card")
+                settings["n4_draft_devices"] = cards
             gamma_fields = {f"n{node}_gamma": depth for node, depth in zip(NODES, depths)}
             # Keep existing uniform-depth run IDs. Effective overrides distinguish mixed-depth runs.
             effective_overrides = {f"n{node}_gamma": depth for node, depth, workers in zip(NODES, depths, split)
                                    if workers and depth != gamma}
+            if any(depth != gamma_settings["node_gamma_map"][node]
+                   for node, workers in gamma_settings["worker_gamma_map"].items() for depth in workers.values()):
+                effective_overrides["worker_gamma_map"] = gamma_settings["worker_gamma_map"]
             identity = hashlib.sha256(json.dumps({**settings, **effective_overrides}, sort_keys=True).encode()).hexdigest()[:12]
-            settings.update(gamma_fields, target_gamma=target_gamma)
+            settings.update(gamma_fields, **gamma_settings)
             for repeat in range(1, 2 if stage in {"smoke", "four_methods"} else config["repetitions"] + 1):
                 rows.append({**settings, "config_id": identity, "repetition": repeat, "seed": config["seed"] + repeat - 1})
     return rows, skipped
@@ -176,6 +255,15 @@ def launcher_environment(config, row, report, spec_path, tag):
     target = str(models / model["target"])
     draft = str(models / model["draft"])
     env = dict(os.environ)
+    env.pop("DATASET_PLACEMENT", None)
+    if "dataset_placement" in row:
+        env["DATASET_PLACEMENT_JSON"] = json.dumps(row["dataset_placement"], separators=(",", ":"))
+    else:
+        env.pop("DATASET_PLACEMENT_JSON", None)
+    if config.get("gamma_policy") is not None or row["gamma_policy"]["workers"]:
+        env["FASTSD_GAMMA_POLICY"] = json.dumps(row["gamma_policy"], separators=(",", ":"))
+    else:
+        env.pop("FASTSD_GAMMA_POLICY", None)
     for key in (*WINDOW_DEFAULTS, "snapshot_lookback_s"):
         env.pop(key.upper(), None)
     if row["stage"] == "four_methods":
@@ -189,7 +277,7 @@ def launcher_environment(config, row, report, spec_path, tag):
         "TOTAL_REQUESTS": str(row["requests"]), "DATASET_ASSIGNMENT": row["dataset_assignment"], "ARRIVAL_DISTRIBUTION": "poisson", "ARRIVAL_SCOPE": "total",
         "ARRIVAL_RATE": str(row["offered_rate_rps"]), "ARRIVAL_SEED": str(row["seed"]), "SEED": str(row["seed"]),
         "DIAG_GAMMA": str(row["gamma"]), "DIAG_BUDGET": str(row["token_budget"]),
-        "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "KV_HIGH": str(config.get("kv_high_ratio", 0.92)), "KV_LOW": str(config.get("kv_low_ratio", 0.65)), "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
+        "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
         "EDGE_THREADS": str(row["edge_threads"]), "BATCH_SIZE": str(row["batch_size"]),
         "MAX_TOKENS": str(row["max_tokens"]), "WARMUP_REQUESTS": str(row["warmup_requests_per_worker"]),
         "EDGE_TARGET_MODEL": model.get("edge_target_path", target), "TARGET_MODEL_NODE2": model.get("target_path", target),
@@ -198,12 +286,29 @@ def launcher_environment(config, row, report, spec_path, tag):
         **{key.upper(): str(row[key]) for key in ("verify_method", "temperature", "top_k", "top_p",
                                                  "draft_top_k", "target_dtype", "draft_dtype", "stop_policy")},
     })
-    for node, (drafts, requests) in enumerate(zip(row["draft_split"], row["request_split"]), 1):
+    for node, drafts in enumerate(row["draft_split"], 1):
+        requests = row["request_split"][node - 1] if row["request_split"] is not None else drafts * row["dataset_size"]
         env.update({f"N{node}_DRAFTS": str(drafts), f"N{node}_REQUESTS": str(requests),
                     f"N{node}_GAMMA": str(row[f"n{node}_gamma"]),
                     f"N{node}_DRAFT_MODEL": model.get(f"node{node}_draft_path", draft)})
+    if row["method"] == "ar":
+        env["AR_PREFILL_CHUNK_TOKENS"] = str(row["ar_prefill_chunk_tokens"])
+    if row["method"] == "specedge":
+        env.update(SPECEDGE_MAX_CONTEXT=str(row["specedge_max_context"]),
+                   SPECEDGE_KV_BLOCK_TOKENS=str(row["specedge_kv_block_tokens"]))
     # A campaign can use different target hosts or devices for each model.
     model_env = model.get("launcher_env", {})
+    if row.get("runall_controller") == "npu" and row["method"] != "mindie":
+        if model_env.get("TARGET_BACKEND") == "cuda":
+            model_env = {}
+        model_env = {**model_env, **model.get("npu_launcher_env", {})}
+        # 910B3 card placement and the runtime wrapper can be selected per deployment.
+        if env.get("TARGET_GPU") or env.get("TARGET_TP_GPUS"):
+            model_env.pop("TARGET_GPU", None)
+            model_env.pop("TARGET_TP_GPUS", None)
+        for key in ("TARGET_TP_SIZE", "TARGET_ATTENTION_BACKEND", "GPU_PY"):
+            if env.get(key):
+                model_env.pop(key, None)
     if row["method"] == "mindie":
         mindie = row["mindie"]
         # Host placement may differ from the managed target for this workload.
@@ -217,7 +322,7 @@ def launcher_environment(config, row, report, spec_path, tag):
         env["PORT_BASE"] = str(mindie.get("port", 40003))
     for key, value in model_env.items():
         if key not in {"TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE", "TARGET_MIN_FREE_MB",
-                       "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "GPU_HOST", "GPU_REPO",
+                       "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "TARGET_COMPILE", "GPU_HOST", "GPU_REPO",
                        "GPU_PY", "GPU_EXP_ROOT", "TARGET_ON_N2", "NPU_TARGET_DEVICE", "N4_TARGET_URL", "N4_HOST", "N4_REPO", "N4_PY", "N2_HOST", "N2_REPO", "N2_PY", "N3_HOST", "N3_REPO", "N3_PY", "ALLOW_EXTERNAL_N4_EDGE"}:
             raise ValueError(f"unexpected model launcher override {key}")
         env[key] = str(value)
@@ -225,6 +330,14 @@ def launcher_environment(config, row, report, spec_path, tag):
         env.pop("TARGET_TP_GPUS", None)
         if "TARGET_TP_SIZE" not in model_env:
             env["TARGET_TP_SIZE"] = "1"
+    if row.get("runall_controller") == "npu":
+        env.update(RUNALL_CONTROLLER="npu", TARGET_BACKEND="npu")
+    env.pop("N4_DRAFT_LAYOUT", None)
+    env.pop("N4_DRAFT_DEVICES", None)
+    if row.get("n4_draft_layout"):
+        env["N4_DRAFT_LAYOUT"] = row["n4_draft_layout"]
+    elif row.get("n4_draft_devices"):
+        env["N4_DRAFT_DEVICES"] = ",".join(map(str, row["n4_draft_devices"]))
     return env
 
 
@@ -239,31 +352,43 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
     csv_write(report / stage / "skipped.csv", skipped, fields=["stage", "workload", "method", "drafts", "offered_rate_rps", "pressure", "cpu_profile", "reason"])
     if not rows:
         raise ValueError(f"no executable {stage} rows; inspect {report / stage / 'skipped.csv'}")
-    lock = read_lock(report / "slo_thresholds.csv") if stage in {"scalability", "goodput", "scheduling", "kv", "ablation"} else {}
-    if stage == "mindie":
-        lock = read_lock(report / "slo_thresholds.csv")
+    lock = {}
+    if stage in {"calibrate", "scalability", "goodput", "scheduling", "kv", "ablation", "mindie"}:
+        lock = read_lock(report / "slo_thresholds.csv", ttft_basis=TTFT_BASIS)
     if any(row["workload"] not in lock for row in rows) and stage in {"scalability", "goodput", "scheduling", "kv", "ablation"}:
         raise ValueError("lock FastSD/256 SLO thresholds for every selected workload before running this stage")
     campaign = hashlib.sha256(str(report).encode()).hexdigest()[:8]
     failures = 0
     window_dirs = []
+    shared_workloads = {}
     if stage == "four_methods":
-        settings = rows[0]
-        workload_settings = {key: settings[key] for key in ("dataset", "dataset_sha256", "offered_rate_rps", "seed", "draft_split")}
-        workload_id = hashlib.sha256(json.dumps(workload_settings, sort_keys=True).encode()).hexdigest()[:12]
-        shared = report / stage / "workload-replicate" / workload_id
-        manifest = shared / "all" / f"{settings['dataset']}.jsonl"
-        if not manifest.is_file():
-            shared.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=shared.parent) as directory:
-                prepared = Path(directory) / "workload"
-                replicate(settings["dataset"], Path(settings["dataset_source"]), prepared,
-                          settings["offered_rate_rps"], settings["seed"], settings["draft_split"])
-                prepared.rename(shared)
+        for settings in rows:
+            assignment = settings["dataset_assignment"]
+            key = (settings["workload"], assignment)
+            if key in shared_workloads:
+                continue
+            workload_settings = {name: settings[name] for name in ("dataset", "dataset_sha256", "offered_rate_rps", "seed", "draft_split")}
+            for name in ("worker_dataset_map", "dataset_hashes"):
+                if name in settings:
+                    workload_settings[name] = settings[name]
+            workload_id = hashlib.sha256(json.dumps(workload_settings, sort_keys=True).encode()).hexdigest()[:12]
+            shared = report / stage / f"workload-{assignment}" / workload_id
+            shared_workloads[key] = shared
+            manifest = shared / "all" / f"{settings['dataset']}.jsonl"
+            if not manifest.is_file():
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=shared.parent) as directory:
+                    prepared = Path(directory) / "workload"
+                    replicate(settings["dataset"], Path(settings["dataset_source"]), prepared,
+                              settings["offered_rate_rps"], settings["seed"], settings["draft_split"],
+                              central=assignment == "central", placement=settings.get("dataset_placement"))
+                    prepared.rename(shared)
     for row in rows:
         tag = f"{campaign}_{stage}_{row['workload']}_{row['config_id']}_r{row['repetition']}"
         dest = report / "rounds" / tag / f"{tag}_{row['method']}"
         if stage == "four_methods":
+            shared = shared_workloads[row["workload"], row["dataset_assignment"]]
+            manifest = shared / "all" / f"{row['dataset']}.jsonl"
             window_dirs.append((row["method"], dest))
         complete = read_csv(dest / "csv" / "runs.csv")
         if complete and complete[0]["status"] == "complete":
@@ -294,11 +419,12 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         if stage == "four_methods":
             env["FASTSD_WINDOW_WORKLOAD"] = str(shared)
         runtime_keys = ("GPU_HOST", "GPU_REPO", "GPU_PY", "GPU_EXP_ROOT", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE",
-                        "TARGET_ON_N2", "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "NPU_TARGET_DEVICE", "NPU_PROXY_JUMP", "N4_TARGET_URL",
-                        "N2_HOST", "N3_HOST", "N4_HOST", "N4_REPO", "N4_PY",
+                        "TARGET_ON_N2", "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "TARGET_COMPILE", "NPU_TARGET_DEVICE", "NPU_PROXY_JUMP", "N4_TARGET_URL",
+                        "RUNALL_CONTROLLER", "N1_HOST", "N1_REPO", "N1_PY", "N2_HOST", "N3_HOST",
+                        "N4_HOST", "N4_REPO", "N4_PY", "N4_DRAFT_DEVICES", "N4_DRAFT_LAYOUT",
                         "EDGE_TARGET_MODEL", "TARGET_MODEL_NODE2", "N4_TARGET_MODEL", "N1_DRAFT_MODEL", "N2_DRAFT_MODEL",
-                        "N3_DRAFT_MODEL", "N4_DRAFT_MODEL", "KV_HIGH", "KV_LOW", "KV_PREFETCH_MB", "WAIT_LAMBDA",
-                        "MINDIE_URL", "PORT_BASE")
+                        "N3_DRAFT_MODEL", "N4_DRAFT_MODEL", "KV_PREFETCH_MB", "WAIT_LAMBDA",
+                        "MINDIE_URL", "PORT_BASE", "AR_PREFILL_CHUNK_TOKENS")
         write_json_once(spec_path, {**row, "run_id": dest.name, "attempt": attempt, "git_commit": git_sha(ROOT),
                                     "controller_started_utc": utc_now(), "runtime_env": {key: env.get(key) for key in runtime_keys},
                                     "slo": lock.get(row["workload"]),
@@ -338,7 +464,8 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         csv_write(report / stage / "window_trend.csv", trend, fields=WINDOW_TREND_FIELDS)
         print((report / stage / "window_trend.csv").read_text(), end="", flush=True)
     if stage == "calibrate" and not failures:
-        calibrate(report, config["slo_rounding_ms"], config["repetitions"], tuple(workload_ids or config["workloads"]))
+        calibrate(report, config["slo_rounding_ms"], config["repetitions"], tuple(workload_ids or config["workloads"]),
+                  ttft_basis=TTFT_BASIS)
     return int(bool(failures))
 
 
@@ -352,15 +479,85 @@ def main():
     parser.add_argument("--drafts", type=int, action="append", help="only run these draft counts (repeatable)")
     parser.add_argument("--keep-going", action="store_true")
     parser.add_argument("--arrival", type=float, help="global request arrival rate for four_methods")
-    parser.add_argument("--method", action="append", choices=list(FOUR_METHODS), help="only run this method (repeatable)")
-    parser.add_argument("--snapshot-lookback-s", type=int, help="seconds of token output sampled at duration-s (default 30)")
+    parser.add_argument("--kv-budget-mb", type=int, help="shared target KV budget for four_methods (MiB)")
+    parser.add_argument("--batch-size", type=int, help="maximum target batch size")
+    parser.add_argument("--token-budget", type=int, help="forward tokens per batch (default 4096)")
+    parser.add_argument("--ar-prefill-chunk-tokens", type=int, help="max prompt tokens per AR per iteration (default 128)")
+    parser.add_argument("--specedge-max-context", type=int, help="SpecEdge context limit in tokens (default 2048)")
+    parser.add_argument("--specedge-kv-block-tokens", type=int, help="SpecEdge KV page size in tokens (default 16)")
+    parser.add_argument("--gamma", type=int, help="fallback draft depth, supports 4, 6, 8, 12, 16 (default 8; main uses CPU profiles)")
+    parser.add_argument("--gamma-policy", type=json.loads, help="JSON policy overriding node-local worker depths")
+    parser.add_argument("--dataset-placement", type=Path, help="JSON file assigning datasets by node and local worker")
+    parser.add_argument("--method", action="append", choices=FOUR_METHODS_OPTIONS,
+                        help="select methods for four_methods (repeatable)")
+    parser.add_argument("--snapshot-lookback-s", type=int, help="seconds of output sampled at duration-s (default 600)")
+    parser.add_argument("--draft-split", help="four_methods worker counts for node1,node2,node3,node4")
+    parser.add_argument("--n4-draft-devices", help="node4 physical NPU indices for draft models, e.g. 1,2,3,4,5,6,7")
+    parser.add_argument("--n4-draft-layout", help="exact node4 draft counts, e.g. cpu=40,5=8,6=9,7=9")
     for node in NODES:
-        parser.add_argument(f"--n{node}-gamma", type=int, help=f"fixed draft depth for node{node}")
+        parser.add_argument(f"--n{node}-gamma", type=int, help=f"fixed draft depth for node{node} (overrides fallback)")
     for key in WINDOW_DEFAULTS:
         parser.add_argument("--" + key.replace("_", "-"), type=int,
                             help="accepted for compatibility; four_methods stops at the snapshot" if key == "grace_s" else None)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    if args.dataset_placement is not None:
+        config["dataset_placement"] = json.loads(args.dataset_placement.read_text(encoding="utf-8"))
+        for workload in config["workloads"].values():
+            workload.pop("dataset_placement", None)
+    if args.gamma_policy is not None:
+        config["gamma_policy"] = args.gamma_policy
+    for key in ("ar_prefill_chunk_tokens", "specedge_max_context", "specedge_kv_block_tokens"):
+        cli = getattr(args, key)
+        if cli is not None:
+            config[key] = cli
+        elif os.environ.get(key.upper()):
+            try:
+                config[key] = int(os.environ[key.upper()])
+            except ValueError:
+                parser.error(f"{key.upper()} must be an integer")
+    if args.gamma is not None:
+        if not 1 <= args.gamma <= 999_999_999:
+            parser.error("--gamma must be a positive integer of at most 9 digits")
+        config["gamma"] = args.gamma
+    if args.batch_size is not None:
+        if not 1 <= args.batch_size <= 999_999_999:
+            parser.error("--batch-size must be a positive integer of at most 9 digits")
+        config["batch_size"] = args.batch_size
+    if args.token_budget is not None:
+        if not 16 <= args.token_budget <= 2**63 - 1:
+            parser.error("--token-budget must be an integer between 16 and 2**63 - 1")
+        config["token_budget"] = args.token_budget
+    if args.kv_budget_mb is not None:
+        if args.stage != "four_methods" or args.kv_budget_mb <= 0:
+            parser.error("--kv-budget-mb requires four_methods and a positive budget")
+        config["kv_budget_mib"]["low"] = args.kv_budget_mb
+    default_controller = "npu" if os.access(ROOT / "run_npu_python.sh", os.X_OK) else "node1"
+    config["runall_controller"] = os.environ.get("RUNALL_CONTROLLER") or default_controller
+    if config["runall_controller"] not in {"node1", "npu"}:
+        parser.error("RUNALL_CONTROLLER must be node1 or npu")
+    cards_arg = args.n4_draft_devices if args.n4_draft_devices is not None else os.environ.get("N4_DRAFT_DEVICES", "")
+    layout_arg = args.n4_draft_layout if args.n4_draft_layout is not None else os.environ.get("N4_DRAFT_LAYOUT", "")
+    if layout_arg:
+        if cards_arg or config.get("n4_draft_devices"):
+            parser.error("choose one of --n4-draft-layout and --n4-draft-devices")
+        config["n4_draft_layout"] = layout_arg
+    if cards_arg:
+        cards = cards_arg.split(",")
+        valid_cards = set("01234567")
+        if len(cards) > 7 or len(set(cards)) != len(cards) or not set(cards) <= valid_cards:
+            parser.error("n4-draft-devices must list one to seven distinct physical indices in 0..7")
+        config["n4_draft_devices"] = [int(card) for card in cards]
+    if args.draft_split is not None:
+        parts = args.draft_split.split(",")
+        if args.stage != "four_methods" or len(parts) != len(NODES) or not all(part.isascii() and part.isdecimal() for part in parts):
+            parser.error("--draft-split requires four_methods and four nonnegative integers for node1 through node4")
+        split = [int(part) for part in parts]
+        total = sum(split)
+        if total == 0:
+            parser.error("--draft-split requires at least one worker")
+        config["mechanism_drafts"] = total
+        config["draft_splits"][str(total)] = split
     config.setdefault("dataset_assignment", "replicate")
     node_gammas = config.setdefault("node_gammas", {})
     if not isinstance(node_gammas, dict):
@@ -377,10 +574,11 @@ def main():
             if not 1 <= depth <= 999_999_999:
                 parser.error(f"node{node} gamma must be a positive integer of at most 9 digits")
             node_gammas[f"node{node}"] = depth
+            policy = config.get("gamma_policy")
+            if isinstance(policy, dict) and isinstance(policy.setdefault("nodes", {}), dict):
+                policy["nodes"][f"node{node}"] = depth
     overrides = {key: getattr(args, key) for key in WINDOW_DEFAULTS if getattr(args, key) is not None}
     if args.stage in {"four_methods", "all"}:
-        if args.stage == "four_methods" and args.workload and args.workload != ["M4"]:
-            parser.error("four_methods uses HumanEval (--workload M4)")
         for key, default in WINDOW_DEFAULTS.items():
             setting = os.environ.get(key.upper())
             if key in overrides:

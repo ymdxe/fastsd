@@ -16,6 +16,36 @@ from src.fastsd_scheduler import (
     update_length_thresholds,
     wait_priority_term,
 )
+from src.standard_sd_planner import plan_standard_sd
+
+
+class StandardSDPlannerTests(unittest.TestCase):
+    def test_backfills_behind_proposal_that_does_not_fit(self):
+        prefill = WorkItem("prefill", 0, "prefill", "long", total_tokens=4092)
+        blocked = WorkItem("large", 1, "verify", "short", total_tokens=4, bridge_pending=1)
+        first_fit = WorkItem("fit", 2, "verify", "short", total_tokens=2, bridge_pending=1)
+        last_fit = WorkItem("last", 3, "prefill", "short", total_tokens=2)
+        stats = {}
+        plan = plan_standard_sd([prefill, blocked, first_fit, last_fit], batch_size=128, token_budget=4096, stats=stats)
+        self.assertEqual(plan.selected_work_ids, ["prefill", "fit", "last"])
+        self.assertEqual(plan.used_tokens, 4096)
+        self.assertEqual(plan.prefill_slices[-1].draft_token_count, 1)
+        self.assertEqual(stats["token_budget_skips"], [dict(work_id="large", proposal_tokens=4, bridge_tokens=1,
+                                                           budget_left=4, selected_count=1)])
+        self.assertEqual((stats["pending_ready_count"], stats["selected_count"], stats["backfilled_count"]), (4, 3, 2))
+        self.assertEqual(blocked.cursor, 0)
+        next_plan = plan_standard_sd([blocked, first_fit], batch_size=128, token_budget=4096)
+        self.assertEqual(next_plan.selected_work_ids[0], "large")
+        self.assertEqual(next_plan.verify_slices[0].forward_token_count, 5)
+
+    def test_kv_rejection_allows_later_admissible_request(self):
+        items = [WorkItem(str(i), i, "verify", "short", total_tokens=4) for i in range(3)]
+        stats = {}
+        plan = plan_standard_sd(items, batch_size=3, token_budget=32,
+                                admit_kv=lambda item, _: item.proc_id != 1, stats=stats)
+        self.assertEqual(plan.selected_work_ids, ["0", "2"])
+        self.assertEqual(stats["kv_rejections"], 1)
+        self.assertEqual(stats["token_budget_skip_count"], 0)
 
 
 class FastSDSchedulerTests(unittest.TestCase):

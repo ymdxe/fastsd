@@ -1,12 +1,21 @@
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.zjh_ab.final_campaign import ROOT, build_plan, launcher_environment
 from scripts.zjh_ab.final_report import METRICS, calibrate, collect, csv_write, goodput, json_lines, read_csv, transfer_rows
 from scripts.zjh_ab.final_workload import replicate, shard
+from src.draft_work_queue import DraftWorkQueue
+from src.experiment_datasets import resolve_placement, worker_dataset
+from src.experiment_devices import configured_worker_devices, parse_node4_draft_layout
+from src.final_metrics import TTFT_BASIS, TokenRecorder, record_worker_gamma
 from src.specedge_scheduler import WorkerInbox, run_dynamic_fifo
 
 
@@ -14,10 +23,70 @@ class FinalCampaignTests(unittest.TestCase):
     def setUp(self):
         self.config = json.loads((ROOT / "configs/evaluation/fastsd_final.example.json").read_text())
 
-    def test_final_config_uses_shared_sampling_and_automatic_token_budget(self):
+    def test_central_queue_replays_claims_and_shares_the_static_trace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            source = run / "humaneval.jsonl"
+            source.write_text('{"task_id":"original","prompt":"example"}\n')
+            split = [1, 1, 0, 0]
+            replicate("humaneval", source, run / "static", 1.6, 1234, split)
+            replicate("humaneval", source, run / "central", 1.6, 1234, split, central=True)
+            manifest = run / "central/all/humaneval.jsonl"
+            plan = json_lines(manifest)
+            static = json_lines(run / "static/all/humaneval.jsonl")
+            self.assertEqual(plan, [{k: v for k, v in row.items() if k not in {"final_node", "final_proc_id"}}
+                                    for row in static])
+            gate = run / "gate"
+            claims = run / "claims.csv"
+            queue = DraftWorkQueue("run", manifest, gate, claims, split)
+            self.assertEqual(queue.claim("run", "node2", 0, 1)["status"], "wait")
+            gate.write_text("1000\n1900\n")
+            with patch("src.draft_work_queue.time.time", return_value=1000):
+                self.assertEqual(queue.claim("run", "node2", 0, 1)["status"], "wait")
+            with patch("src.draft_work_queue.time.time", return_value=1100), ThreadPoolExecutor(4) as pool:
+                jobs = [pool.submit(queue.claim, "run", node, 0, 1) for node in ("node1", "node2") * 2]
+                first, second, retry_first, retry_second = [job.result() for job in jobs]
+                self.assertEqual((first, second), (retry_first, retry_second))
+                self.assertNotEqual(first["request"]["sample_id"], second["request"]["sample_id"])
+                self.assertEqual(queue.claim("run", "node2", 0, 2)["status"], "done")
+            self.assertEqual([row["sample_id"] for row in read_csv(claims)], [row["sample_id"] for row in plan])
+            with patch("src.draft_work_queue.time.time", return_value=1900):
+                self.assertEqual(queue.claim("run", "node2", 0, 1)["status"], "done")
+
+    def test_snapshot_uses_the_actual_central_queue_claimant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            spec = dict(run_id="fixture", config_id="snapshot", method="fastsd_central_queue",
+                        dataset_assignment="central", draft_split=[1, 1, 0, 0], requests=2,
+                        duration_s=900, warmup_s=60, grace_s=0, max_round_s=1800, snapshot_lookback_s=30)
+            plan = [dict(sample_id=sample_id, request_id=sample_id, scheduled_arrival_s=offset)
+                    for sample_id, offset in [("humaneval-node1-d000-s000000", 860), ("unclaimed", 950)]]
+            (run / "measurement-start").write_text("1000")
+            (run / "window-stop-epoch").write_text("1900")
+            (run / "snapshot-stop-triggered").touch()
+            trace = run / "target/final_trace"
+            trace.mkdir(parents=True)
+            (trace / "trace-summary-fixture.json").write_text('{"written": 0}')
+            (run / "target/scheduler_metrics.json").write_text('{"fastsd_scheduler":{"metrics_status":"complete"}}')
+            owner = dict(run_id="fixture", node="node2", proc_id=0, sample_id=plan[0]["sample_id"])
+            csv_write(run / "target/draft_claims.csv", [{**owner, "claim_seq": 1, "claimed_epoch_s": 1860}])
+            csv_write(run / "raw/node2/tokens-0.csv", [
+                {**owner, "elapsed_s": 875, "output_position": 2, "output_tokens": 2, "ttft_ms": 15000},
+            ])
+            (run / "raw/node2/starts-0.jsonl").write_text(json.dumps({**owner, "started_epoch_s": 1860}) + "\n")
+            self.assertEqual(collect(run, spec, plan), 0)
+            claimed, unclaimed = read_csv(run / "csv/requests.csv")
+            self.assertEqual((claimed["node"], claimed["status"]), ("node2", "cancelled"))
+            self.assertEqual((unclaimed["node"], unclaimed["status"]), ("", "missing"))
+            idle, active = read_csv(run / "csv/draft_dispatch.csv")
+            self.assertEqual((idle["n_claimed"], active["n_claimed"], active["n_started"]), ("0", "1", "1"))
+            summary = json.loads((run / "window_summary.json").read_text())
+            self.assertEqual((summary["n_claimed"], summary["n_unclaimed"], summary["n_snapshot_tokens"]), (1, 1, 2))
+
+    def test_final_config_uses_shared_sampling_and_fixed_token_budget(self):
         rows, _ = build_plan(self.config, "main", ["M1"])
         for row in rows:
-            self.assertEqual(row["token_budget"], row["batch_size"] * (row["target_gamma"] + 1))
+            self.assertEqual(row["token_budget"], 4096)
             self.assertEqual(row["kv_budget_mib"], self.config["kv_budget_mib"][row["pressure"]])
             env = launcher_environment(self.config, row, Path("/report"), Path("/spec.json"), "test")
             self.assertEqual(env["DIAG_KV_BUDGET_MB"], str(row["kv_budget_mib"]))
@@ -64,7 +133,7 @@ class FinalCampaignTests(unittest.TestCase):
         self.assertEqual({(r["requests"], r["dataset_assignment"], r["repetition"]) for r in rows},
                          {(164 * sum(counts), "replicate", 1)})
         self.assertEqual({tuple(r["request_split"]) for r in rows}, {tuple(164 * count for count in counts)})
-        self.assertEqual({r["snapshot_lookback_s"] for r in rows}, {30})
+        self.assertEqual({(r["duration_s"], r["snapshot_lookback_s"], r["max_round_s"]) for r in rows}, {(2400, 600, 3600)})
         self.assertEqual({r["grace_s"] for r in rows}, {0})
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "load"
@@ -85,18 +154,224 @@ class FinalCampaignTests(unittest.TestCase):
                 if count:
                     self.assertEqual((output / f"node{node}/humaneval.jsonl").read_bytes(), source_bytes)
 
-    def test_four_methods_pass_node_gammas_and_size_budget_for_active_nodes(self):
+    def test_dataset_placement_shares_arrival_order_and_request_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = {"humaneval": (1, {"prompt": "write code"}), "mgsm": (2, {"question": "solve"}),
+                     "mt_bench": (3, {"turns": ["start", "continue"]}), "gsm8k": (4, {"question": "count"})}
+            sources = {}
+            for name, (count, sample) in cases.items():
+                path = root / f"{name}.jsonl"
+                path.write_text("".join(json.dumps(dict(sample, task_id=i)) + "\n" for i in range(count)))
+                sources[name] = str(path)
+            placement = dict(default="humaneval", nodes={"node2": "mgsm", "node4": "gsm8k"},
+                             workers={"node4": {"0-0": "mt_bench"}}, sources=sources)
+            split = [1, 1, 0, 2]
+            self.config.update(dataset_placement=placement, mechanism_drafts=4)
+            self.config["draft_splits"]["4"] = split
+            self.config["workloads"]["M4"]["dataset_source"] = sources["humaneval"]
+            runs, skipped = build_plan(self.config, "four_methods")
+            self.assertEqual(len(runs), 4)
+            self.assertFalse(skipped)
+            source = Path(sources["humaneval"])
+            expected = None
+            for row in runs:
+                self.assertEqual(row["request_split"], [1, 2, 0, 7])
+                self.assertEqual(row["worker_dataset_map"]["node4"], ["mt_bench", "gsm8k"])
+                output = root / row["method"]
+                replicate("humaneval", source, output, row["offered_rate_rps"], row["seed"], split, placement=placement)
+                manifest = json_lines(output / "all/humaneval.jsonl")
+                if expected is None:
+                    expected = manifest
+                self.assertEqual(manifest, expected)
+                self.assertEqual(len({item["sample_id"] for item in manifest}), 10)
+                for node, names in row["worker_dataset_map"].items():
+                    for worker, name in enumerate(names):
+                        self.assertEqual(worker_dataset(output / node, "humaneval", worker, len(names)), name)
+                        entries = [item for item in manifest if (item["final_node"], item["final_proc_id"]) == (node, worker)]
+                        self.assertEqual([item["source_index"] for item in entries], list(range(cases[name][0])))
+                        self.assertTrue(all(item["dataset"] == name for item in entries))
+                        self.assertEqual((output / node / f"{name}.jsonl").read_bytes(), Path(sources[name]).read_bytes())
+                        self.assertEqual(json.loads((output / node / f"arrivals-{worker}.json").read_text()),
+                                         [[item["campaign_index"], item["scheduled_arrival_s"]] for item in entries])
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                resolve_placement("humaneval", source, split, dict(workers={"node4": {"0": "mgsm", "0-1": "gsm8k"}}))
+
+    def test_four_methods_pass_node_gammas_and_measure_active_depth(self):
         self.config.update(gamma=8, batch_size=32, token_budget=None)
         self.config["draft_splits"][str(self.config["mechanism_drafts"])] = [30, 8, 90, 0]
         uniform, _ = build_plan(self.config, "four_methods")
-        self.config["node_gammas"] = {"node1": 4, "node3": 16, "node4": 32}
+        self.config["node_gammas"] = {"node1": 4, "node2": 6, "node3": 12, "node4": 16}
         mixed, _ = build_plan(self.config, "four_methods")
         for before, after in zip(uniform, mixed):
             self.assertNotEqual(before["config_id"], after["config_id"])
-            self.assertEqual(after["target_gamma"], 16)
-            self.assertEqual(after["token_budget"], 32 * (16 + 1))
+            self.assertEqual(before["target_gamma"], 8)
+            self.assertEqual(after["target_gamma"], 12)
+            self.assertEqual(after["token_budget"], 4096)
             env = launcher_environment(self.config, after, Path("/report"), Path("/spec.json"), "test")
-            self.assertEqual([env[f"N{node}_GAMMA"] for node in range(1, 5)], ["4", "8", "16", "32"])
+            self.assertEqual([env[f"N{node}_GAMMA"] for node in range(1, 5)], ["4", "6", "12", "16"])
+
+    def test_worker_gamma_drives_campaign_and_target_plan(self):
+        self.config.update(mechanism_drafts=72, node_gammas={"node3": 12}, runall_controller="npu")
+        self.config["draft_splits"]["72"] = [0, 0, 72, 0]
+        legacy, _ = build_plan(self.config, "four_methods", method_filter=["specedge"])
+        self.config["gamma_policy"] = {
+            "mode": "node_worker_length", "default": 6, "nodes": {"node3": 16},
+            "workers": {"node3": {"0-35": 8, "36-71": 6, "72": 16}, "node4": {"0": 16}},
+        }
+        for method in ("specedge", "standard_sd", "no_prefetch", "no_robin"):
+            with self.subTest(method=method):
+                rows, _ = build_plan(self.config, "four_methods", method_filter=[method])
+                row, = rows
+                self.assertEqual(row["target_gamma"], 8)
+                self.assertEqual(row["node_gamma_map"]["node3"], 16)
+                self.assertEqual(row["effective_gamma_histogram"], {"6": 36, "8": 36})
+                self.assertEqual(row["worker_gamma_map"]["node3"]["35"], 8)
+                self.assertEqual(row["worker_gamma_map"]["node3"]["36"], 6)
+                self.assertEqual(row["token_budget"], 4096)
+        row, = build_plan(self.config, "four_methods", method_filter=["specedge"])[0]
+        self.assertNotEqual(row["config_id"], legacy[0]["config_id"])
+        env = launcher_environment(self.config, row, Path("/report"), Path("/spec.json"), "test")
+        env["LOCAL_PY"] = "python3"
+        launch = subprocess.check_output(["bash", "scripts/zjh_ab/runall_five.sh", "--plan"], cwd=ROOT, env=env, text=True)
+        assignment = next(line for line in launch.splitlines() if line.startswith("gamma_assignment="))
+        self.assertEqual(json.loads(assignment.split("=", 1)[1])["worker_gamma_map"], row["worker_gamma_map"])
+        self.assertIn("target_gamma=8", launch)
+        self.config["token_budget"] = 16
+        self.config["gamma_policy"]["workers"]["node3"]["0-35"] = 16
+        with self.assertRaisesRegex(ValueError, "maximum active gamma"):
+            build_plan(self.config, "four_methods", method_filter=["standard_sd"])
+        self.config["token_budget"] = 4096
+        self.config["gamma_policy"]["workers"]["node3"]["35"] = 6
+        with self.assertRaisesRegex(ValueError, "overlapping worker gamma"):
+            build_plan(self.config, "four_methods")
+
+    def test_m2_npu_campaign_plan_matches_runall_five(self):
+        scripts = ROOT / "scripts/zjh_ab"
+        env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3"}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
+            output = Path(directory) / "results"
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods",
+                       "--plan", "--output", str(output), "--workload", "M2", "--draft-split", "1,1,1,1",
+                       "--n4-draft-devices", "2", "--batch-size", "32", "--gamma", "8",
+                       "--n1-gamma", "4", "--n2-gamma", "6", "--n3-gamma", "12", "--n4-gamma", "16"]
+            plan = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
+            rows = [json.loads(line) for line in plan.splitlines()]
+            self.assertFalse(output.exists())
+            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            for row in rows:
+                with self.subTest(method=row["method"]):
+                    launch_env = launcher_environment(self.config, row, output, output / "spec.json", "test")
+                    self.assertNotIn("N4_TARGET_URL", launch_env)
+                    launch = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
+                                                     cwd=ROOT, env=launch_env, text=True, timeout=15)
+                    self.assertIn("gpu=0,1 tp=2", launch)
+                    self.assertIn("gamma=8 token_budget=4096 target_backend=npu", launch)
+                    self.assertIn("target_gamma=16 n1_gamma=4 n2_gamma=6 n3_gamma=12 n4_gamma=16", launch)
+                    self.assertNotIn("target_launch_blocked=", launch)
+            override = json.loads(subprocess.check_output(command + ["--method", "fastsd", "--token-budget", "2048"],
+                                                          cwd=ROOT, env=env, text=True, timeout=15))
+            self.assertEqual(override["token_budget"], 2048)
+
+    def test_snapshot_accepts_both_fastsd_ablations(self):
+        scripts = ROOT / "scripts/zjh_ab"
+        env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3"}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
+            output = Path(directory) / "results"
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
+                       "--output", str(output), "--workload", "M4", "--method", "no_prefetch", "--method", "no_robin"]
+            plans = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
+            no_prefetch, no_robin = [json.loads(line) for line in plans.splitlines()]
+            expected = [(no_prefetch, "no_prefetch fastsd-noprefetch disabled", "robin", "demand_only"),
+                        (no_robin, "no_robin fastsd-norobin h1", "standard_sd_fifo", "h1")]
+            for row, round_name, planner, restore in expected:
+                self.assertEqual((row["batch_planner"], row["kv_restore_mode"]), (planner, restore))
+                launch_env = launcher_environment(self.config, row, output, output / "spec.json", "ablation-test")
+                launch = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
+                                                 cwd=ROOT, env=launch_env, text=True, timeout=15)
+                self.assertIn(round_name, launch.splitlines())
+                self.assertIn(f"batch_planner={planner} kv_restore_mode={restore}", launch.splitlines())
+                self.assertNotIn("target_launch_blocked=", launch)
+            self.assertFalse(output.exists())
+
+    def test_node4_layout_combines_cpu_and_exact_physical_card_counts(self):
+        scripts = ROOT / "scripts/zjh_ab"
+        env = dict(PATH=os.environ["PATH"], RUNALL_CONTROLLER="npu", LOCAL_PY=sys.executable)
+        layout = "cpu=40,5=8,6=9,7=9"
+        _, cards, physical, logical = parse_node4_draft_layout(layout, 66)
+        self.assertEqual(cards, ["5", "6", "7"])
+        self.assertEqual(physical, ["cpu"] * 40 + ["npu:5"] * 8 + ["npu:6"] * 9 + ["npu:7"] * 9)
+        self.assertEqual(logical, ["cpu"] * 40 + ["npu:0"] * 8 + ["npu:1"] * 9 + ["npu:2"] * 9)
+        with patch.dict(os.environ, FASTSD_WORKER_DEVICES=json.dumps(logical), ASCEND_RT_VISIBLE_DEVICES="5,6,7"):
+            self.assertEqual(configured_worker_devices(66), logical)
+            self.assertEqual(configured_worker_devices(66, visible_cards=cards), logical)
+        with self.assertRaisesRegex(ValueError, "expected 66"):
+            parse_node4_draft_layout("cpu=40,5=8", 66)
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
+            output = Path(directory) / "results"
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
+                       "--output", str(output), "--workload", "M2", "--draft-split", "10,10,40,66",
+                       "--n4-draft-layout", layout]
+            rows = [json.loads(line) for line in subprocess.check_output(command, cwd=ROOT, env=env, text=True).splitlines()]
+            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            for row in rows:
+                self.assertEqual(row["drafts"], 126)
+                self.assertEqual(row["n4_worker_device_map"], physical)
+                launch_env = launcher_environment(self.config, row, output, output / "spec.json", "mixed-devices")
+                result = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
+                                                 cwd=ROOT, env=launch_env, text=True)
+                self.assertIn("gpu=0,1 tp=2", result)
+                self.assertIn("draft_cpu=node4 workers=40\ndraft_npu=5 workers=8\ndraft_npu=6 workers=9\ndraft_npu=7 workers=9", result)
+            self.assertFalse(output.exists())
+
+    def test_m4_npu_plan_runs_single_chain_and_native_ar(self):
+        scripts = ROOT / "scripts/zjh_ab"
+        env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3",
+               "TARGET_TP_SIZE": "2", "TARGET_TP_GPUS": "0,1"}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
+            output = Path(directory) / "results"
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
+                       "--output", str(output), "--workload", "M4", "--draft-split", "1,1,1,1",
+                       "--n4-draft-devices", "2",
+                       "--n1-gamma", "4", "--n2-gamma", "6", "--n3-gamma", "12", "--n4-gamma", "16",
+                       "--specedge-max-context", "1536", "--specedge-kv-block-tokens", "32",
+                       "--ar-prefill-chunk-tokens", "96"]
+            plan = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
+            rows = [json.loads(line) for line in plan.splitlines()]
+            self.assertFalse(output.exists())
+            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            self.assertEqual({(row["dataset"], row["max_tokens"], row["token_budget"]) for row in rows},
+                             {("humaneval", 400, 4096)})
+            ar, _, specedge, _ = rows
+            self.assertEqual(specedge["draft_structure"], "single_chain")
+            self.assertEqual(specedge["specedge_max_context"], 1536)
+            self.assertEqual((specedge["specedge_kv_layout"], specedge["specedge_kv_block_tokens"]), ("paged", 32))
+            for row, expected in ((ar, ("ar ar disabled", "target_runtime=cloud_service target_mode=ar "
+                                             "ar_scheduler=decode_first_continuous_batching ar_prefill_chunk_tokens=96")),
+                                  (specedge, ("specedge specedge-single-chain lru",
+                                              "target_runtime=specedge-single-chain specedge_max_context=1536 specedge_kv_block_tokens=32"))):
+                with self.subTest(method=row["method"]):
+                    launch_env = launcher_environment(self.config, row, output, output / "spec.json", "m4-test")
+                    launch = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
+                                                     cwd=ROOT, env=launch_env, text=True, timeout=15)
+                    self.assertIn("target_model=/home/zhangh/models/deepseek-coder-6.7b-instruct", launch)
+                    self.assertIn("n4_draft_model=/home/zhangh/models/deepseek-coder-1.3b-instruct", launch)
+                    self.assertIn("dataset=humaneval", launch)
+                    self.assertIn("max_tokens=400", launch)
+                    self.assertIn("gpu=0,1 tp=2", launch)
+                    self.assertIn("target_gamma=16 n1_gamma=4 n2_gamma=6 n3_gamma=12 n4_gamma=16", launch)
+                    for line in expected:
+                        self.assertIn(line, launch.splitlines())
+                    self.assertNotIn("target_launch_blocked=", launch)
+
+            for option, value, message in (("--specedge-max-context", "417", "SPECEDGE_MAX_CONTEXT"),
+                                           ("--specedge-kv-block-tokens", "0", "specedge_kv_block_tokens"),
+                                           ("--kv-budget-mb", "0", "positive budget")):
+                invalid = subprocess.run(command + ["--method", "specedge", option, value], cwd=ROOT, env=env,
+                                         text=True, capture_output=True, timeout=15)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn(message, invalid.stderr)
 
     def test_window_uses_qualified_completions_and_preserves_unfinished_requests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -136,6 +411,10 @@ class FinalCampaignTests(unittest.TestCase):
             spec = dict(run_id="fixture", config_id="snapshot", method="fastsd", dataset_assignment="replicate",
                         duration_s=900, warmup_s=60, grace_s=0, max_round_s=1800, requests=1,
                         snapshot_lookback_s=30)
+            raw = run / "raw/node1"
+            raw.mkdir(parents=True)
+            with patch.dict(os.environ, FASTSD_FINAL_RUN_ID="fixture", FASTSD_FINAL_NODE="node1"):
+                record_worker_gamma(raw, 0, 8)
             plan = [dict(sample_id="0", request_id="0", final_node="node1", final_proc_id=0,
                          scheduled_arrival_s=860, campaign_index=0)]
             (run / "measurement-start").write_text("1000")
@@ -147,7 +426,16 @@ class FinalCampaignTests(unittest.TestCase):
             trigger.touch()
             trace = run / "target/final_trace"
             trace.mkdir(parents=True)
-            (trace / "trace-summary-fixture.json").write_text('{"written": 0}')
+            (trace / "trace-summary-fixture.json").write_text('{"written": 5}')
+            trace_rows = [
+                dict(kind="window_forward_done", epoch_ns=1500 * 10**9, batch_size=120, batch_tokens=4096),
+                dict(kind="window_forward_done", epoch_ns=1876 * 10**9, batch_size=42, batch_tokens=512),
+                dict(kind="plan_built", plan_kind="admission", epoch_ns=1875 * 10**9, duration_ms=4),
+                dict(kind="plan_built", plan_kind="lookahead", epoch_ns=1877 * 10**9, duration_ms=10),
+                dict(kind="kv_rebalance", epoch_ns=1875 * 10**9, duration_ms=2, protected_count=38,
+                     deficit_bytes=1024, residual_deficit_bytes=1024, eligible_victim_count=0),
+            ]
+            csv_write(trace / "events-fixture.csv", [dict(raw_json=json.dumps(row)) for row in trace_rows])
             (run / "target/scheduler_metrics.json").write_text('{"fastsd_scheduler":{"metrics_status":"complete"}}')
             key = dict(run_id="fixture", node="node1", proc_id=0, sample_id="0")
             csv_write(run / "raw/node1/tokens-0.csv", [
@@ -156,14 +444,29 @@ class FinalCampaignTests(unittest.TestCase):
                 {**key, "elapsed_s": 900, "output_position": 8, "output_tokens": 3, "output_gap_ms": 24000},
             ])
             (run / "raw/node1/starts-0.jsonl").write_text(json.dumps(
-                dict(sample_id="0", node="node1", proc_id=0, started_epoch_s=1860)) + "\n")
+                dict(sample_id="0", node="node1", proc_id=0, started_epoch_s=1872)) + "\n")
+            (run / "cpu_preflight.txt").write_text("CPU preflight node=node1 host=fixture nproc=8 load1=3.50 status=ok\n")
+            csv_write(run / "raw/node1/host_samples.csv", [dict(timestamp_epoch_s=1500, cpu_util_pct=100),
+                                                          dict(timestamp_epoch_s=1872, cpu_util_pct=40)])
             self.assertEqual(collect(run, spec, plan), 0)
             summary = json.loads((run / "window_summary.json").read_text())
             self.assertEqual(summary["n_ok"], 0)
+            self.assertEqual(summary["observed_worker_gamma_histogram"], {"8": 1})
+            worker, = read_csv(run / "csv/worker_gammas.csv")
+            self.assertEqual((worker["node"], worker["proc_id"], worker["worker_gamma"]), ("node1", "0", "8"))
             self.assertEqual(summary["n_cancelled"], 1)
             request, = read_csv(run / "csv/requests.csv")
             self.assertEqual((request["status"], request["stop_reason"]), ("cancelled", "snapshot_reached"))
             self.assertEqual(summary["n_snapshot_tokens"], 5)
+            self.assertEqual(summary["target_peak_batch_size"], 120)
+            self.assertEqual(summary["diagnostic_peak_batch_size"], 42)
+            self.assertEqual(summary["diagnostic_forward_count"], 1)
+            self.assertEqual(summary["diagnostic_plan_ms_p95"], 4)
+            self.assertEqual(summary["diagnostic_lookahead_ms_p95"], 10)
+            self.assertEqual(summary["diagnostic_rebalance_no_victim_count"], 1)
+            node, = [row for row in read_csv(run / "csv/diagnostic_nodes.csv") if row["node"] == "node1"]
+            self.assertEqual((node["preflight_load1"], node["cpu_util_avg_pct"], node["n_started"], node["n_completed"]),
+                             ("3.5", "40.0", "1", ""))
             self.assertEqual(summary["throughput_tok_s"], 5 / 30)
             self.assertEqual((summary["goodput_s"], summary["goodput_tok_s"]), (5 / 30, 5 / 30))
             self.assertNotIn("goodput_req_s", summary)
@@ -191,6 +494,103 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertIsNone(summary["goodput_tok_s"])
             request, = read_csv(run / "csv/requests.csv")
             self.assertEqual(request["stop_reason"], "max_round_reached")
+
+    def test_completion_and_snapshot_use_separate_latency_and_token_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            spec = dict(run_id="fixture", config_id="dual", method="fastsd", dataset_assignment="replicate",
+                        duration_s=2400, warmup_s=60, grace_s=0, max_round_s=3600, requests=4,
+                        snapshot_lookback_s=600, ttft_basis=TTFT_BASIS)
+            schedule = {"early": 10, "boundary": 1790, "cutoff": 2398, "inflight": 1700}
+            starts = {"early": 60, "boundary": 1795, "cutoff": 2398, "inflight": 1800}
+            plan = [dict(sample_id=name, request_id=name, final_node="node1", final_proc_id=worker,
+                         scheduled_arrival_s=arrival, campaign_index=worker)
+                    for worker, (name, arrival) in enumerate(schedule.items())]
+            (run / "measurement-start").write_text("1000")
+            (run / "window-stop-epoch").write_text("3400")
+            (run / "window-drain-epoch").write_text("3400")
+            (run / "snapshot-stop-triggered").touch()
+            trace = run / "target/final_trace"
+            trace.mkdir(parents=True)
+            (run / "target/scheduler_metrics.json").write_text('{"fastsd_scheduler":{"metrics_status":"complete"}}')
+            (trace / "trace-summary-test.json").write_text('{"written":1}')
+            csv_write(trace / "events-test.csv", [dict(raw_json=json.dumps(dict(kind="window_forward_done",
+                       epoch_ns=2800 * 10**9, batch_size=2, batch_tokens=4)))])
+
+            for worker, (name, first, last, completion) in enumerate((
+                ("early", 90, 100, 110), ("boundary", 1799, 1800, 1800),
+                ("cutoff", 2399, 2400, 2400), ("inflight", 1801, 1802, None),
+            )):
+                key = dict(run_id="fixture", node="node1", proc_id=worker, sample_id=name)
+                later_tokens = 2 if completion is None else 1
+                raw = run / "raw/node1"
+                raw.mkdir(parents=True, exist_ok=True)
+                with patch.dict(os.environ, FASTSD_FINAL_RUN_ID="fixture", FASTSD_FINAL_NODE="node1"):
+                    recorder = TokenRecorder(raw, worker, plan[worker], 1000, worker_start=1000 + starts[name])
+                    recorder.record(1000 + first, 1)
+                    recorder.record(1000 + last, 1 + later_tokens)
+                ttft = (first - starts[name]) * 1000
+                measured = read_csv(raw / f"tokens-{worker}.csv")[0]
+                self.assertEqual(float(measured["ttft_ms"]), ttft)
+                self.assertEqual(float(measured["arrival_ttft_ms"]), (first - schedule[name]) * 1000)
+                if completion is not None:
+                    e2e = (completion - schedule[name]) * 1000
+                    csv_write(run / f"raw/node1/requests-{worker}.csv", [
+                        dict(key, status="ok", success=True, generated_tokens=2, completion_epoch_s=1000 + completion,
+                             ttft_ms=ttft, ttft_basis=TTFT_BASIS, tpot_ms=(completion - first) * 1000, e2e_ms=e2e),
+                    ])
+                else:
+                    (run / f"raw/node1/starts-{worker}.jsonl").write_text(
+                        json.dumps(dict(key, started_epoch_s=2800)) + "\n")
+
+            self.assertEqual(collect(run, spec, plan), 0)
+            summary = json.loads((run / "window_summary.json").read_text())
+            self.assertEqual((summary["n_ok"], summary["n_snapshot_completed"], summary["n_snapshot_tokens"]), (2, 1, 5))
+            self.assertEqual(summary["completion_throughput_tok_s"], 4 / 2340)
+            self.assertEqual(summary["snapshot_throughput_tok_s"], 5 / 600)
+            self.assertEqual(summary["completion_ttft_avg_ms"], 17000)
+            self.assertEqual(summary["completion_tpot_avg_ms"], 10500)
+            self.assertEqual(summary["completion_e2e_avg_ms"], 55000)
+            self.assertEqual(summary["snapshot_ttft_avg_ms"], 1000)
+            self.assertAlmostEqual(summary["snapshot_tpot_avg_ms"], 2000 / 3)
+            self.assertEqual(summary["snapshot_e2e_p95_ms"], 10000)
+            self.assertEqual(summary["e2e_p95_ms"], summary["snapshot_e2e_p95_ms"])
+            requests = {row["sample_id"]: row for row in read_csv(run / "csv/requests.csv")}
+            self.assertEqual([key for key, row in requests.items() if row["snapshot_e2e_included"] == "True"], ["boundary"])
+
+    def test_vllm_snapshot_uses_native_metrics_without_fastsd_trace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            target = run / "target"
+            target.mkdir()
+            spec = dict(run_id="ar", config_id="vllm", method="ar", dataset_assignment="replicate",
+                        duration_s=2400, warmup_s=60, grace_s=0, max_round_s=3600, requests=1,
+                        snapshot_lookback_s=600)
+            plan = [dict(sample_id="s1", final_node="node1", final_proc_id=0, campaign_index=0,
+                         scheduled_arrival_s=1799)]
+            (run / "measurement-start").write_text("1000")
+            (run / "window-stop-epoch").write_text("3400")
+            (run / "window-drain-epoch").write_text("3400")
+            (run / "snapshot-stop-triggered").touch()
+            (target / "scheduler_metrics.json").write_text(json.dumps(dict(fastsd_scheduler=dict(
+                target_runtime="vllm", telemetry_source="vllm_prometheus", metrics_status="complete"))))
+            csv_write(target / "vllm_metrics.csv", [dict(run_id="ar", timestamp_epoch_s=2801,
+                                                       metric="generation_tokens_total", value=2)])
+            key = dict(run_id="ar", node="node1", proc_id=0, sample_id="s1")
+            csv_write(run / "raw/node1/tokens-0.csv", [
+                dict(key, elapsed_s=1800, output_position=1, output_tokens=1, ttft_ms=1000),
+                dict(key, elapsed_s=1801, output_position=2, output_tokens=1, output_gap_ms=1000),
+            ])
+            self.assertEqual(collect(run, spec, plan), 0)
+            summary = json.loads((run / "window_summary.json").read_text())
+            self.assertEqual(summary["target_runtime"], "vllm")
+            self.assertTrue(summary["target_metrics_complete"])
+            self.assertEqual(summary["snapshot_throughput_tok_s"], 2 / 600)
+            self.assertIsNone(summary["target_forward_count"])
+            self.assertIsNone(summary["io_stall_s"])
+            metric, = read_csv(run / "csv/vllm_metrics.csv")
+            self.assertEqual(metric["config_id"], "vllm")
+            self.assertEqual(collect(run, {**spec, "run_id": "other"}, plan), 1)
 
     def test_specedge_snapshot_releases_a_sealed_batch_without_forward(self):
         inbox = WorkerInbox()

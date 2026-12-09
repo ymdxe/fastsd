@@ -14,10 +14,23 @@ def model_config(path):
 
 
 def model_class(config):
-    from model.llama import LlamaForCausalLM
-    from model.qwen3 import Qwen3ForCausalLM
+    if config.model_type == "llama":
+        # DeepSeek-Coder 6.7B/1.3B Instruct are Llama checkpoints. The official
+        # SpecEdge Llama forward uses the checkpoint's RoPE and explicit KV slots.
+        from model.llama import LlamaForCausalLM
 
-    return {"qwen3": Qwen3ForCausalLM, "llama": LlamaForCausalLM}[config.model_type]
+        return LlamaForCausalLM
+    if config.model_type == "qwen3":
+        from model.qwen3 import Qwen3ForCausalLM
+
+        return Qwen3ForCausalLM
+    raise ValueError(f"SpecEdge architecture {config.model_type!r} unsupported")
+
+
+def validate_model_context(config, max_len):
+    if max_len > config.max_position_embeddings:
+        raise ValueError(f"SpecEdge context {max_len} exceeds model max_position_embeddings "
+                         f"{config.max_position_embeddings} for {config.name_or_path}")
 
 
 def load_model(path, config, device, dtype):

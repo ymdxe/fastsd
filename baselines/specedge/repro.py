@@ -150,7 +150,8 @@ def recommend_depth(verify_ms: float, draft_ms: float, rtt_ms: float) -> int:
 def _git_revision() -> str | None:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(OFFICIAL_ROOT), "rev-parse", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(OFFICIAL_ROOT),
             check=True,
             capture_output=True,
             text=True,

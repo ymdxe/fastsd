@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -16,6 +17,9 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from cloud.cloud_service import CloudTargetWorker
 from src import engine
+from src.cache_residency import ResidencyManager
+from src.fastsd_scheduler import WorkItem, predict_next_plan
+from src.prefetch_driven import revalidate_batch
 from src.util import parse_arguments
 
 
@@ -52,6 +56,92 @@ class LauncherIntegration(unittest.TestCase):
 
 
 class TargetIntegration(unittest.TestCase):
+    def test_frozen_batch_rejects_a_stale_h1_worker_before_ready(self):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", "fastsd",
+                "--freeze_prefetch_batch", "--kv_residency_reclaim_policy", "budget",
+                "--kv_residency_budget_mb", "1", "--kv_prefetch_implementation", "h1",
+                "--target_device", "cpu", "--exp_name", temp]))
+            args = parse_arguments()
+            args.vocab_size = 32
+            worker = CloudTargetWorker(args)
+            stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+            stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+            stack.enter_context(patch.object(engine, "H1Prefetcher", object))
+            ready = stack.enter_context(patch.object(worker, "_service_ready_callback", create=True))
+            with self.assertRaisesRegex(RuntimeError, r"H1Prefetcher\.budget_source"):
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), {})
+            ready.assert_not_called()
+
+    @torch.no_grad()
+    def test_ar_budget_lru_discards_kv_at_eos(self):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+        eos = int(model(torch.tensor([[1, 2]])).logits[0, -1].argmax())
+
+        class Tokenizer:
+            eos_token_id = eos
+            pad_token_id = 0
+
+            def __call__(self, text, **kwargs):
+                return {"input_ids": torch.tensor([[1, 2]])}
+
+            def decode(self, ids, **kwargs):
+                return ""
+
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", "vanilla",
+                "--kv_residency_reclaim_policy", "budget", "--kv_residency_victim_policy", "lru",
+                "--no-kv_prefetch", "--kv_residency_budget_mb", "1", "--target_device", "cpu",
+                "--exp_name", temp]))
+            worker = CloudTargetWorker(parse_arguments())
+            stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+            stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+            source = queue.Queue()
+            source.put(dict(proc_id=0, prompt="example", max_tokens=2))
+            source.put(None)
+            replies = defaultdict(queue.Queue)
+            worker.run_target_process_autoregressive(Tokenizer(), source, replies)
+            self.assertEqual(replies[0].get_nowait()["stop_reason"], "eos")
+            stats = worker.last_generation_metrics["fastsd_scheduler"]
+            self.assertEqual(stats["kv_eos_releases"], 1)
+            self.assertNotIn("kv_idle_offload_s", stats)
+            self.assertEqual(stats["kv_residency"]["victim_policy"], "lru")
+            self.assertEqual(stats["kv_residency"]["reclaim_policy"], "budget")
+            self.assertEqual(stats["kv_residency"]["used_bytes"], 0)
+
+    def test_baseline_lru_reclaims_only_the_upcoming_shortfall(self):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+        # Each float32 KV token is 64 bytes. The third prompt brings the
+        # working set to 256 bytes, so it must evict exactly one old token.
+        for mode in ("standard_sd", "specedge"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", mode,
+                    "--kv_residency_reclaim_policy", "budget", "--kv_residency_victim_policy", "lru",
+                    "--no-kv_prefetch", "--kv_residency_budget_mb", "1", "--target_device", "cpu",
+                    "--batch_size", "1", "--exp_name", temp]))
+                args = parse_arguments()
+                args.vocab_size = 32
+                worker = CloudTargetWorker(args)
+                stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+                stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+                residency = ResidencyManager(budget_bytes=200, victim_policy="lru")
+                stack.enter_context(patch.object(engine, "ResidencyManager", return_value=residency))
+                submit = stack.enter_context(patch.object(engine.CacheTransferManager, "submit_d2h",
+                    autospec=True, side_effect=engine.CacheTransferManager.submit_d2h))
+                stack.enter_context(patch.object(engine.DIAG, "final_dir", temp))
+                source = queue.Queue()
+                for pid, tokens in enumerate(([1], [2], [3, 4])):
+                    source.put(dict(proc_id=pid, task_type="prefill", draft_output=tokens, prefix_len=len(tokens)))
+                source.put(None)
+                replies = defaultdict(queue.Queue)
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), source, replies)
+                self.assertEqual([replies[i].get_nowait()["status"] for i in range(3)], ["prefill_ok"] * 3)
+                self.assertEqual([call.args[1].owner for call in submit.call_args_list], [0])
+
     def test_real_varlen_batch_and_ar_parity(self):
         torch.manual_seed(42)
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=48,
@@ -153,6 +243,82 @@ class TargetIntegration(unittest.TestCase):
                     self.assertEqual(replies['verify_after_release'].get_nowait()['error'],
                                      'session has no target cache; prefill required')
 
+    def test_fastsd_ablation_planners_and_restores(self):
+        device = os.environ.get("FASTSD_ABLATION_TEST_DEVICE", "cpu")
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).to(device).eval()
+        worker_ids = (3, 1, 4, 0, 5, 2)
+        for method, flags in (("no_prefetch", ["--no-kv_prefetch"]),
+                              ("no_robin", ["--batch_planner", "standard_sd_fifo", "--kv_prefetch"])):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["test", *flags, "--exp_name", temp,
+                    "--target_device", device, "--kv_residency_budget_mb", "1", "--batch_size", "2",
+                    "--min_prefill_chunk_tokens", "1", "--gamma", "4"]))
+                args = parse_arguments()
+                args.vocab_size = 32
+                worker = CloudTargetWorker(args)
+                stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+                stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+                residency = ResidencyManager(budget_bytes=2200)
+                stack.enter_context(patch.object(engine, "ResidencyManager", return_value=residency))
+                robin = stack.enter_context(patch.object(engine, "plan_iteration", wraps=engine.plan_iteration))
+                fifo = stack.enter_context(patch.object(engine, "plan_standard_sd", wraps=engine.plan_standard_sd))
+                batches = stack.enter_context(patch.object(engine.SinglePlanExecutor, "submit", autospec=True,
+                    side_effect=engine.SinglePlanExecutor.submit))
+                trace = stack.enter_context(patch.object(engine.DIAG, "emit"))
+                inbox = None
+                prompt = [1, 3] * 5
+
+                def publish(relay):
+                    nonlocal inbox
+                    inbox = relay.queue
+                    for pid in worker_ids:
+                        inbox.put(dict(proc_id=pid, task_type="prefill", draft_output=prompt, prefix_len=len(prompt)))
+
+                stack.enter_context(patch.object(engine.IngressRelay, "start", publish))
+                stack.enter_context(patch.object(engine.IngressRelay, "close"))
+                prefilled, verified = [], []
+
+                def reply(pid, payload):
+                    if payload.get("status") == "prefill_ok":
+                        prefilled.append(pid)
+                        if len(prefilled) == len(worker_ids):
+                            for client in worker_ids:
+                                inbox.put(dict(proc_id=client, task_type="verify", tail_only=True, gamma=4,
+                                               prefix_len=len(prompt), draft_output=[3, 4, 5, 6]))
+                    else:
+                        verified.append((pid, payload))
+                        if len(verified) == len(worker_ids):
+                            inbox.put(None)
+
+                class Routes:
+                    def __getitem__(self, pid):
+                        return SimpleNamespace(put=lambda payload: reply(pid, payload))
+
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
+                self.assertEqual(len(verified), len(worker_ids))
+                self.assertTrue(all("final_token" in payload for _, payload in verified), verified)
+                metrics = worker.last_generation_metrics["fastsd_scheduler"]
+                if method == "no_prefetch":
+                    self.assertTrue(robin.called)
+                    self.assertFalse(fifo.called)
+                    self.assertEqual(metrics["kv_prefetch_effective_mode"], "disabled")
+                    self.assertEqual(metrics["lookahead_build_count"], 0)
+                    if device != "cpu":
+                        self.assertGreater(metrics["h2d_bytes"], 0)
+                        self.assertEqual(metrics["cache_transfers"]["speculative_submitted_bytes"], 0)
+                else:
+                    self.assertTrue(fifo.called)
+                    self.assertFalse(robin.called)
+                    verify_batches = [tuple(call.args[1].plan.verify_proc_ids) for call in batches.call_args_list
+                                      if call.args[1].plan.verify_slices]
+                    self.assertEqual(verify_batches, [(3, 1), (4, 0), (5, 2)])
+                    fifo_lookaheads = [call.kwargs for call in trace.call_args_list if call.args == ("plan_built",)
+                                       and call.kwargs["plan_kind"] == "lookahead"]
+                    if device != "cpu":
+                        self.assertTrue(fifo_lookaheads)
+                    self.assertTrue(all(row["batch_planner"] == "standard_sd_fifo" for row in fifo_lookaheads))
+
     def test_rejection_and_eos(self):
         from edge.edge import EdgeRunner
         from src.speculative_sampling import rejection_sample
@@ -168,6 +334,185 @@ class TargetIntegration(unittest.TestCase):
         truncated, hit = EdgeRunner._truncate_at_eos(torch.tensor([[2,5,2,4]]), 2, 1)
         self.assertTrue(hit)
         self.assertEqual(truncated.tolist(), [[2,5,2]])
+
+
+
+class PrefetchDrivenTests(unittest.TestCase):
+    def test_revalidation_binds_live_items_and_drops_invalid_slices(self):
+        pending = {str(pid): WorkItem(str(pid), pid, "verify", "short",
+                                     request={"task_type": "verify", "proc_id": pid},
+                                     total_tokens=4, bridge_pending=1)
+                   for pid in range(3)}
+        plan = predict_next_plan({"verify": {"short": list(pending.values())}},
+                                 max_num_seqs=3, token_budget=20, min_prefill_chunk_tokens=1)
+        self.assertEqual(plan.selected_work_ids, ["0", "1", "2"])
+        self.assertIsNot(plan._selected_items[1], pending["1"])
+        pending.pop("0")
+        pending["2"].bridge_pending = 0
+        pending["3"] = WorkItem("3", 3, "verify", "short", total_tokens=4)
+        valid = revalidate_batch(plan, pending)
+        self.assertEqual(valid.selected_work_ids, ["1"])
+        self.assertEqual(valid.used_tokens, 5)
+        self.assertIs(valid._selected_items[0], pending["1"])
+        self.assertIsNone(valid._prediction_queues)
+        self.assertEqual((valid.next_wrr_cursor, valid.next_cycle), (plan.next_wrr_cursor, plan.next_cycle))
+
+    def test_worker_freezes_robin_prediction_before_higher_priority_ingress(self):
+        for mode in ("prefetch_driven", "frozen_batch"):
+            with self.subTest(mode=mode):
+                self.assert_worker_freezes_robin_prediction(mode)
+
+    def assert_worker_freezes_robin_prediction(self, mode):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            flags = ["--freeze_prefetch_batch"] if mode == "frozen_batch" else ["--server_sched_mode", mode]
+            stack.enter_context(patch.object(sys, "argv", ["test", *flags,
+                "--exp_name", temp, "--target_device", "cpu", "--kv_residency_budget_mb", "1", "--batch_size", "2"]))
+            args = parse_arguments()
+            args.vocab_size = 32
+            worker = CloudTargetWorker(args)
+            stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+            stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+            admission = stack.enter_context(patch.object(engine, "plan_iteration", wraps=engine.plan_iteration))
+            stack.enter_context(patch.object(engine, "plan_standard_sd", side_effect=AssertionError("FIFO planner")))
+
+            replies = defaultdict(queue.Queue)
+            inbox = None
+
+            def prefill(pid, wait_s):
+                return dict(proc_id=pid, task_type="prefill", draft_output=[1, 2],
+                            prefix_len=2, W_i=wait_s)
+
+            def publish(relay):
+                nonlocal inbox
+                inbox = relay.queue
+                for pid in (3, 0, 2, 1):
+                    inbox.put(prefill(pid, 10 - pid))
+
+            stack.enter_context(patch.object(engine.IngressRelay, "start", publish))
+            stack.enter_context(patch.object(engine.IngressRelay, "close"))
+            predictions = []
+
+            def predict(*args, **kwargs):
+                plan = predict_next_plan(*args, **kwargs)
+                self.assertEqual(kwargs["selection_policy"], "legacy")
+                if plan.selected_work_ids:
+                    predictions.append(plan.prefill_proc_ids)
+                    if len(predictions) == 1:
+                        # This request is published after the prediction, with
+                        # more queue wait than either frozen member.
+                        inbox.put(prefill(4, 100))
+                return plan
+
+            stack.enter_context(patch.object(engine, "predict_next_plan", side_effect=predict))
+            original_submit = engine.SinglePlanExecutor.submit
+            dispatched = []
+
+            def submit(executor, job):
+                dispatched.append((job.plan.prefill_proc_ids, getattr(job.plan, "prediction_id", None),
+                                   admission.call_count))
+                original_submit(executor, job)
+                if sum(len(pids) for pids, _, _ in dispatched) >= 5:
+                    inbox.put(None)
+
+            stack.enter_context(patch.object(engine.SinglePlanExecutor, "submit", submit))
+            forwards = stack.enter_context(patch.object(engine, "varlen_generate", wraps=engine.varlen_generate))
+            worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), replies)
+            self.assertEqual(predictions, [[2, 3], [4]])
+            self.assertEqual([list(call.args[3]) for call in forwards.call_args_list], [[0, 1], [2, 3], [4]])
+            self.assertIsNone(dispatched[0][1])
+            self.assertIsNotNone(dispatched[1][1])
+            self.assertIsNotNone(dispatched[2][1])
+            self.assertEqual([call_count for _, _, call_count in dispatched], [1, 1, 1])
+            self.assertTrue(all(replies[i].get_nowait()["status"] == "prefill_ok" for i in range(5)))
+            metrics = json.loads((Path(temp) / "scheduler_metrics.json").read_text())["fastsd_scheduler"]
+            self.assertEqual(metrics["metrics_status"], "complete")
+            self.assertEqual(metrics["scheduler"], mode)
+            self.assertEqual(metrics["prefetch_driven_predictions"], 2)
+            self.assertEqual(metrics["prefetch_driven_dispatches"], 2)
+
+    def test_budget_mode_reclaims_only_shortfall(self):
+        m = ResidencyManager(budget_bytes=1000, clock=lambda: 1.0)
+        m.note_created("large", nbytes=900)
+        m.note_created("slow", nbytes=50)
+        m.note_request_cost("large", draft_total_time=1)
+        m.note_request_cost("slow", draft_total_time=2)
+        self.assertFalse(m.update_pressure(m.used_bytes()))
+        self.assertEqual(m.deficit_bytes(50), 0)
+        self.assertEqual(m.deficit_bytes(85), 35)
+        self.assertEqual(m.select_victims(35, 1), ["slow"])
+        self.assertEqual(m.select_victims(35, 1, exclude={"slow"}), ["large"])
+        self.assertEqual(m.deficit_bytes(85, guard_free_bytes=m.emergency_free_bytes + 20), 65)
+
+    def test_releases_on_eos_in_a_nonfinal_verify_chunk(self):
+        for mode, victim in (
+            ("fastsd", "cost_minus_idle_descending"),
+            ("fastsd", "lru"),
+            ("standard_sd", "lru"),
+            ("specedge", "lru"),
+        ):
+            with self.subTest(mode=mode, victim=victim):
+                self._check_eos_release(mode, victim)
+
+    def _check_eos_release(self, mode, victim):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, eos_token_id=5)).eval()
+        baseline_args = [] if mode == "fastsd" else ["--no-kv_prefetch"]
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", mode,
+                "--kv_residency_victim_policy", victim, *baseline_args,
+                "--exp_name", temp, "--target_device", "cpu", "--kv_residency_budget_mb", "1",
+                "--batch_size", "1", "--token_budget", "2", "--min_prefill_chunk_tokens", "1",
+                "--prefill_chunk_quantum", "2", "--verify_method", "greedy"]))
+            args = parse_arguments()
+            args.vocab_size = 32
+            worker = CloudTargetWorker(args)
+            stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+            stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+            accepted = stack.enter_context(patch.object(engine, "greedy_accept_count", return_value=2))
+            inbox = None
+
+            def publish(relay):
+                nonlocal inbox
+                inbox = relay.queue
+                inbox.put(dict(proc_id=0, task_type="prefill", draft_output=[1, 2], prefix_len=2))
+
+            stack.enter_context(patch.object(engine.IngressRelay, "start", publish))
+            stack.enter_context(patch.object(engine.IngressRelay, "close"))
+            replies = defaultdict(list)
+
+            def reply(key, payload):
+                replies[key].append(payload)
+                if payload.get("status") == "prefill_ok":
+                    inbox.put(dict(proc_id=0, task_type="verify", prefix_len=2, gamma=4,
+                                   draft_output=[5, 6, 7, 8], tail_only=True, verify_method="greedy"))
+                elif "final_token" in payload:
+                    inbox.put(dict(proc_id=0, task_type="verify", prefix_len=3, gamma=1, draft_output=[6],
+                                   tail_only=True, verify_method="greedy", response_key="after_eos"))
+                    inbox.put(None)
+                elif key == 0:
+                    inbox.put(None)
+
+            class Routes:
+                def __getitem__(self, key):
+                    return SimpleNamespace(put=lambda payload: reply(key, payload))
+
+            worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
+            self.assertEqual(len(replies[0]), 2)
+            self.assertEqual((replies[0][1]["accepted"], replies[0][1]["final_token"]), (2, 5))
+            self.assertEqual(replies[0][1]["stop_reason"], "eos")
+            self.assertIn("no target cache", replies["after_eos"][0]["error"])
+            self.assertEqual(accepted.call_count, 1)
+            metrics = worker.last_generation_metrics["fastsd_scheduler"]
+            self.assertEqual(metrics["kv_eos_releases"], 1)
+            self.assertEqual(metrics["kv_residency"]["reclaim_policy"], "budget")
+            self.assertEqual(metrics["kv_residency"]["victim_policy"], victim)
+            if baseline_args:
+                self.assertEqual(metrics["kv_prefetch_effective_mode"], "disabled")
+            else:
+                self.assertEqual(metrics["kv_offload_policy"], "budget")
+
 
 class HttpSessionIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_replay_and_conflicting_session(self):

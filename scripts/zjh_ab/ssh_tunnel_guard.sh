@@ -8,6 +8,10 @@ REMOTE_PORT="${3:?remote port is required}"
 RECONNECT_DELAY="${4:-2}"
 BIND_ADDRESS="${5:-127.0.0.1}"
 JUMP_HOST="${6:-}"
+FORWARD_FLAG=-L
+if [[ "${7:-local}" == reverse ]]; then
+  FORWARD_FLAG=-R
+fi
 ROUTE=()
 if [[ "$JUMP_HOST" == none ]]; then
   ROUTE=(-o ProxyCommand=none -o ProxyJump=none)
@@ -26,7 +30,7 @@ while :; do
     -o ServerAliveCountMax=3 \
     -o ConnectTimeout=20 \
     -o BatchMode=yes \
-    -L "${BIND_ADDRESS}:${LOCAL_PORT}:127.0.0.1:${REMOTE_PORT}" \
+    "$FORWARD_FLAG" "${BIND_ADDRESS}:${LOCAL_PORT}:127.0.0.1:${REMOTE_PORT}" \
     "$HOST" || true
   sleep "$RECONNECT_DELAY"
 done

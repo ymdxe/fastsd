@@ -55,3 +55,9 @@ def reusable_cache_buffers(cache):
         del cache._fastsd_buffers
         return None
     return buffers
+
+
+def transfer_views(cache):
+    """Enumerate valid KV transfer segments without gathering device pages."""
+    segmented = getattr(cache, "transfer_views", None)
+    return segmented() if segmented is not None else cache.to_legacy_cache()

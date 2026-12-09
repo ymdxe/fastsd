@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on node1 CPU: bash scripts/zjh_ab/stop_runall.sh [RUN_TAG]
+# Run on the controller: bash scripts/zjh_ab/stop_runall.sh [RUN_TAG]
 # Saved job records allow cleanup even after the runner was killed with SIGKILL.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

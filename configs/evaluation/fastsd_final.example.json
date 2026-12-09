@@ -15,6 +15,11 @@
       "target": "Qwen3-32B",
       "draft": "Qwen3-1.7B",
       "main_requests": 110,
+      "npu_launcher_env": {
+        "TARGET_TP_SIZE": 2,
+        "TARGET_TP_GPUS": "0,1",
+        "TARGET_ATTENTION_BACKEND": "npu_fused_varlen"
+      },
       "launcher_env": {
         "TARGET_BACKEND": "cuda",
         "TARGET_ATTENTION_BACKEND": "flash_attn_varlen",
@@ -129,15 +134,15 @@
     ]
   },
   "repetitions": 3,
-  "duration_s": 900,
+  "duration_s": 2400,
   "warmup_s": 60,
   "grace_s": 0,
-  "max_round_s": 1800,
+  "max_round_s": 3600,
   "seed": 1234,
   "edge_threads": 2,
   "gamma": 8,
   "batch_size": 128,
-  "token_budget": null,
+  "token_budget": 4096,
   "verify_method": "rejection",
   "temperature": 0.7,
   "top_k": 0,
@@ -176,13 +181,5 @@
     "low": true,
     "high": false
   },
-  "kv_high_ratio": 0.9,
-  "kv_low_ratio": 0.2,
-  "kv_idle_offload_s": 30,
-  "node_gammas": {
-    "node1": 8,
-    "node2": 8,
-    "node3": 16,
-    "node4": 8
-  }
+  "node_gammas": {}
 }

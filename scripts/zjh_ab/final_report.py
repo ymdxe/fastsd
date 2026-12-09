@@ -16,16 +16,26 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from src.common_metrics import percentile
-from src.final_metrics import TOKEN_FIELDS
+from src.draft_work_queue import CLAIM_FIELDS
+from src.final_metrics import TOKEN_FIELDS, WINDOW_DEFAULTS, WORKER_GAMMA_FIELDS
 from src.run_artifacts import replace_json, sha256, utc_now
 
 csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
 METRICS = ("ttft_ms", "tpot_ms", "e2e_ms")
 PERCENTILES = (50, 85, 90, 95)
+WINDOW_PERCENTILES = (50, 90, 95, 99)
+COHORT_TREND_FIELDS = tuple(
+    f"{cohort}_{metric}" for cohort in ("completion", "snapshot")
+    for metric in ("throughput_tok_s", "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms")
+)
 WINDOW_TREND_FIELDS = (
-    "method", "snapshot_at_s", "snapshot_lookback_s", "snapshot_reached", "n_snapshot_tokens", "n_ok",
+    "method", "snapshot_start_s", "snapshot_at_s", "snapshot_lookback_s", "snapshot_reached",
+    "n_snapshot_tokens", "n_snapshot_completed", "n_ok", *COHORT_TREND_FIELDS,
     "throughput_tok_s", "goodput_s", "goodput_tok_s", "throughput_tok_per_j", "goodput_tok_per_j",
     "gpu_energy_j", "gpu_avg_power_w", "io_stall_s", "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms",
+    "target_kv_reclaim_policy", "target_kv_victim_policy", "target_kv_evictions", "target_kv_restores",
+    "target_kv_eos_releases", "target_peak_gpu_kv_bytes",
+    "window_h2d_bytes", "window_d2h_bytes", "window_dispatched_predictions", "window_prefetch_budget_evictions",
 )
 
 
@@ -34,6 +44,14 @@ def read_csv(path):
         return []
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+def read_specedge_transfers(target):
+    copies = read_csv(target / "specedge_transfers.csv")
+    for row in copies:
+        row.update(bytes=int(row["bytes"]), duration_ms=float(row["duration_ms"]),
+                   submitted_epoch_s=int(row["start_epoch_ns"]) / 1e9)
+    return copies
 
 
 def csv_write(path, rows, *, fields=()):
@@ -54,6 +72,19 @@ def json_file(path):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
+def collect_worker_gammas(directory, spec):
+    rows = []
+    histogram = {}
+    for path in sorted((directory / "raw").glob("node*/worker-gamma-*.csv")):
+        for row in read_csv(path):
+            depth = row["worker_gamma"]
+            if depth:
+                histogram[depth] = histogram.get(depth, 0) + 1
+            rows.append({**row, "config_id": spec["config_id"]})
+    csv_write(directory / "csv" / "worker_gammas.csv", rows, fields=[*WORKER_GAMMA_FIELDS, "config_id"])
+    return dict(n_worker_gamma_records=len(rows), observed_worker_gamma_histogram=histogram if rows else None)
+
+
 def json_lines(path):
     if not path.is_file():
         return []
@@ -70,6 +101,16 @@ def number(value):
 
 def values(rows, key):
     return [value for row in rows if (value := number(row.get(key))) is not None]
+
+
+def window_latencies(samples):
+    result = {}
+    for metric, observations in samples.items():
+        stem = metric.removesuffix("_ms")
+        result[f"{stem}_avg_ms"] = statistics.fmean(observations) if observations else None
+        for quantile in WINDOW_PERCENTILES:
+            result[f"{stem}_p{quantile}_ms"] = percentile(observations, quantile / 100)
+    return result
 
 
 def successful(row):
@@ -379,12 +420,17 @@ def collect_token_snapshot(directory, spec, planned, records, errors, *, reached
             tokens = number(row.get("output_tokens"))
             latency = number(row.get("ttft_ms"))
             gap = number(row.get("output_gap_ms"))
+            worker_start = number(row.get("worker_start_elapsed_s"))
             if (plan is None or row.get("run_id") != spec["run_id"] or row.get("node") != path.parent.name
-                    or row.get("node") != plan["final_node"] or row.get("proc_id") != str(plan["final_proc_id"])
+                    or row.get("node") != plan.get("final_node") or row.get("proc_id") != str(plan.get("final_proc_id"))
+                    or (spec.get("worker_dataset_map") and row.get("dataset") != plan["dataset"])
+                    or (spec.get("ttft_basis") and row.get("ttft_basis") != spec["ttft_basis"])
                     or elapsed is None or position is None or tokens is None or not 0 < tokens <= spec.get("max_tokens", 1_000_000)
                     or not tokens.is_integer() or position != previous_position + tokens
                     or (previous_at is not None and elapsed < previous_at)
-                    or (previous_position == 0 and (latency is None or latency < 0 or gap is not None))
+                    or (previous_position == 0 and (latency is None or latency < 0 or gap is not None
+                        or (spec.get("ttft_basis") and (worker_start is None or
+                            not math.isclose(latency, (elapsed - worker_start) * 1000, abs_tol=.001)))))
                     or (previous_position > 0 and (gap is None or gap < 0 or latency is not None))):
                 errors.append(f"invalid token event for {sample_id} in {path.name}")
                 continue
@@ -408,11 +454,97 @@ def collect_token_snapshot(directory, spec, planned, records, errors, *, reached
                     positions.get(row["sample_id"], (0, None))[0] != number(row.get("generated_tokens"))):
                 errors.append(f"token stream count mismatch for {row['sample_id']}")
     csv_write(directory / "csv" / "token_events.csv", events, fields=[*TOKEN_FIELDS, "config_id", "snapshot_included", "token_ms"])
-    return (dict(measurement_mode="token_snapshot", snapshot_at_s=at, snapshot_lookback_s=lookback,
+    return (dict(measurement_mode="token_snapshot", snapshot_start_s=first, snapshot_at_s=at, snapshot_lookback_s=lookback,
                  snapshot_reached=reached, n_output_tokens_before_snapshot=before, n_snapshot_tokens=count if reached else None,
                  n_ttft_samples=len(ttft), n_tpot_tokens=len(tpot), output_gap_p95_ms=percentile(gaps, .95),
                  throughput_tok_s=count / lookback if reached else None),
             {"ttft_ms": ttft, "tpot_ms": tpot})
+
+
+def collect_window_diagnostics(directory, spec, run_keys, records, starts, events, trace_complete, start, stop,
+                               *, specedge_batches=None):
+    """Align edge supply, CPU load and target scheduling with the token interval."""
+    seconds = stop - start if start is not None and stop is not None and stop > start else None
+
+    def included(epoch):
+        return seconds is not None and epoch is not None and start <= epoch < stop
+
+    preflight = directory / "cpu_preflight.txt"
+    loads = {}
+    if preflight.is_file():
+        loads = dict(re.findall(r"CPU preflight node=(\S+) [^\n]*? load1=(\d+(?:\.\d+)?)", preflight.read_text()))
+    roots = {"target": directory / "target"}
+    roots.update((path.name, path) for path in sorted((directory / "raw").glob("node*")) if path.is_dir())
+    roots.update((f"node{index}", directory / "raw" / f"node{index}")
+                 for index, count in enumerate(spec.get("draft_split", ()), 1) if count)
+    samples = []
+    by_node = []
+    for node, root in roots.items():
+        host_rows = read_csv(root / "host_samples.csv")
+        samples.extend({**row, **run_keys, "node": node, "diagnostic_window_included": included(number(row.get("timestamp_epoch_s")))}
+                       for row in host_rows)
+        measured = [row for row in host_rows if included(number(row.get("timestamp_epoch_s")))]
+        util = values(measured, "cpu_util_pct")
+        load = values(measured, "cpu_load1")
+        observed = node != "target" and any(root.glob("requests-*.csv"))
+        completed = (sum(row["node"] == node and row["status"] == "ok" and successful(row)
+                         and included(number(row.get("completion_epoch_s"))) for row in records)
+                     if seconds and observed else None)
+        started = (sum(row["node"] == node and included(starts.get(row["sample_id"])) for row in records)
+                   if seconds and node != "target" and any(root.glob("starts-*.jsonl")) else None)
+        by_node.append({**run_keys, "node": node, "preflight_load1": number(loads.get(node)),
+                        "cpu_samples": len(util), "cpu_util_avg_pct": statistics.fmean(util) if util else None,
+                        "cpu_util_p95_pct": percentile(util, .95), "cpu_load1_avg": statistics.fmean(load) if load else None,
+                        "n_started": started, "n_completed": completed,
+                        "completed_req_s": ratio(completed, seconds) if completed is not None else None})
+    csv_write(directory / "csv" / "host_samples.csv", samples,
+              fields=[*run_keys, "node", "timestamp_epoch_s", "cpu_util_pct", "diagnostic_window_included"])
+    csv_write(directory / "csv" / "diagnostic_nodes.csv", by_node)
+
+    measured = [row for row in events if included(row["epoch_ns"] / 1e9)] if trace_complete else []
+    plans = [row for row in measured if row["kind"] == "plan_built" and row.get("plan_kind") in
+             {"admission", "standard_sd_admission", "prefetch_driven_admission"}]
+    lookahead = [row for row in measured if row["kind"] == "plan_built" and row.get("plan_kind", "").startswith("lookahead")]
+    forwards = [row for row in measured if row["kind"] == "window_forward_done"]
+    if specedge_batches is not None:
+        forwards = [row for row in specedge_batches if trace_complete and included(number(row.get("timestamp_epoch_s")))]
+    rebalances = [row for row in measured if row["kind"] == "kv_rebalance"]
+    readiness = values(plans, "pending_ready_count")
+    skipped = values(plans, "token_budget_skip_count")
+    selected_counts = [len(row["selected"]) for row in plans if isinstance(row.get("selected"), list)]
+    deficits = [row for row in rebalances if (number(row.get("deficit_bytes")) or 0) > 0]
+    return dict(
+        diagnostic_window_start_epoch_s=start, diagnostic_window_end_epoch_s=stop,
+        diagnostic_window_s=seconds,
+        diagnostic_forward_count=len(forwards) if seconds and trace_complete else None,
+        diagnostic_forward_host_ms_p95=percentile(values(forwards, "forward_host_ms"), .95),
+        diagnostic_peak_batch_size=max(values(forwards, "batch_size"), default=None),
+        diagnostic_peak_batch_tokens=max(values(forwards, "batch_tokens"), default=None),
+        diagnostic_plan_count=len(plans) if seconds and trace_complete and specedge_batches is None else None,
+        diagnostic_plan_ms_p95=percentile(values(plans, "duration_ms"), .95),
+        diagnostic_lookahead_ms_p95=percentile(values(lookahead, "duration_ms"), .95),
+        diagnostic_ready_peak=max(readiness, default=None),
+        diagnostic_selected_peak=max(selected_counts, default=None),
+        diagnostic_standard_token_budget_skips=int(sum(skipped)) if skipped else None,
+        diagnostic_rebalance_count=len(rebalances) if rebalances else None,
+        diagnostic_rebalance_ms_p95=percentile(values(rebalances, "duration_ms"), .95),
+        diagnostic_rebalance_lock_wait_ms_p95=percentile(values(rebalances, "lock_wait_ms"), .95),
+        diagnostic_rebalance_protected_peak=max(values(rebalances, "protected_count"), default=None),
+        diagnostic_rebalance_deficit_count=len(deficits) if rebalances else None,
+        diagnostic_rebalance_no_victim_count=(sum(row.get("eligible_victim_count") == 0 for row in deficits)
+                                              if rebalances else None),
+        diagnostic_rebalance_residual_peak_bytes=max(values(rebalances, "residual_deficit_bytes"), default=None),
+    )
+
+
+def collect_vllm_metrics(directory, run_keys, included):
+    rows = [{**row, **run_keys, "window_included": included(number(row.get("timestamp_epoch_s")))}
+            for row in read_csv(directory / "target" / "vllm_metrics.csv")
+            if row.get("run_id") == run_keys["run_id"]]
+    csv_write(directory / "csv" / "vllm_metrics.csv", rows,
+              fields=[*run_keys, "timestamp_epoch_s", "metric", "labels", "value", "window_included"])
+    return any(row["window_included"] and row["metric"] == "generation_tokens_total"
+               and number(row.get("value")) is not None for row in rows)
 
 
 def collect_window(directory, spec, workload):
@@ -439,10 +571,34 @@ def collect_window(directory, spec, workload):
         return epoch is not None and window_start is not None and window_start <= epoch < actual_end
 
     run_keys = {key: spec[key] for key in ("run_id", "config_id")}
-    planned = {row["sample_id"]: row for row in workload}
+    planned = {row["sample_id"]: dict(row) for row in workload}
     errors = []
     if len(planned) != spec["requests"] or len(planned) != len(workload):
         errors.append("assignment count or identity mismatch")
+    central = spec.get("dataset_assignment") == "central"
+    if central:
+        draft_stats = {(f"node{node}", proc): dict(node=f"node{node}", proc_id=proc, n_claimed=0,
+                                                  n_started=0, n_completed=0, n_window_completed=0)
+                       for node, count in enumerate(spec["draft_split"], 1) for proc in range(count)}
+        claims_path = directory / "target" / "draft_claims.csv"
+        if not claims_path.is_file():
+            errors.append("missing draft work claim log")
+        claims = []
+        for claim in read_csv(claims_path):
+            request_id = claim.get("sample_id")
+            plan = planned.get(request_id)
+            proc_id = claim.get("proc_id") or ""
+            proc_id = int(proc_id) if proc_id.isascii() and proc_id.isdecimal() else None
+            owner = draft_stats.get((claim.get("node"), proc_id))
+            at = number(claim.get("claimed_epoch_s"))
+            if (plan is None or "final_node" in plan or owner is None or claim.get("run_id") != spec["run_id"]
+                    or claim.get("claim_seq") != str(owner["n_claimed"] + 1) or at is None):
+                errors.append(f"unexpected or duplicate draft claim {request_id}")
+                continue
+            plan.update(final_node=owner["node"], final_proc_id=proc_id, claimed_epoch_s=at)
+            owner["n_claimed"] += 1
+            claims.append({**claim, **run_keys})
+        csv_write(directory / "csv" / "draft_claims.csv", claims, fields=[*CLAIM_FIELDS, "config_id"])
     observations = {}
     starts = {}
     for path in sorted((directory / "raw").glob("node*/requests-*.csv")):
@@ -450,8 +606,10 @@ def collect_window(directory, spec, workload):
             request_id = row.get("sample_id")
             expected = planned.get(request_id)
             if (expected is None or request_id in observations or row.get("run_id") != spec["run_id"]
-                    or row.get("node") != expected["final_node"] or path.parent.name != expected["final_node"]
-                    or row.get("proc_id") != str(expected["final_proc_id"])):
+                    or row.get("node") != expected.get("final_node") or path.parent.name != expected.get("final_node")
+                    or (spec.get("worker_dataset_map") and row.get("dataset") != expected["dataset"])
+                    or (successful(row) and spec.get("ttft_basis") and row.get("ttft_basis") != spec["ttft_basis"])
+                    or row.get("proc_id") != str(expected.get("final_proc_id"))):
                 errors.append(f"unexpected or duplicate request {request_id} in {path.name}")
                 continue
             observations[request_id] = row
@@ -459,8 +617,8 @@ def collect_window(directory, spec, workload):
         for row in json_lines(path):
             request_id = row["sample_id"]
             expected = planned.get(request_id)
-            if (expected is None or request_id in starts or path.parent.name != expected["final_node"]
-                    or (row["node"], row["proc_id"]) != (expected["final_node"], expected["final_proc_id"])):
+            if (expected is None or request_id in starts or path.parent.name != expected.get("final_node")
+                    or (row["node"], row["proc_id"]) != (expected.get("final_node"), expected.get("final_proc_id"))):
                 errors.append(f"unexpected or duplicate start {request_id} in {path.name}")
                 continue
             starts[request_id] = row["started_epoch_s"]
@@ -487,7 +645,7 @@ def collect_window(directory, spec, workload):
             row = dict(status="cancelled", success=False, processing_start_epoch_s=starts[request_id],
                        stop_reason=stop_reason)
         else:
-            reason = "not_started"
+            reason = "claimed_not_started" if "claimed_epoch_s" in plan else "not_started"
             if failure:
                 reason = "max_round_reached" if hard_limited else "error"
             elif offered is not None and offered >= actual_end:
@@ -495,11 +653,23 @@ def collect_window(directory, spec, workload):
             row = dict(status="missing", success=False, stop_reason=reason)
         completion = number(row.get("completion_epoch_s"))
         included = row["status"] == "ok" and successful(row) and in_window(completion)
-        records.append({**row, **plan, **run_keys, "node": plan["final_node"], "proc_id": plan["final_proc_id"],
+        owner_key = plan.get("final_node"), plan.get("final_proc_id")
+        if central and owner_key in draft_stats:
+            stats = draft_stats[owner_key]
+            stats["n_started"] += int(request_id in starts)
+            stats["n_completed"] += int(row["status"] == "ok" and successful(row))
+            stats["n_window_completed"] += int(included)
+        records.append({"dataset": spec.get("dataset"), **row, **plan, **run_keys,
+                        "node": owner_key[0], "proc_id": owner_key[1],
                         "window_included": included})
+    if central:
+        csv_write(directory / "csv" / "draft_dispatch.csv", [{**run_keys, **row} for row in draft_stats.values()])
 
     target = directory / "target"
     scheduler = json_file(target / "scheduler_metrics.json").get("fastsd_scheduler", {})
+    is_vllm = spec.get("method") == "ar" and scheduler.get("telemetry_source") == "vllm_prometheus"
+    vllm_metrics_complete = is_vllm and collect_vllm_metrics(directory, run_keys, in_window)
+    kv_residency = scheduler.get("kv_residency") or {}
     trace = target / "final_trace"
     events = []
     corrupt_trace = False
@@ -529,6 +699,34 @@ def collect_window(directory, spec, workload):
         target_completed = {row["sample_id"] for row in records if row["status"] == "ok" and successful(row)
                             and in_window(final_verify.get(row["sample_id"]))}
     kv = [row for row in measured_events if row["kind"] == "window_kv_activity"]
+    copies = transfer_rows(events, trace_complete)
+    for row in copies:
+        epoch = row["epoch_ns"] / 1e9
+        if row.get("submitted_mono_s") is not None:
+            epoch += row["submitted_mono_s"] - row["mono_ns"] / 1e9
+        row.update(submitted_epoch_s=epoch, window_included=in_window(epoch))
+    measured_copies = [row for row in copies if row["window_included"]]
+    native_specedge = spec["method"] == "specedge" and scheduler.get("telemetry_source") == "specedge_campaign_csv"
+    specedge_batches = None
+    peak_kv_pages = scheduler.get("kv_peak_pages")
+    peak_gpu_kv_bytes = scheduler.get("max_gpu_resident_kv_bytes")
+    window_peak_gpu_kv_bytes = None
+    if native_specedge:
+        specedge_batches = read_csv(target / "specedge_batches.csv")
+        forwards = [row for row in specedge_batches if in_window(number(row.get("timestamp_epoch_s")))]
+        peak_kv_pages = max(values(specedge_batches, "kv_peak_pages"), default=peak_kv_pages)
+        peak_gpu_kv_bytes = max(values(specedge_batches, "kv_peak_bytes"), default=peak_gpu_kv_bytes)
+        window_peak_gpu_kv_bytes = max(values(forwards, "kv_resident_bytes"), default=None)
+        releases = [row for row in read_csv(target / "specedge_releases.csv")
+                    if in_window(number(row.get("timestamp_epoch_s")))]
+        kv = [*forwards, dict(releases=len(releases))]
+        copies = read_specedge_transfers(target)
+        for row in copies:
+            row["window_included"] = in_window(row["submitted_epoch_s"])
+        measured_copies = [row for row in copies if row["window_included"]]
+        # One release represents a completed turn in the measured first-turn workload.
+        target_completed = {row["campaign_index"] for row in releases}
+        trace_complete = bool(specedge_batches) and (target / "specedge_run.json").is_file()
     observed_ok = [row for row in records if row["window_included"]]
     oom_pattern = re.compile(r"(?:CUDA|NPU) out of memory|\bOutOfMemoryError\b|cudaErrorMemoryAllocation|OOMKilled", re.I)
 
@@ -546,28 +744,79 @@ def collect_window(directory, spec, workload):
                "n_cancelled": sum(row["status"] == "cancelled" for row in records),
                "last_scheduled_arrival_s": max(values(workload, "scheduled_arrival_s"), default=None),
                "OOM": oom,
-               "target_metrics_complete": scheduler.get("metrics_status") == "complete" and trace_complete,
+               "target_metrics_complete": scheduler.get("metrics_status") == "complete" and (trace_complete or vllm_metrics_complete),
+               "target_runtime": scheduler.get("target_runtime"),
+               "target_attention_backend": scheduler.get("target_attention_backend"),
+               "target_compile": scheduler.get("target_compile"),
+               "target_kv_block_tokens": scheduler.get("kv_block_tokens"),
+               "target_kv_pool_bytes": scheduler.get("kv_pool_bytes"),
+               "target_kv_budget_effective_bytes": scheduler.get("kv_budget_effective_bytes"),
+               "target_kv_peak_pages": peak_kv_pages,
                "target_requests_completed": len(target_completed) if trace_complete else None,
                "target_forward_count": len(forwards) if trace_complete else None,
                "target_peak_batch_size": max(values(forwards, "batch_size"), default=None),
                "target_peak_batch_tokens": max(values(forwards, "batch_tokens"), default=None),
                "target_kv_evictions": sum(values(kv, "evictions")) if trace_complete else None,
                "target_kv_restores": sum(values(kv, "restores")) if trace_complete else None,
+               "target_kv_eos_releases": sum(values(kv, "releases")) if trace_complete else None,
+               "target_kv_reclaim_policy": kv_residency.get("reclaim_policy"),
+               "target_kv_victim_policy": kv_residency.get("victim_policy"),
+               "target_peak_gpu_kv_bytes": peak_gpu_kv_bytes,
+               "window_peak_gpu_kv_bytes": window_peak_gpu_kv_bytes,
+               "window_prefetch_budget_evictions": sum(values(
+                   [row for row in kv if row.get("reason") == "prefetch_budget"], "evictions")) if trace_complete else None,
+               "window_h2d_bytes": sum(row["bytes"] for row in measured_copies if row["direction"] == "h2d")
+               if trace_complete else None,
+               "window_d2h_bytes": sum(row["bytes"] for row in measured_copies if row["direction"] == "d2h")
+               if trace_complete else None,
                "truncated": hard_limited or bool(failure),
                "truncate_reason": "max_round_reached" if hard_limited else "error" if failure else "duration_reached",
                "validation_errors": errors, "collected_utc": utc_now()}
-    token_samples = {}
+    if scheduler.get("ar_scheduler") == "decode_first_continuous_batching":
+        summary.update(ar_scheduler=scheduler["ar_scheduler"], ar_sampling=scheduler.get("ar_sampling"),
+                       ar_prefill_chunk_tokens=scheduler.get("ar_prefill_chunk_tokens"),
+                       ar_multi_request_forwards=sum(row["batch_size"] > 1 for row in forwards) if trace_complete else None,
+                       ar_mixed_forwards=sum(bool(row.get("ar_decode_rows") and row.get("ar_prefill_rows"))
+                                             for row in forwards) if trace_complete else None,
+                       ar_prefill_tokens=sum(values(forwards, "ar_prefill_tokens")) if trace_complete else None,
+                       ar_decode_tokens=sum(values(forwards, "ar_decode_rows")) if trace_complete else None)
+    if is_vllm:
+        summary.update(vllm_kv_cache_bytes_per_rank=scheduler.get("vllm_kv_cache_bytes_per_rank"),
+                       vllm_max_model_len=scheduler.get("vllm_max_model_len"),
+                       vllm_kv_offloading_gib=scheduler.get("vllm_kv_offloading_gib"))
+    if central:
+        summary.update(n_claimed=len(claims), n_unclaimed=len(workload) - len(claims))
+    completion_samples = {metric: values(observed_ok, metric) for metric in METRICS}
+    output_tokens = sum(int(tokens) for tokens in values(observed_ok, "generated_tokens"))
+    completion_seconds = (actual_end - window_start if window_start is not None and actual_end > window_start
+                          else None)
+    summary.update(completion_window_s=completion_seconds, completion_output_tokens=output_tokens,
+                   completion_throughput_tok_s=ratio(output_tokens, completion_seconds))
+    completion_latencies = window_latencies(completion_samples)
+    summary.update({f"completion_{key}": value for key, value in completion_latencies.items()})
+    headline_latencies = completion_latencies
     if spec.get("snapshot_lookback_s") is not None:
         reached = (stop_epoch is not None and window_end is not None and stop_epoch + .001 >= window_end
                    and (snapshot_stop or failure in (None, "max_round_reached")))
         snapshot, token_samples = collect_token_snapshot(directory, spec, planned, records, errors, reached=reached)
         summary.update(snapshot)
+        snapshot_requests = []
+        snapshot_start_epoch = t0 + snapshot["snapshot_start_s"] if reached else None
+        for row in records:
+            row["snapshot_e2e_included"] = bool(reached and row["window_included"]
+                                                and snapshot_start_epoch <= number(row["completion_epoch_s"]) < window_end)
+            if row["snapshot_e2e_included"]:
+                snapshot_requests.append(row)
+        token_samples["e2e_ms"] = values(snapshot_requests, "e2e_ms")
+        headline_latencies = window_latencies(token_samples)
+        summary.update({f"snapshot_{key}": value for key, value in headline_latencies.items()})
+        summary.update(snapshot_throughput_tok_s=snapshot["throughput_tok_s"],
+                       n_snapshot_completed=len(snapshot_requests) if reached else None)
         add_snapshot_goodput(summary)
         throughput_tokens = goodput_tokens = snapshot["n_snapshot_tokens"]
-        energy_start = window_end - snapshot["snapshot_lookback_s"] if reached else None
+        energy_start = snapshot_start_epoch
         energy_stop = window_end if reached else None
     else:
-        output_tokens = sum(int(tokens) for tokens in values(observed_ok, "generated_tokens"))
         summary.update(throughput_tok_s=output_tokens / window_s, goodput_tok_s=output_tokens / window_s,
                        goodput_req_s=len(observed_ok) / window_s)
         throughput_tokens = goodput_tokens = output_tokens
@@ -579,20 +828,51 @@ def collect_window(directory, spec, workload):
     summary.update(throughput_tok_per_j=ratio(throughput_tokens, energy_j) if throughput_tokens is not None else None,
                    goodput_tok_per_j=ratio(goodput_tokens, energy_j) if goodput_tokens is not None else None)
     waits, summary["io_stall_s"] = collect_io_stall(events, trace_status, trace_complete, t0, actual_end)
-    for metric in (*METRICS, "queue_wait_ms", "arrival_lag_ms"):
-        observations_ms = token_samples[metric] if metric in token_samples else values(observed_ok, metric)
-        stem = metric.removesuffix("_ms")
-        summary[f"{stem}_avg_ms"] = statistics.fmean(observations_ms) if observations_ms else None
-        for quantile in (50, 90, 95, 99):
-            summary[f"{stem}_p{quantile}_ms"] = percentile(observations_ms, quantile / 100)
+    summary.update(collect_window_diagnostics(directory, spec, run_keys, records, starts, events,
+                                              trace_complete, energy_start, energy_stop,
+                                              specedge_batches=specedge_batches))
+    if native_specedge:
+        waits = []
+        intervals = []
+        for row in copies:
+            begin = int(row["start_epoch_ns"])
+            end = begin + round(row["duration_ms"] * 1e6)
+            clipped = max(0, min(end, round(actual_end * 1e9)) - max(begin, round(t0 * 1e9))) if t0 is not None and actual_end is not None else 0
+            if clipped:
+                intervals.append((max(begin, round(t0 * 1e9)), min(end, round(actual_end * 1e9))))
+            waits.append({**row, "end_epoch_ns": end, "measurement_overlap_s": clipped / 1e9})
+        summary["io_stall_s"] = interval_total(intervals) / 1e9 if trace_complete and t0 is not None and actual_end is not None else None
+        summary["specedge_official_revision"] = scheduler.get("official_revision")
+        summary["draft_structure"] = scheduler.get("draft_structure")
+        summary["target_verify_method"] = scheduler.get("verify_method")
+        summary["target_persistent_slot_bytes"] = scheduler.get("persistent_slot_bytes")
+        summary["target_verifier_scratch_kv_bytes"] = scheduler.get("verifier_scratch_kv_bytes")
+        summary["target_peak_unpadded_batch_tokens"] = max(values(forwards, "unpadded_batch_tokens"), default=None)
+    if spec["method"] in {"fastsd_frozen_batch", "fastsd_prefetch_driven"}:
+        summary.update(
+            target_scheduler=scheduler.get("scheduler"),
+            window_predicted_batches=sum(row.get("plan_kind") == "lookahead_prefetch_driven"
+                                         for row in measured_events) if trace_complete else None,
+            window_dispatched_predictions=sum(row["kind"] == "prefetch_driven_dispatch"
+                                              for row in measured_events) if trace_complete else None,
+            window_batch_end_kv_offloads=sum(values([row for row in kv if row.get("reason") == "batch_end"],
+                                                     "evictions")) if trace_complete else None,
+            prefetch_ready_wait_s=sum(values([row for row in waits if row.get("stage") == "prefetch_ready"],
+                                            "measurement_overlap_s")) if summary["io_stall_s"] is not None else None,
+        )
+    summary.update(headline_latencies)
+    summary.update(window_latencies({metric: values(observed_ok, metric) for metric in ("queue_wait_ms", "arrival_lag_ms")}))
     summary["accepted"] = window_accepted(summary)
     summary["round_failed"] = not summary["accepted"] or bool(failure and failure != "max_round_reached")
     summary["reason"] = failure or (None if summary["accepted"] else
                                     "snapshot_not_reached" if summary.get("snapshot_reached") is False else "window_acceptance_failed")
     summary["status"] = "complete" if summary["accepted"] else "partial"
-    csv_write(directory / "csv" / "requests.csv", records, fields=[*run_keys, "request_id", "window_included", "stop_reason"])
+    csv_write(directory / "csv" / "requests.csv", records,
+              fields=[*run_keys, "request_id", "worker_gamma", "window_included", "snapshot_e2e_included", "stop_reason"])
     csv_write(directory / "csv" / "workload.csv", [{**row, **run_keys} for row in workload])
     csv_write(directory / "csv" / "target_events.csv", [{**row, **run_keys, "window_included": in_window(row["epoch_ns"] / 1e9)} for row in events])
+    csv_write(directory / "csv" / "transfers.csv", [{**row, **run_keys} for row in copies],
+              fields=[*run_keys, "direction", "bytes", "submitted_epoch_s", "window_included"])
     csv_write(directory / "csv" / "io_stall_events.csv", [{**row, **run_keys} for row in waits],
               fields=[*run_keys, "kind", "direction", "stage", "start_epoch_ns", "end_epoch_ns", "measurement_overlap_s"])
     csv_write(directory / "csv" / "gpu_samples.csv", [{**row, **run_keys} for row in samples],
@@ -604,7 +884,14 @@ def collect_window(directory, spec, workload):
 
 
 def collect(directory, spec, workload):
-    if "duration_s" in spec and spec.get("dataset_assignment") in {"replicate", "assign"}:
+    runtime_gamma = json_file(directory / "gamma_assignment.json")
+    spec = {**spec, **runtime_gamma}
+    if runtime_gamma:
+        spec["gamma"] = runtime_gamma["gamma_policy"]["default"]
+        for node, depth in runtime_gamma["node_gamma_map"].items():
+            spec[f"n{node.removeprefix('node')}_gamma"] = depth
+    spec.update(collect_worker_gammas(directory, spec))
+    if "duration_s" in spec and spec.get("dataset_assignment") in {"replicate", "assign", "central"}:
         return collect_window(directory, spec, workload)
     mindie = spec.get("method") == "mindie"
     target_only = mindie or spec.get("method") == "ar"
@@ -625,12 +912,15 @@ def collect(directory, spec, workload):
             sample = row["sample_id"]
             if (sample in requests or sample not in expected or row["run_id"] != run_id
                     or row["node"] != expected[sample]["final_node"]
+                    or (spec.get("worker_dataset_map") and row.get("dataset") != expected[sample]["dataset"])
+                    or (successful(row) and spec.get("ttft_basis") and row.get("ttft_basis") != spec["ttft_basis"])
                     or ("final_proc_id" in expected[sample]
                         and row.get("proc_id") != str(expected[sample]["final_proc_id"]))):
                 errors.append(f"unexpected or duplicate request {sample} in {path.name}")
                 continue
             requests[sample] = row
     records = [{**requests.get(key, {"status": "missing", "success": False}), "sample_id": key,
+                "dataset": row.get("dataset", spec.get("dataset")),
                 "node": row["final_node"], "campaign_index": row["campaign_index"],
                 "source_sample_id": row.get("source_sample_id"), "source_index": row.get("source_index"),
                 "scheduled_arrival_s": row["scheduled_arrival_s"]} for key, row in expected.items()]
@@ -653,6 +943,16 @@ def collect(directory, spec, workload):
                                         "cuda_limit_drops")) for row in trace_summaries)
     traces_ok = traces_ok and len(ledger) == sum(row.get("written", 0) for row in trace_summaries)
     scheduler = json_file(targets / "scheduler_metrics.json").get("fastsd_scheduler", {})
+    is_vllm = spec.get("method") == "ar" and scheduler.get("telemetry_source") == "vllm_prometheus"
+    if is_vllm and not collect_vllm_metrics(directory, {key: spec[key] for key in ("config_id", "run_id")},
+                                           lambda epoch: phase(epoch, start, end) == "measured"):
+        errors.append("vLLM target telemetry missing in measurement window")
+    specedge = spec.get("method") == "specedge" and scheduler.get("telemetry_source") == "specedge_campaign_csv"
+    specedge_batches = read_csv(targets / "specedge_batches.csv") if specedge else []
+    specedge_complete = bool(specedge_batches) and (targets / "specedge_run.json").is_file()
+    specedge_measured = [row for row in specedge_batches
+                         if phase(number(row.get("timestamp_epoch_s")), start, end) == "measured"]
+    specedge_verify_batches = [row for row in specedge_measured if row.get("stage", "verify") == "verify"]
     measured = [row for row in ledger if phase(row["epoch_ns"] / 1e9, start, end) == "measured"]
     plans = [row for row in measured if row["kind"] == "plan_built"]
     batches = [row for row in measured if row["kind"] == "target_batch_done"]
@@ -667,6 +967,10 @@ def collect(directory, spec, workload):
         if submitted is not None:
             epoch += submitted - row["mono_ns"] / 1e9
         row["phase"] = phase(epoch, start, end)
+    if specedge:
+        copies = read_specedge_transfers(targets)
+        for row in copies:
+            row["phase"] = phase(row["submitted_epoch_s"], start, end)
     measured_copies = [row for row in copies if row["phase"] == "measured"]
     if any(row["duration_ms"] is None for row in measured_copies):
         errors.append("missing GPU timing for a submitted KV copy")
@@ -718,7 +1022,9 @@ def collect(directory, spec, workload):
         errors.append("missing request observations")
     if not duration or (not mindie and scheduler.get("metrics_status") != "complete"):
         errors.append("measurement window or target completion unavailable")
-    if not target_only and (not traces_ok or not rpc or not batches or not plans):
+    if specedge and not specedge_complete:
+        errors.append("SpecEdge target batch telemetry missing or incomplete")
+    if not (target_only or specedge) and (not traces_ok or not rpc or not batches or not plans):
         errors.append("target event trace missing or incomplete")
     required_hosts = {f"node{i}" for i, count in enumerate(spec["draft_split"], 1) if count}
     if not mindie:
@@ -741,7 +1047,8 @@ def collect(directory, spec, workload):
                "draft_tokens_per_s": None if target_only else ratio(sum(values(completed, "draft_proposed_tokens")), duration),
                "draft_forward_tokens_per_s": None if target_only else ratio(sum(values(request_details, "draft_forward_tokens")), duration),
                "verify_steps_per_s": None if target_only else ratio(sum(values(request_details, "verify_steps")), duration),
-               "target_verify_batches_per_s": None if target_only else ratio(len(verification_batches), duration),
+               "target_verify_batches_per_s": (ratio(len(specedge_verify_batches), duration) if specedge_complete else
+                                               ratio(len(verification_batches), duration) if not (target_only or specedge) else None),
                "worker_busy_s": busy_s, "worker_idle_s": max(0, duration - busy_s) if duration and busy_s is not None else None,
                "worker_utilization": ratio(busy_s, duration) if busy_s is not None else None,
                "target_queue_peak": max(values(depth, "queue_length"), default=None),
@@ -764,16 +1071,29 @@ def collect(directory, spec, workload):
                "kv_resident_hits": sum(row["outcome"] == "resident_hit" for row in kv_state) if kv_state else None,
                "kv_demand_restores": sum(row["outcome"] == "demand_restore" for row in kv_state) if kv_state else None,
                "kv_prefetch_hits": sum(row["outcome"] == "prefetch_hit" for row in kv_state) if kv_state else None,
-               "kv_offload_observed": any(row["direction"] == "d2h" for row in measured_copies) if traces_ok else None,
+               "kv_offload_observed": (any(row["direction"] == "d2h" for row in measured_copies)
+                                       if traces_ok or specedge_complete else None),
                "exposed_h2d_stall_ms": sum(values([row for row in measured if row["kind"] == "kv_consumed"], "exposed_stall_ms")) if traces_ok else None}
+    if is_vllm:
+        summary.update(target_service="vllm", client_workers=spec["drafts"],
+                       vllm_kv_cache_bytes_per_rank=scheduler.get("vllm_kv_cache_bytes_per_rank"),
+                       vllm_max_model_len=scheduler.get("vllm_max_model_len"),
+                       vllm_kv_offloading_gib=scheduler.get("vllm_kv_offloading_gib"))
     if mindie:
         summary.update(target_service="mindie", client_workers=spec["drafts"],
                        gamma=None, token_budget=None, verify_method=None, draft=None, draft_dtype=None, draft_top_k=None,
                        batch_size=(spec.get("mindie", {}).get("deployment") or {}).get("maxBatchSize"))
+    if specedge:
+        summary.update(draft_structure=scheduler.get("draft_structure"), target_verify_method=scheduler.get("verify_method"),
+                       target_runtime=scheduler.get("target_runtime"),
+                       target_persistent_slot_bytes=scheduler.get("persistent_slot_bytes"),
+                       target_verifier_scratch_kv_bytes=scheduler.get("verifier_scratch_kv_bytes"),
+                       target_kv_evictions=sum(values(specedge_measured, "evictions")) if specedge_complete else None,
+                       target_kv_restores=sum(values(specedge_measured, "restores")) if specedge_complete else None)
     for direction in ("h2d", "d2h"):
         transfers = [row for row in measured_copies if row["direction"] == direction]
-        summary.update({f"{direction}_bytes": sum(row["bytes"] for row in transfers) if traces_ok else None,
-                        f"{direction}_operations": len(transfers) if traces_ok else None,
+        summary.update({f"{direction}_bytes": sum(row["bytes"] for row in transfers) if traces_ok or specedge_complete else None,
+                        f"{direction}_operations": len(transfers) if traces_ok or specedge_complete else None,
                         f"{direction}_tensor_copies": (sum(len(row["copy_sizes_bytes"]) for row in transfers)
                                                        if traces_ok and all(row.get("copy_sizes_bytes") is not None for row in transfers) else None),
                         f"{direction}_device_ms": sum(values(transfers, "duration_ms")) if traces_ok else None,
@@ -789,7 +1109,7 @@ def collect(directory, spec, workload):
             summary[f"{metric.removesuffix('_ms')}_p{quantile}_ms"] = percentile(values(completed, metric), quantile / 100)
 
     save("workload", workload, ("sample_id", "scheduled_arrival_s"))
-    save("requests", records, METRICS)
+    save("requests", records, (*METRICS, "worker_gamma"))
     save("hardware", hardware)
     save("host_samples", host)
     save("gpu_samples", gpu)
@@ -819,20 +1139,22 @@ def run_paths(report):
     return sorted(report.glob("rounds/*/*/csv/runs.csv"))
 
 
-def read_lock(path):
+def read_lock(path, *, ttft_basis=None):
     data = {}
     for row in read_csv(path):
         key = row["workload"]
         if key in data or any(number(row.get(metric)) is None or float(row[metric]) < 0 for metric in METRICS):
             raise ValueError(f"invalid SLO lock for {key}")
+        if ttft_basis and row.get("ttft_basis") != ttft_basis:
+            raise ValueError(f"SLO lock for {key} uses a different TTFT basis; calibrate in a new report directory")
         data[key] = {metric: float(row[metric]) for metric in METRICS}
     return data
 
 
-def calibrate(report, steps, repetitions, workloads):
+def calibrate(report, steps, repetitions, workloads, *, ttft_basis=None):
     path = report / "slo_thresholds.csv"
     locked = read_csv(path)
-    existing = read_lock(path)
+    existing = read_lock(path, ttft_basis=ttft_basis)
     workloads = tuple(workload for workload in workloads if workload not in existing)
     if not workloads:
         return
@@ -842,6 +1164,8 @@ def calibrate(report, steps, repetitions, workloads):
         if (row["stage"], row["method"], row["drafts"], row["status"]) != ("calibrate", "fastsd", "256", "complete"):
             continue
         if row["workload"] in sources:
+            if ttft_basis and row.get("ttft_basis") != ttft_basis:
+                continue
             if row["repetition"] in sources[row["workload"]]:
                 raise ValueError(f"multiple complete calibration rows for {row['workload']} repeat {row['repetition']}")
             sources[row["workload"]][row["repetition"]] = (row, runs.with_name("requests.csv"))
@@ -858,6 +1182,10 @@ def calibrate(report, steps, repetitions, workloads):
             digests.append(sha256(filename))
         item = {"workload": workload, "locked_utc": utc_now(), "source_run_ids": source_ids,
                 "source_request_csv_sha256": digests, "method": "pooled successful defined P90, round upward"}
+        bases = {meta.get("ttft_basis") or None for meta, _ in repetitions_found.values()}
+        if len(bases) != 1:
+            raise ValueError(f"mixed TTFT bases in calibration rows for {workload}")
+        item["ttft_basis"] = bases.pop()
         for metric in METRICS:
             observations = values([row for row in rows if successful(row)], metric)
             statistic = percentile(observations, .90)
@@ -874,13 +1202,15 @@ def calibrate(report, steps, repetitions, workloads):
 def campaign_report(report):
     output = report / "analysis"
     rows = []
-    slos = read_lock(report / "slo_thresholds.csv")
+    lock_path = report / "slo_thresholds.csv"
+    slos = read_lock(lock_path)
+    lock_bases = {row["workload"]: row.get("ttft_basis") or None for row in read_csv(lock_path)}
     offload_rows = []
     for path in run_paths(report):
         row, = read_csv(path)
         add_snapshot_goodput(row)
         limit = slos.get(row["workload"])
-        if limit and row["stage"] != "four_methods":
+        if limit and row["stage"] != "four_methods" and (row.get("ttft_basis") or None) == lock_bases[row["workload"]]:
             applied = json.loads(row.get("slo") or "null")
             if applied is not None and applied != limit:
                 raise ValueError(f"locked SLO differs from the thresholds used by {row['run_id']}")
@@ -894,6 +1224,7 @@ def campaign_report(report):
     groups = {}
     metrics = ("throughput_rps", "output_tokens_per_s", "throughput_tok_s", "goodput_s",
                "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms", "joint_goodput_rps",
+               *COHORT_TREND_FIELDS,
                "target_queue_peak", "scheduling_total_ms", "h2d_bytes", "h2d_unused_bytes", "h2d_device_ms",
                "io_stall_s", "gpu_energy_j", "gpu_avg_power_w", "throughput_tok_per_j", "goodput_tok_per_j",
                "cpu_package_energy_j")
@@ -994,6 +1325,9 @@ def main():
     args = parser.parse_args()
     if args.command == "collect":
         spec = json_file(args.spec)
+        for key in WINDOW_DEFAULTS:
+            if override := os.environ.get(f"FASTSD_REPORT_{key.upper()}"):
+                spec[key] = int(override)
         if override := os.environ.get("FASTSD_REPORT_SNAPSHOT_LOOKBACK_S"):
             spec["snapshot_lookback_s"] = int(override)
             spec["grace_s"] = 0

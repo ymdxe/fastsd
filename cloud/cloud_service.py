@@ -20,6 +20,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from src.engine import Decoding
 from src.common_metrics import io_stall_fields
+from src.draft_work_queue import DraftWorkQueue
 from src.util import parse_arguments
 from src.request_validation import canonicalize_request
 from src.idempotency import IdempotencyCache, IdempotencyConflict
@@ -38,6 +39,7 @@ response_queue: Optional[mp.Queue] = None
 worker_proc: Optional[mp.Process] = None
 _request_max_tokens: int = 400
 _server_sched_mode: str = "fastsd"
+_FASTSD_PROTOCOLS = {"fastsd", "prefetch_driven"}
 _enable_latency_priority: bool = True
 
 # FastAPI 请求等待表
@@ -63,6 +65,7 @@ _idempotency_cache = IdempotencyCache(
     ttl_s=float(os.environ.get("FASTSD_IDEMPOTENCY_TTL_S", "1800")),
 )
 _metrics_dir: Optional[str] = None
+_draft_work_queue: Optional[DraftWorkQueue] = None
 _worker_checkpoint_lock = threading.Lock()
 
 
@@ -580,6 +583,31 @@ def clock_sync() -> dict:
     return {"cloud_time_ns": time.time_ns()}
 
 
+class DraftClaimRequest(BaseModel):
+    run_id: str
+    node: str
+    proc_id: int
+    claim_seq: int
+
+
+@app.post("/draft-work/claim")
+async def claim_draft_work(request: DraftClaimRequest) -> dict:
+    if _draft_work_queue is None:
+        raise HTTPException(status_code=404, detail="draft work queue is disabled")
+    deadline = time.monotonic() + 10
+    while not _admission_closed:
+        try:
+            result = _draft_work_queue.claim(request.run_id, request.node, request.proc_id, request.claim_seq)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        remaining = deadline - time.monotonic()
+        if result["status"] != "wait" or remaining <= 0:
+            return result
+        # Wait asynchronously so idle drafts do not occupy inference threads.
+        await asyncio.sleep(min(result["retry_after_s"], remaining))
+    return {"status": "done"}
+
+
 @app.post("/session/init")
 @idempotent("/session/init")
 async def session_init(req: Optional[SessionInitRequest] = None) -> dict:
@@ -859,7 +887,7 @@ async def prefill(req: PrefillRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if request_dict.get("timing_required") and (
-        _server_sched_mode != "fastsd" or not _enable_latency_priority
+        _server_sched_mode not in _FASTSD_PROTOCOLS or not _enable_latency_priority
     ):
         raise HTTPException(status_code=422, detail="timing-aware Prefill is FastSD-only")
     try:
@@ -911,7 +939,7 @@ async def prefill_timing(req: PrefillTimingRequest) -> dict:
 
     if request_queue is None:
         return {"error": "queues_not_initialized"}
-    if _server_sched_mode != "fastsd" or not _enable_latency_priority:
+    if _server_sched_mode not in _FASTSD_PROTOCOLS or not _enable_latency_priority:
         raise HTTPException(status_code=422, detail="/prefill/timing is FastSD-only")
     local_prefill_s = req.local_prefill_s
     if local_prefill_s is None and req.T_i_p is not None:
@@ -1068,7 +1096,7 @@ async def verify(req: VerifyRequest) -> dict:
         "edge_send_time_ns": int(req.edge_send_time_ns or 0),
         "clock_offset_ns": int(req.clock_offset_ns or 0),
     }
-    if _server_sched_mode == "fastsd" and req.timing_priority and _enable_latency_priority:
+    if _server_sched_mode in _FASTSD_PROTOCOLS and req.timing_priority and _enable_latency_priority:
         # FastSD requests must carry an auditable upload timestamp.  Legacy
         # baseline requests keep their historical RTT path untouched.
         if request_dict["edge_send_time_ns"] <= 0:
@@ -1110,6 +1138,10 @@ async def verify(req: VerifyRequest) -> dict:
     )
 
     out = {"session_id": req_id, "accepted": accepted, "final_token": final_token_id}
+    if resp.get("stop_reason") == "eos":
+        out["stop_reason"] = "eos"
+        _prefill_arrivals.pop(req_id, None)
+        _prefill_timing_updates.pop(req_id, None)
     if "verify_ms" in resp:
         out["verify_ms"] = float(resp["verify_ms"])
     if resp.get("verify_gpu_ms") is not None:
@@ -1220,12 +1252,20 @@ class _TPHTTPServer(uvicorn.Server):
 
 def main() -> None:
     global request_queue, response_queue, worker_proc, _request_max_tokens, _server_sched_mode, _enable_latency_priority, _metrics_dir
+    global _draft_work_queue
     args = parse_arguments()
     cuda_tp = _uses_cuda_tp(args)
     if cuda_tp and torchrun_rank(args.target_tp_size) != 0:
         _run_tp_peer(args)
         return
     _metrics_dir = args.exp_name
+    manifest = os.environ.get("FASTSD_DRAFT_WORK_MANIFEST")
+    if manifest:
+        _draft_work_queue = DraftWorkQueue(
+            os.environ["FASTSD_FINAL_RUN_ID"], manifest, os.environ["FASTSD_DRAFT_WORK_GATE"],
+            os.path.join(_metrics_dir, "draft_claims.csv"),
+            list(map(int, os.environ["FASTSD_DRAFT_WORK_SPLIT"].split(","))),
+        )
     if _metrics_dir:
         try:
             os.remove(os.path.join(_metrics_dir, "worker_ready"))

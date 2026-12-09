@@ -13,14 +13,16 @@ def enabled():
     return os.environ.get("FASTSD_FINAL_METRICS") == "1"
 
 
-WINDOW_DEFAULTS = dict(duration_s=900, warmup_s=60, grace_s=120, max_round_s=1800)
+WINDOW_DEFAULTS = dict(duration_s=2400, warmup_s=60, grace_s=0, max_round_s=3600)
+SNAPSHOT_LOOKBACK_DEFAULT_S = 600
+TTFT_BASIS = "worker_processing_start"
 
 
 def validate_window(duration_s, warmup_s, grace_s, max_round_s):
     if not all(type(value) is int for value in (duration_s, warmup_s, grace_s, max_round_s)):
         raise ValueError("round timings must be integer seconds")
-    if not 600 <= duration_s <= 1500 or not 0 <= warmup_s < duration_s:
-        raise ValueError("require 600 <= duration_s <= 1500 and 0 <= warmup_s < duration_s")
+    if not 600 <= duration_s <= 2700 or not 0 <= warmup_s < duration_s:
+        raise ValueError("require 600 <= duration_s <= 2700 and 0 <= warmup_s < duration_s")
     if grace_s < 0 or not duration_s + warmup_s + grace_s <= max_round_s <= 3600:
         raise ValueError("require grace_s >= 0 and duration_s + warmup_s + grace_s <= max_round_s <= 3600")
 
@@ -41,7 +43,7 @@ def begin_window_request(directory, worker, sample, origin):
         return False
     with (Path(directory) / f"starts-{worker}.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(dict(sample_id=sample["sample_id"], node=os.environ["FASTSD_FINAL_NODE"],
-                                     proc_id=worker, started_epoch_s=time.time())) + "\n")
+                                     dataset=sample.get("dataset"), proc_id=worker, started_epoch_s=time.time())) + "\n")
     return True
 
 
@@ -72,12 +74,24 @@ def await_measurement(directory, worker):
 
 
 REQUEST_FIELDS = (
-    "run_id", "node", "sample_id", "task_id", "proc_id", "status", "success",
-    "generated_tokens", "input_token_count", "ttft_ms", "tpot_ms", "e2e_ms",
+    "run_id", "node", "dataset", "sample_id", "task_id", "proc_id", "worker_gamma", "status", "success",
+    "generated_tokens", "input_token_count", "ttft_ms", "arrival_ttft_ms", "ttft_basis", "tpot_ms", "e2e_ms",
     "scheduled_arrival_s", "actual_arrival_s", "arrival_lag_ms", "queue_wait_ms",
     "processing_start_epoch_s", "completion_epoch_s", "accepted_tokens",
     "draft_proposed_tokens", "error_type", "error", "stop_reason", "raw_json",
 )
+
+
+WORKER_GAMMA_FIELDS = ("run_id", "node", "proc_id", "worker_gamma")
+
+
+def record_worker_gamma(directory, worker, depth):
+    path = Path(directory) / f"worker-gamma-{worker}.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, WORKER_GAMMA_FIELDS)
+        writer.writeheader()
+        writer.writerow(dict(run_id=os.environ["FASTSD_FINAL_RUN_ID"], node=os.environ["FASTSD_FINAL_NODE"],
+                             proc_id=worker, worker_gamma=depth))
 
 
 def record_request(directory, worker, record):
@@ -91,18 +105,20 @@ def record_request(directory, worker, record):
         writer.writerow(row)
 
 
-TOKEN_FIELDS = ("run_id", "node", "proc_id", "sample_id", "elapsed_s", "output_position",
-                "output_tokens", "ttft_ms", "output_gap_ms")
+TOKEN_FIELDS = ("run_id", "node", "proc_id", "dataset", "sample_id", "elapsed_s", "output_position",
+                "output_tokens", "worker_start_elapsed_s", "ttft_ms", "arrival_ttft_ms", "ttft_basis", "output_gap_ms")
 
 
 class TokenRecorder:
     """Persist output chunks as seen at the edge, including unfinished requests."""
 
-    def __init__(self, directory, worker, sample, origin):
+    def __init__(self, directory, worker, sample, origin, *, worker_start):
         self.path = Path(directory) / f"tokens-{worker}.csv"
         self.identity = dict(run_id=os.environ["FASTSD_FINAL_RUN_ID"], node=os.environ["FASTSD_FINAL_NODE"],
-                             proc_id=worker, sample_id=sample["sample_id"])
+                             proc_id=worker, sample_id=sample["sample_id"], dataset=sample.get("dataset"),
+                             worker_start_elapsed_s=worker_start - origin, ttft_basis=TTFT_BASIS)
         self.origin = origin
+        self.worker_start = worker_start
         self.arrival = origin + float(sample["scheduled_arrival_s"])
         self.position = 0
         self.last_output = None
@@ -112,7 +128,8 @@ class TokenRecorder:
             return
         row = dict(self.identity, elapsed_s=at - self.origin, output_position=position,
                    output_tokens=position - self.position,
-                   ttft_ms=(at - self.arrival) * 1000 if self.last_output is None else None,
+                   ttft_ms=(at - self.worker_start) * 1000 if self.last_output is None else None,
+                   arrival_ttft_ms=(at - self.arrival) * 1000 if self.last_output is None else None,
                    output_gap_ms=(at - self.last_output) * 1000 if self.last_output is not None else None)
         with self.path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, TOKEN_FIELDS)
@@ -158,7 +175,7 @@ def sample_host(directory, parent_pid, interval=1):
 
     signal.signal(signal.SIGTERM, stop)
     fields = ("run_id", "node", "timestamp_epoch_s", "timestamp_monotonic_s", "cpu_util_pct",
-              "mem_total_kib", "mem_available_kib", "rapl_json")
+              "cpu_load1", "mem_total_kib", "mem_available_kib", "rapl_json")
     with (directory / "hardware.csv").open("x", newline="") as hardware:
         writer = csv.DictWriter(hardware, start)
         writer.writeheader()
@@ -179,6 +196,7 @@ def sample_host(directory, parent_pid, interval=1):
                     for p in packages}
             writer.writerow(dict(run_id=run_id, node=node, timestamp_epoch_s=now_epoch,
                                  timestamp_monotonic_s=now_mono, cpu_util_pct=util,
+                                 cpu_load1=os.getloadavg()[0],
                                  mem_total_kib=memory.get("MemTotal", "").split()[0] if memory else None,
                                  mem_available_kib=memory.get("MemAvailable", "").split()[0] if memory else None,
                                  rapl_json=json.dumps(rapl) if rapl else None))

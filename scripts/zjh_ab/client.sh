@@ -69,10 +69,15 @@ if [ "$DRY_RUN" != "1" ] && [[ "$CASE" != mindie ]]; then
     sleep 2
   fi
 
+  target_ready() {
+    local response
+    response=$(curl --noproxy '*' -sf -m 3 "$SERVER_URL/health" 2>/dev/null) || return 1
+    [[ "$CASE" != vllm-ar ]] || return 0
+    [[ "$response" =~ \"worker_ready\"[[:space:]]*:[[:space:]]*true && "$response" =~ \"model_ready\"[[:space:]]*:[[:space:]]*true ]]
+  }
   say "wait for /health"
   waited=0
-  until curl --noproxy '*' -sf -m 3 "$SERVER_URL/health" 2>/dev/null |
-        grep -Eq '"worker_ready"[[:space:]]*:[[:space:]]*true.*"model_ready"[[:space:]]*:[[:space:]]*true|"model_ready"[[:space:]]*:[[:space:]]*true.*"worker_ready"[[:space:]]*:[[:space:]]*true'; do
+  until target_ready; do
     sleep 5; waited=$((waited + 5))
     if [ "$waited" -ge "$HEALTH_TIMEOUT_S" ]; then
       echo "target not healthy after ${HEALTH_TIMEOUT_S}s at $SERVER_URL" >&2
@@ -88,13 +93,36 @@ if [[ -n "${FASTSD_WINDOW_DURATION_S:-}" ]]; then
 fi
 
 case "${DATASET_ASSIGNMENT:-shard}" in
-  replicate|shard|assign) ;;
+  replicate|shard|assign|central) ;;
   *) echo "Invalid DATASET_ASSIGNMENT=$DATASET_ASSIGNMENT" >&2; exit 2 ;;
 esac
 
-DEVICE=cpu
+DEVICE="${EDGE_DRAFT_BACKEND:-cpu}"
+DEVICE_ARGS=(--edge_use_cpu --edge_gpus 1)
+DEVICE_ENV=(CUDA_VISIBLE_DEVICES="$DRAFT_GPU")
+if [[ "$DEVICE" == npu ]]; then
+  npu_cards="${EDGE_NPU_DEVICES:-}"
+  if [[ ! "$npu_cards" =~ ^[0-7](,[0-7]){0,6}$ ]]; then
+    echo 'EDGE_NPU_DEVICES must list one to seven physical NPU indices in 0..7' >&2
+    exit 2
+  fi
+  IFS=',' read -r -a cards <<<"$npu_cards"
+  declare -A assigned_cards=()
+  for card in "${cards[@]}"; do
+    if [[ -n "${assigned_cards[$card]:-}" ]]; then
+      echo "Duplicate NPU draft card $card" >&2
+      exit 2
+    fi
+    assigned_cards[$card]=1
+  done
+  DEVICE_ARGS=(--edge_backend npu --edge_gpus "${#cards[@]}")
+  DEVICE_ENV=(ASCEND_RT_VISIBLE_DEVICES="$npu_cards" PYTHON_BIN="${PYTHON_BIN:-$NODE3_PY}")
+elif [[ "$DEVICE" != cpu ]]; then
+  echo "Invalid EDGE_DRAFT_BACKEND=$DEVICE" >&2
+  exit 2
+fi
 EXTRA=()
-if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
+if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
@@ -125,7 +153,7 @@ else
 fi
 
 request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
-if [[ "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
+if [[ "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
   request_timeout="${AR_REQUEST_TIMEOUT_S:-${EDGE_REQUEST_TIMEOUT_S:-86400}}"
 fi
 
@@ -138,19 +166,19 @@ ARGS=(
   --arrival_seed "$ARRIVAL_SEED"
   --warmup_requests "${WARMUP_REQUESTS:-0}"
   --target_model "$TARGET_MODEL"
-  --draft_dtype "${DRAFT_DTYPE:-bfloat16}" --num_drafts "$INSTANCES" --edge_gpus 1
+  --draft_dtype "${DRAFT_DTYPE:-bfloat16}" --num_drafts "$INSTANCES"
   --max_tokens "$MAX_TOKENS" --gamma "$GAMMA" --seed "$SEED"
   --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   --edge_threads "$EDGE_THREADS"
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET" --kv_batch_mode varlen
-  --edge_use_cpu
+  "${DEVICE_ARGS[@]}"
   --request_timeout "$request_timeout"
   --timing_max_clock_uncertainty_ms "${TIMING_MAX_CLOCK_UNCERTAINTY_MS:-100}"
   --server_url "$SERVER_URL"
   "${EXTRA[@]}"
   --exp_name "$EXP_DIR"
 )
-if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
+if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != vllm-ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
   ARGS+=(--draft_model "$DRAFT_MODEL")
   max_tasks=$(( (REQUESTS + INSTANCES - 1) / INSTANCES ))
 else
@@ -160,6 +188,10 @@ if [[ "${DATASET_ASSIGNMENT:-shard}" != shard ]]; then
   ARGS+=(--dataset-assignment "$DATASET_ASSIGNMENT" --max_tasks_per_draft 0)
 else
   ARGS+=(--max_tasks_per_draft "$max_tasks")
+fi
+if [[ -n "${EDGE_OPENAI_PORT:-}" ]]; then
+  ARGS+=(--openai-port "$EDGE_OPENAI_PORT" --openai-host "${EDGE_OPENAI_HOST:-127.0.0.1}")
+  [[ -z "${EDGE_SERVED_MODEL_NAME:-}" ]] || ARGS+=(--served-model-name "$EDGE_SERVED_MODEL_NAME")
 fi
 
 say "run edge [$RUN] draft_device=$DEVICE"
@@ -174,13 +206,15 @@ if [[ -n "${EDGE_CPU_AFFINITY:-}" ]]; then
   say "edge CPU affinity=$EDGE_CPU_AFFINITY"
 fi
 if [ "$DRY_RUN" = "1" ]; then
-  RUN env CUDA_VISIBLE_DEVICES="$DRAFT_GPU" "${CMD[@]}"
+  RUN env "${DEVICE_ENV[@]}" "${CMD[@]}"
+elif [[ -n "${EDGE_OPENAI_PORT:-}" ]]; then
+  env "${DEVICE_ENV[@]}" "${CMD[@]}"
 else
   if [[ "${FASTSD_FINAL_METRICS:-0}" == 1 ]]; then
     "$NODE3_PY" -m src.final_metrics "$EXP_DIR" "$$" >"$EXP_DIR/host_samples.log" 2>&1 &
     HOST_SAMPLE_PID=$!
   fi
-  CUDA_VISIBLE_DEVICES="$DRAFT_GPU" timeout "$RUN_TIMEOUT_S" \
+  env "${DEVICE_ENV[@]}" timeout "$RUN_TIMEOUT_S" \
     "${CMD[@]}"
 fi
 say "edge finished -> $EXP_DIR"

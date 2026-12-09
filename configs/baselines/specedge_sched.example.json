@@ -11,7 +11,7 @@
   "target_attention_backend": "sdpa_per_sequence",
   "kv_batch_mode": "varlen",
   "kv_residency_budget_mb": 0,
-  "kv_residency_activation": "lazy",
+  "kv_residency_activation": "eager",
   "token_budget": 512,
   "max_tokens": 32,
   "verify_method": "rejection",
