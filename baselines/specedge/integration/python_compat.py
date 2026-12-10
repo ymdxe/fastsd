@@ -52,36 +52,20 @@ def _adapt_logging(log):
     log.get_default_log_config = get_default_log_config
 
 
-def client_log_config(log, directory, name):
-    """Send client records directly to their process-local log and result files."""
-    config = log.get_default_log_config(directory, name)
-    for logger in config["loggers"].values():
-        destinations = []
-        for handler_name in logger["handlers"]:
-            handler = config["handlers"].pop(handler_name)
-            destinations.extend(path.removeprefix("cfg://handlers.") for path in handler["handlers"])
-        logger["handlers"] = destinations
-    return config
-
-
-def load_official_logging(source_dir):
-    if sys.version_info >= (3, 12) or "log" in sys.modules:
-        return
-    if sys.version_info < (3, 11):
-        log = _load_module(
-            "log", source_dir / "log.py", "from typing import ClassVar, Optional, Self",
-            "from typing import ClassVar, Optional\nfrom typing_extensions import Self",
-        )
-    else:
-        import log
-
-    _adapt_logging(log)
-
-
 def load_official_compat(source_dir):
     if sys.version_info >= (3, 12):
         return
-    load_official_logging(source_dir)
+    if "log" not in sys.modules:
+        if sys.version_info < (3, 11):
+            log = _load_module(
+                "log", source_dir / "log.py", "from typing import ClassVar, Optional, Self",
+                "from typing import ClassVar, Optional\nfrom typing_extensions import Self",
+            )
+        else:
+            import log
+
+        _adapt_logging(log)
+
     _load_module(
         "util", source_dir / "util.py", r"result.stdout.replace('\n', '\n  ')",
         "result.stdout.replace(chr(10), chr(10) + '  ')",

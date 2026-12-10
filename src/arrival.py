@@ -53,11 +53,3 @@ def shard_samples(
     if max_items > 0:
         return selected[:max_items]
     return selected
-
-
-def replica_request_id(dataset, node, worker, source_index):
-    return f"{dataset}-{node}-d{worker:03d}-s{source_index:06d}"
-
-
-def source_sample_id(sample, index):
-    return sample.get("sample_id", sample.get("task_id", sample.get("question_id", index)))

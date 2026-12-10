@@ -1,20 +1,23 @@
-"""Eager in-process tensor parallelism for the official Qwen3 and Llama decoders."""
+"""Eager, in-process Qwen3 tensor parallelism using the official attention and KVCache."""
 
 from contextlib import ExitStack, contextmanager
-from copy import copy
+from copy import copy, deepcopy
 
 import torch
 from torch import nn
 
 
-from src.qwen3_tp_weights import SHARDED_PROJECTIONS, check_tp as check_qwen3_tp, split_block
+SHARDED_PROJECTIONS = {
+    "self_attn": {"q_proj": 0, "k_proj": 0, "v_proj": 0, "o_proj": 1},
+    "mlp": {"gate_proj": 0, "up_proj": 0, "down_proj": 1},
+}
 
 
 def check_tp(config, size):
-    if config.model_type != "llama" or size == 1:
-        return check_qwen3_tp(config, size)
-    if size != 2 or getattr(config, "sliding_window", None):
-        raise ValueError("SpecEdge Llama TP supports two devices and full attention")
+    if size == 1:
+        return
+    if size != 2 or config.model_type != "qwen3" or getattr(config, "use_sliding_window", False):
+        raise ValueError("adapted TP supports two accelerator devices and dense Qwen3 only")
     if any(getattr(config, name) % size for name in (
         "num_attention_heads", "num_key_value_heads", "intermediate_size",
     )):
@@ -40,6 +43,32 @@ def parameter_bytes(model, dtype_bytes, size):
     return sizes
 
 
+def shard_linear(linear, dim, rank, devices):
+    device = devices[rank]
+    weight = linear.weight.detach().chunk(len(devices), dim=dim)[rank].to(device, copy=True)
+    bias = linear.bias
+    if bias is not None:
+        bias = bias.detach().chunk(len(devices))[rank] if dim == 0 else (bias.detach() if rank == 0 else None)
+    model = nn.Linear(weight.shape[1], weight.shape[0], bias=bias is not None, device="meta")
+    model.weight = nn.Parameter(weight, requires_grad=False)
+    if bias is not None:
+        model.bias = nn.Parameter(bias.to(device, copy=True), requires_grad=False)
+    return model
+
+
+def split_block(block, projections, devices):
+    shards = []
+    for rank, device in enumerate(devices):
+        shard = copy(block)
+        shard._modules = {
+            name: shard_linear(layer, projections[name], rank, devices)
+            if name in projections else deepcopy(layer).to(device)
+            for name, layer in block.named_children()
+        }
+        shards.append(shard)
+    return nn.ModuleList(shards)
+
+
 class TPBlock(nn.Module):
     def __init__(self, block, name, devices):
         super().__init__()
@@ -48,10 +77,9 @@ class TPBlock(nn.Module):
 
     def forward(self, hidden_states, **kwargs):
         outputs = []
-        cache_arg = "past_key_value" if "past_key_value" in kwargs else "past_key_values"
-        cache = kwargs.get(cache_arg)
+        cache = kwargs.get("past_key_values")
         for rank, (device, shard) in enumerate(zip(self.devices, self.shards)):
-            args = cache.attention_args(rank, kwargs, cache_arg) if cache is not None else {}
+            args = cache.attention_args(rank, kwargs) if cache is not None else {}
             outputs.append(shard(hidden_states.to(device, non_blocking=True), **args))
         return outputs[0] + outputs[1].to(self.devices[0], non_blocking=True)
 
@@ -109,12 +137,12 @@ class ShardedCache:
     def v_cache(self):
         return ShardedSlots(cache.v_cache for cache in self.shards)
 
-    def attention_args(self, rank, kwargs, cache_arg):
+    def attention_args(self, rank, kwargs):
         if rank not in self.cached_args:
             cache = self.shards[rank]
             self.cached_args[rank] = dict(
+                past_key_values=cache,
                 position_embeddings=tuple(tensor.to(cache.device, non_blocking=True) for tensor in kwargs["position_embeddings"]),
-                **{cache_arg: cache},
                 **{name: kwargs[name].to(cache.device, non_blocking=True) for name in (
                     "cache_batch_indices", "cache_seq_indices", "attention_mask",
                 )},

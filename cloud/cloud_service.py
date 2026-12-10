@@ -20,12 +20,12 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from src.engine import Decoding
 from src.common_metrics import io_stall_fields
-from src.draft_work_queue import DraftWorkQueue
+from src.cloud_token_events import record_cloud_tokens
 from src.util import parse_arguments
+from src.speculative_sampling import match_target_chain
 from src.request_validation import canonicalize_request
 from src.idempotency import IdempotencyCache, IdempotencyConflict
 from src.run_artifacts import replace_json
-from src.tp_runtime import torchrun_rank
 import uvicorn
 import time
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
@@ -38,14 +38,13 @@ request_queue: Optional[mp.Queue] = None
 response_queue: Optional[mp.Queue] = None
 worker_proc: Optional[mp.Process] = None
 _request_max_tokens: int = 400
+_specedge_token_budget: int = 0
 _server_sched_mode: str = "fastsd"
-_FASTSD_PROTOCOLS = {"fastsd", "prefetch_driven"}
 _enable_latency_priority: bool = True
 
 # FastAPI 请求等待表
 _pending: Dict[str, asyncio.Future] = {}
 _pending_first_tokens: Dict[str, asyncio.Future] = {}
-_pending_token_streams: Dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
 _pending_sessions: Dict[str, str] = {}
 _pending_meta: Dict[str, str] = {}
 _pending_task_ids: Dict[str, str] = {}
@@ -65,31 +64,6 @@ _idempotency_cache = IdempotencyCache(
     ttl_s=float(os.environ.get("FASTSD_IDEMPOTENCY_TTL_S", "1800")),
 )
 _metrics_dir: Optional[str] = None
-_draft_work_queue: Optional[DraftWorkQueue] = None
-_worker_checkpoint_lock = threading.Lock()
-
-
-def _persist_failed_worker_checkpoint(proc) -> None:
-    exitcode = proc.exitcode
-    if not _metrics_dir or exitcode in (None, 0):
-        return
-    path = os.path.join(_metrics_dir, "scheduler_metrics.json")
-    with _worker_checkpoint_lock:
-        try:
-            try:
-                with open(path, encoding="utf-8") as stream:
-                    payload = json.load(stream)
-            except (FileNotFoundError, ValueError):
-                payload = {}
-            scheduler = payload.setdefault("fastsd_scheduler", {})
-            if scheduler.get("worker_exitcode") == exitcode:
-                return
-            scheduler.update(metrics_status="partial", worker_exitcode=exitcode)
-            scheduler.setdefault("worker_error", f"target worker exited with code {exitcode}")
-            replace_json(path, payload)
-            _worker_lifecycle("worker_failed", child_pid=proc.pid, exitcode=exitcode)
-        except OSError as exc:
-            print(f"[FASTSD] failed to preserve worker checkpoint: {exc}", file=sys.stderr)
 
 
 def _worker_lifecycle(event: str, **fields) -> None:
@@ -252,7 +226,7 @@ class PrefillRequest(RequestIdentity):
     timing_priority: bool = False
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
 
 
 class PrefillArrivalRequest(RequestIdentity):
@@ -260,7 +234,7 @@ class PrefillArrivalRequest(RequestIdentity):
     task_id: str
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
 
 
 class PrefillTimingRequest(RequestIdentity):
@@ -277,7 +251,7 @@ class PrefillTimingRequest(RequestIdentity):
     T_i_push: Optional[float] = None
     edge_send_time_ns: int
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
 
 
 class PrefillCancelRequest(RequestIdentity):
@@ -310,7 +284,17 @@ class VerifyRequest(RequestIdentity):
     draft_prob_block: Optional[str] = None
     edge_send_time_ns: int = 0
     clock_offset_ns: int = 0
-    clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
+    clock_uncertainty_ns: int = Field(default=0, ge=0, le=100_000_000)
+
+
+class ValidateRequest(RequestIdentity):
+    session_id: str
+    task_id: str
+    prefix_len: int
+    gamma: int
+    draft_output: list[int]  # Last committed token followed by the single-chain draft.
+    prompt: Optional[list[int]] = None  # First call only; includes the bridge token.
+    sampling_seed: int
 
 
 class GenerateRequest(RequestIdentity):
@@ -320,7 +304,6 @@ class GenerateRequest(RequestIdentity):
     task_id: str
     prompt: str
     max_tokens: int = Field(default=400, ge=1)
-    stream_tokens: bool = False
 
 
 class CloudTargetWorker(Decoding):
@@ -328,9 +311,6 @@ class CloudTargetWorker(Decoding):
     云端 target 侧服务：
     仅复用 Decoding 中的 run_target_process_batching。
     """
-
-    def __init__(self, args):
-        super().__init__(args, service_worker=True)
 
     def load_data(self):
         return
@@ -368,7 +348,6 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
     Worker 进程入口（必须是模块级函数，便于 spawn 模式 pickle）。
     """
     mode = os.environ.get("FASTSD_TARGET_MODE", "speculative").lower()
-    cuda_tp = _uses_cuda_tp(args)
     worker = None
     try:
         # The controller owns worker shutdown through the queue sentinel.  A
@@ -391,26 +370,23 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
             worker.load_service_tokenizer()
         else:
             worker.load_tokenizer()
+        if mode != "ar" and (meter_dir := os.environ.get("FORMAL_DIR")):
+            from transformers import AutoTokenizer
+            # The formal edge adapter stops at the canonical target tokenizer EOS.
+            eos = AutoTokenizer.from_pretrained(args.target_model, local_files_only=True).eos_token_id
+            replace_json(os.path.join(meter_dir, "cloud-token-meta.json"), {"eos": eos})
         worker._service_ready_callback = lambda: _mark_worker_ready(args, mode)
         response_queues = _ResponseQueuesProxy(resp_q)
-        if mode == "ar":
-            worker.run_target_process_autoregressive(worker.tokenizer, req_q, response_queues)
+        serve = worker.run_target_process_autoregressive if mode=='ar' else worker.run_target_process_batching
+        if os.environ.get('FASTSD_TP_IMPL') == 'local_hccl':
+            from src.npu_tp import NpuTensorParallel
+            from src.tp_runtime import configured_tp
+            if configured_tp(args)!=(2,[0,1]) or args.target_device!='npu:0' or args.kv_batch_mode!='varlen':
+                raise ValueError('local_hccl requires varlen and logical NPUs 0,1')
+            with NpuTensorParallel(args) as worker.target_tp:
+                serve(worker.tokenizer, req_q, response_queues)
         else:
-            worker.run_target_process_batching(worker.tokenizer, req_q, response_queues)
-        if cuda_tp:
-            peers = worker._cuda_tp.finish()
-            scheduler = worker.last_generation_metrics["fastsd_scheduler"]
-            target_tp = scheduler["target_tp"]
-            target_tp["startup_collective"] = worker._cuda_tp.startup_collective
-            target_tp["rank0_forwards"] = worker._cuda_tp.forwards
-            target_tp["worker_ranks"] = peers
-            for peer in peers:
-                target_tp["max_memory"][str(peer["rank"])] = {
-                    key: peer[key] for key in ("max_memory_allocated", "max_memory_reserved")
-                }
-            target_tp["kv_transfer_trace_rank"] = 0
-            torch.distributed.destroy_process_group()
-            worker.persist_target_metrics("complete")
+            serve(worker.tokenizer, req_q, response_queues)
     except BaseException as exc:
         if worker is not None:
             worker.persist_target_metrics("partial", error=exc)
@@ -431,8 +407,6 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
                 pass
         raise
     finally:
-        if cuda_tp and torch.distributed.is_initialized():
-            torch.distributed.destroy_process_group()
         lifecycle_dir = getattr(args, "exp_name", None)
         if lifecycle_dir:
             try:
@@ -461,12 +435,6 @@ def _dispatch_worker_result(message: dict) -> None:
     response_key = message.get("request_id")
     payload = message.get("payload", {})
     with _pending_lock:
-        if payload.get("event") == "ar_token":
-            stream = _pending_token_streams.get(response_key)
-            if stream is not None:
-                loop, token_queue = stream
-                loop.call_soon_threadsafe(token_queue.put_nowait, payload)
-            return
         if payload.get("event") == "ar_first_token":
             future = _pending_first_tokens.pop(response_key, None)
         else:
@@ -487,7 +455,6 @@ def _start_result_dispatcher(loop: asyncio.AbstractEventLoop) -> None:
     从 response_queue 中取结果，唤醒对应的 HTTP 请求 Future。
     """
     def _run():
-        checkpoint_saved = False
         while True:
             if response_queue is None:
                 time.sleep(0.01)
@@ -499,14 +466,10 @@ def _start_result_dispatcher(loop: asyncio.AbstractEventLoop) -> None:
                 # Future forever.  The next request will receive a 503 from
                 # ``_enqueue_and_wait`` as well.
                 if worker_proc is not None and not worker_proc.is_alive():
-                    if not checkpoint_saved:
-                        _persist_failed_worker_checkpoint(worker_proc)
-                        checkpoint_saved = True
                     with _pending_lock:
                         pending = list(_pending.values())
                         _pending.clear()
                         _pending_first_tokens.clear()
-                        _pending_token_streams.clear()
                         _pending_meta.clear()
                         _pending_sessions.clear()
                         _pending_task_ids.clear()
@@ -540,8 +503,6 @@ def health() -> dict:
     with _pending_lock:
         draining = _admission_closed
     worker_alive = bool(worker_proc is not None and worker_proc.is_alive())
-    if worker_proc is not None and not worker_alive:
-        _persist_failed_worker_checkpoint(worker_proc)
     worker_ready = bool(
         worker_alive
         and (_metrics_dir is None or os.path.exists(os.path.join(_metrics_dir, "worker_ready")))
@@ -583,31 +544,6 @@ def clock_sync() -> dict:
     return {"cloud_time_ns": time.time_ns()}
 
 
-class DraftClaimRequest(BaseModel):
-    run_id: str
-    node: str
-    proc_id: int
-    claim_seq: int
-
-
-@app.post("/draft-work/claim")
-async def claim_draft_work(request: DraftClaimRequest) -> dict:
-    if _draft_work_queue is None:
-        raise HTTPException(status_code=404, detail="draft work queue is disabled")
-    deadline = time.monotonic() + 10
-    while not _admission_closed:
-        try:
-            result = _draft_work_queue.claim(request.run_id, request.node, request.proc_id, request.claim_seq)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        remaining = deadline - time.monotonic()
-        if result["status"] != "wait" or remaining <= 0:
-            return result
-        # Wait asynchronously so idle drafts do not occupy inference threads.
-        await asyncio.sleep(min(result["retry_after_s"], remaining))
-    return {"status": "done"}
-
-
 @app.post("/session/init")
 @idempotent("/session/init")
 async def session_init(req: Optional[SessionInitRequest] = None) -> dict:
@@ -623,7 +559,6 @@ def _drop_pending_locked(response_key: str, req_id: str | None) -> None:
 
     _pending.pop(response_key, None)
     _pending_first_tokens.pop(response_key, None)
-    _pending_token_streams.pop(response_key, None)
     _pending_meta.pop(response_key, None)
     if req_id is None:
         return
@@ -674,23 +609,6 @@ async def generate(req: GenerateRequest) -> dict:
 async def generate_stream(req: GenerateRequest) -> StreamingResponse:
     request = _ar_request(req)
 
-    async def all_token_events():
-        tokens = asyncio.Queue()
-        completion = asyncio.create_task(_enqueue_and_wait(
-            request, req.session_id or req.task_id, token_stream=tokens))
-        completion.add_done_callback(lambda _: tokens.put_nowait(None))
-        try:
-            while (event := await tokens.get()) is not None:
-                yield json.dumps(event) + "\n"
-            result = await completion
-        except HTTPException as exc:
-            result = {"status": "error", "success": False, "error": exc.detail}
-        finally:
-            if not completion.done():
-                completion.cancel()
-                await asyncio.gather(completion, return_exceptions=True)
-        yield json.dumps({"event": "done", "result": result}) + "\n"
-
     async def events():
         first_token = asyncio.get_running_loop().create_future()
         completion = asyncio.create_task(_enqueue_and_wait(
@@ -709,11 +627,11 @@ async def generate_stream(req: GenerateRequest) -> StreamingResponse:
                 await asyncio.gather(completion, return_exceptions=True)
         yield json.dumps({"event": "done", "result": result}) + "\n"
 
-    return StreamingResponse(all_token_events() if req.stream_tokens else events(), media_type="application/x-ndjson",
+    return StreamingResponse(events(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-transform", "X-Accel-Buffering": "no"})
 
 
-async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None, token_stream=None) -> dict:
+async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None) -> dict:
     if request_queue is None:
         return {"error": "queues_not_initialized"}
     if worker_proc is not None and not worker_proc.is_alive():
@@ -746,9 +664,6 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
         if first_token is not None:
             _pending_first_tokens[response_key] = first_token
             request_dict["stream_first_token"] = True
-        if token_stream is not None:
-            _pending_token_streams[response_key] = (loop, token_stream)
-            request_dict["stream_tokens"] = True
         _pending_sessions[req_id] = response_key
         _pending_meta[response_key] = req_id
         _pending_task_ids[req_id] = str(request_dict.get("task_id", ""))
@@ -766,8 +681,7 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
             ) from exc
 
     try:
-        timeout_name = "AR_REQUEST_TIMEOUT_S" if request_dict.get("task_type") == "ar" else "FASTSD_REQUEST_TIMEOUT_S"
-        timeout = float(os.environ.get(timeout_name, "86400"))
+        timeout = float(os.environ.get("FASTSD_REQUEST_TIMEOUT_S", "300"))
         response = await asyncio.wait_for(fut, timeout=timeout if timeout > 0 else None)
         DIAG.emit("http_result_ready", **diag_req(request_dict))
         return response
@@ -795,6 +709,8 @@ async def prefill_arrival(req: PrefillArrivalRequest) -> dict:
     and copied into the later token upload so scheduler wait time starts here,
     rather than when the upload reaches the worker.
     """
+    if _server_sched_mode == "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge uses /validate and /session/release")
 
     if request_queue is None:
         return {"error": "queues_not_initialized"}
@@ -831,6 +747,8 @@ async def prefill_arrival(req: PrefillArrivalRequest) -> dict:
 @app.post("/prefill")
 @idempotent("/prefill")
 async def prefill(req: PrefillRequest) -> dict:
+    if _server_sched_mode == "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge uses /validate for its first round")
     if request_queue is None:
         return {"error": "queues_not_initialized"}
 
@@ -887,7 +805,7 @@ async def prefill(req: PrefillRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if request_dict.get("timing_required") and (
-        _server_sched_mode not in _FASTSD_PROTOCOLS or not _enable_latency_priority
+        _server_sched_mode != "fastsd" or not _enable_latency_priority
     ):
         raise HTTPException(status_code=422, detail="timing-aware Prefill is FastSD-only")
     try:
@@ -919,6 +837,9 @@ async def prefill(req: PrefillRequest) -> dict:
             _prefill_arrivals.pop(req_id, None)
     out["cloud_send_time_ns"] = time.time_ns()
     DIAG.emit("http_response_send", task_id=req.task_id, session_id=req.session_id, cloud_send_time_ns=out["cloud_send_time_ns"])
+    if meter_dir := os.environ.get("FORMAL_DIR"):
+        record_cloud_tokens(meter_dir, req.task_id, "prefill", out["cloud_send_time_ns"],
+                            prompt_len=request_dict["prompt_len"])
     if arrival_recorded:
         out["cloud_arrival_time_ns"] = int(arrival["cloud_arrival_time_ns"])
     if "push_s" in timing:
@@ -936,10 +857,12 @@ async def prefill_timing(req: PrefillTimingRequest) -> dict:
     Edge.  The arrival-plus-token-upload FastSD path does not call it; it only
     sends a control message for older timing-gated requests.
     """
+    if _server_sched_mode == "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge uses /validate and /session/release")
 
     if request_queue is None:
         return {"error": "queues_not_initialized"}
-    if _server_sched_mode not in _FASTSD_PROTOCOLS or not _enable_latency_priority:
+    if _server_sched_mode != "fastsd" or not _enable_latency_priority:
         raise HTTPException(status_code=422, detail="/prefill/timing is FastSD-only")
     local_prefill_s = req.local_prefill_s
     if local_prefill_s is None and req.T_i_p is not None:
@@ -1017,6 +940,8 @@ async def prefill_cancel(req: PrefillCancelRequest) -> dict:
     receives a matching control message and discards a queued WorkItem (or
     remembers the cancellation if ingress has not happened yet).
     """
+    if _server_sched_mode == "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge uses /validate and /session/release")
 
     if request_queue is None:
         return {"error": "queues_not_initialized"}
@@ -1058,6 +983,13 @@ async def prefill_cancel(req: PrefillCancelRequest) -> dict:
 @app.post("/verify")
 @idempotent("/verify")
 async def verify(req: VerifyRequest) -> dict:
+    if _server_sched_mode == "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge uses /validate")
+    if req.verify_method.lower() == "target_match":
+        raise HTTPException(status_code=422, detail="target_match is specific to /validate")
+    if os.environ.get("FORMAL_DIR"):
+        with open(os.path.join(_metrics_dir, "verify-gamma.jsonl"), "a") as audit:
+            audit.write(json.dumps([req.task_id, req.gamma]) + "\n")
     api_start = time.monotonic()
     cloud_receive_time_ns = time.time_ns()
     if request_queue is None:
@@ -1096,7 +1028,7 @@ async def verify(req: VerifyRequest) -> dict:
         "edge_send_time_ns": int(req.edge_send_time_ns or 0),
         "clock_offset_ns": int(req.clock_offset_ns or 0),
     }
-    if _server_sched_mode in _FASTSD_PROTOCOLS and req.timing_priority and _enable_latency_priority:
+    if _server_sched_mode == "fastsd" and req.timing_priority and _enable_latency_priority:
         # FastSD requests must carry an auditable upload timestamp.  Legacy
         # baseline requests keep their historical RTT path untouched.
         if request_dict["edge_send_time_ns"] <= 0:
@@ -1128,6 +1060,10 @@ async def verify(req: VerifyRequest) -> dict:
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    meter_dir = os.environ.get("FORMAL_DIR")
+    if meter_dir:
+        record_cloud_tokens(meter_dir, req.task_id, "draft_received", cloud_receive_time_ns,
+                            proposed=request_dict["gamma"])
     resp = await _enqueue_and_wait(request_dict, req_id)
     if "error" in resp:
         raise HTTPException(status_code=422, detail=str(resp["error"]))
@@ -1138,10 +1074,6 @@ async def verify(req: VerifyRequest) -> dict:
     )
 
     out = {"session_id": req_id, "accepted": accepted, "final_token": final_token_id}
-    if resp.get("stop_reason") == "eos":
-        out["stop_reason"] = "eos"
-        _prefill_arrivals.pop(req_id, None)
-        _prefill_timing_updates.pop(req_id, None)
     if "verify_ms" in resp:
         out["verify_ms"] = float(resp["verify_ms"])
     if resp.get("verify_gpu_ms") is not None:
@@ -1154,6 +1086,12 @@ async def verify(req: VerifyRequest) -> dict:
         out["suggested_gamma"] = int(resp["suggested_gamma"])
     out["cloud_send_time_ns"] = time.time_ns()
     DIAG.emit("http_response_send", task_id=req.task_id, session_id=req.session_id, cloud_send_time_ns=out["cloud_send_time_ns"])
+    if meter_dir:
+        count = accepted - req.prefix_len
+        start = int(req.has_bridge_token) if req.tail_only else req.prefix_len
+        accepted_ids = req.draft_output[start:start+count]
+        record_cloud_tokens(meter_dir, req.task_id, "verify", out["cloud_send_time_ns"],
+                            prefix_len=req.prefix_len, accepted=count, tokens=[*accepted_ids, final_token_id])
     if "push_s" in request_dict:
         out["push_s"] = float(request_dict["push_s"])
         out["push_timing"] = request_dict["push_timing"]
@@ -1163,15 +1101,55 @@ async def verify(req: VerifyRequest) -> dict:
     return out
 
 
+@app.post("/validate")
+@idempotent("/validate")
+async def validate(req: ValidateRequest) -> dict:
+    if _server_sched_mode != "specedge":
+        raise HTTPException(status_code=404, detail="SpecEdge is not enabled")
+    started, received_ns = time.monotonic(), time.time_ns()
+    if not 1 <= req.gamma < _specedge_token_budget:
+        raise HTTPException(status_code=422, detail="Validate gamma plus bridge must fit the token budget")
+    if len(req.draft_output) != req.gamma + 1:
+        raise HTTPException(status_code=422, detail="Validate requires one bridge plus gamma draft tokens")
+    if req.prompt is not None and (not req.prompt or len(req.prompt) != req.prefix_len
+                                  or req.prompt[-1] != req.draft_output[0]):
+        raise HTTPException(status_code=422, detail="first Validate requires the prompt ending in its bridge token")
+    try:
+        work = canonicalize_request(dict(task_type="verify", proc_id=req.session_id,
+            request_id=req.request_id, request_seq=req.request_seq,
+            task_id=req.task_id, draft_output=req.draft_output, prefix_len=req.prefix_len,
+            gamma=req.gamma, tail_only=True, has_bridge_token=True, verify_method="target_match",
+            prefill_tokens=None if req.prompt is None else req.prompt[:-1], sampling_seed=req.sampling_seed),
+            max_tokens=_request_max_tokens)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    meter_dir = os.environ.get("FORMAL_DIR")
+    if meter_dir:
+        with open(os.path.join(_metrics_dir, "verify-gamma.jsonl"), "a") as audit:
+            audit.write(json.dumps([req.task_id, req.gamma]) + "\n")
+        record_cloud_tokens(meter_dir, req.task_id, "draft_received", received_ns, proposed=req.gamma)
+    resp = await _enqueue_and_wait(work, req.session_id)
+    if "error" in resp:
+        raise HTTPException(status_code=422, detail=resp["error"])
+    selection = resp["selection"]
+    sent_ns = time.time_ns()
+    if meter_dir:
+        if req.prompt is not None:
+            record_cloud_tokens(meter_dir, req.task_id, "prefill", sent_ns, prompt_len=req.prefix_len)
+        count, final = match_target_chain(req.draft_output[1:], selection)
+        record_cloud_tokens(meter_dir, req.task_id, "verify", sent_ns, prefix_len=req.prefix_len,
+                            accepted=count, tokens=[*req.draft_output[1:1+count], final])
+    DIAG.emit("http_response_send", task_id=req.task_id, session_id=req.session_id, cloud_send_time_ns=sent_ns)
+    return {**resp, "session_id": req.session_id, "cloud_arrival_time_ns": received_ns,
+            "cloud_send_time_ns": sent_ns, "cloud_total_ms": (time.monotonic() - started) * 1000.0}
+
+
 @app.post("/exit")
 def exit_worker() -> dict:
     global _admission_closed, _exit_sent
     _persist_idempotency_metrics()
     if request_queue is None:
         return {"status": "queues_not_initialized"}
-    if worker_proc is not None and not worker_proc.is_alive():
-        _persist_failed_worker_checkpoint(worker_proc)
-        return {"status": "worker_exited", "worker_exitcode": worker_proc.exitcode}
     with _pending_lock:
         if _exit_sent:
             # Idempotent: exactly one sentinel is ever published.
@@ -1181,9 +1159,6 @@ def exit_worker() -> dict:
         # is already ahead of None; any later request gets 503.
         _admission_closed = True
         try:
-            if _metrics_dir and os.environ.get("FASTSD_WINDOW_ROUND") == "1":
-                with open(os.path.join(_metrics_dir, "window-cancel"), "w"):
-                    pass
             request_queue.put(None)
         except BaseException as exc:
             _admission_closed = False
@@ -1195,7 +1170,7 @@ def exit_worker() -> dict:
     return {"status": "sent", "draining": True}
 
 
-def _shutdown_worker_process(drain_timeout=30) -> None:
+def _shutdown_worker_process() -> None:
     """Drain and join the target worker when uvicorn itself is stopping."""
 
     global _admission_closed, _exit_sent
@@ -1211,67 +1186,26 @@ def _shutdown_worker_process(drain_timeout=30) -> None:
                     _exit_sent = True
                 except BaseException:
                     _admission_closed = False
-        proc.join(timeout=drain_timeout)
+        proc.join(timeout=30)
     if proc.is_alive():
         _worker_lifecycle("worker_force_terminate", child_pid=proc.pid)
         proc.terminate()
         proc.join(timeout=5)
-    _persist_failed_worker_checkpoint(proc)
     _worker_lifecycle("worker_joined", child_pid=proc.pid, exitcode=proc.exitcode)
-
-
-def _uses_cuda_tp(args):
-    device = getattr(args, "target_device", "cuda:0")
-    if not device or device == "cuda:0":
-        device = os.environ.get("FASTSD_TARGET_DEVICE", "cuda:0")
-    return int(getattr(args, "target_tp_size", 1)) > 1 and str(device).split(":", 1)[0] == "cuda"
-
-
-def _run_tp_peer(args):
-    # The owner's trace uses one device clock. Peer counters are gathered
-    # into the scheduler metrics separately after the last collective.
-    DIAG.enabled = DIAG.active = False
-    DIAG.final_dir = None
-    try:
-        worker = CloudTargetWorker(args)
-        worker._load_target_model_for_service(args.target_model, worker._service_target_device())
-        worker._cuda_tp.serve(args)
-    finally:
-        if torch.distributed.is_initialized():
-            torch.distributed.destroy_process_group()
-
-
-class _TPHTTPServer(uvicorn.Server):
-    async def on_tick(self, counter):
-        # The launcher monitors this HTTP process as rank 0. Reflect the
-        # compute child's termination in the launcher's exit status.
-        if worker_proc.exitcode is not None:
-            return True
-        return await super().on_tick(counter)
 
 
 def main() -> None:
     global request_queue, response_queue, worker_proc, _request_max_tokens, _server_sched_mode, _enable_latency_priority, _metrics_dir
-    global _draft_work_queue
+    global _specedge_token_budget
     args = parse_arguments()
-    cuda_tp = _uses_cuda_tp(args)
-    if cuda_tp and torchrun_rank(args.target_tp_size) != 0:
-        _run_tp_peer(args)
-        return
     _metrics_dir = args.exp_name
-    manifest = os.environ.get("FASTSD_DRAFT_WORK_MANIFEST")
-    if manifest:
-        _draft_work_queue = DraftWorkQueue(
-            os.environ["FASTSD_FINAL_RUN_ID"], manifest, os.environ["FASTSD_DRAFT_WORK_GATE"],
-            os.path.join(_metrics_dir, "draft_claims.csv"),
-            list(map(int, os.environ["FASTSD_DRAFT_WORK_SPLIT"].split(","))),
-        )
     if _metrics_dir:
         try:
             os.remove(os.path.join(_metrics_dir, "worker_ready"))
         except FileNotFoundError:
             pass
     _request_max_tokens = int(args.max_tokens)
+    _specedge_token_budget = args.token_budget
     _server_sched_mode = str(getattr(args, "server_sched_mode", "fastsd"))
     _enable_latency_priority = bool(getattr(args, "enable_latency_priority", False))
 
@@ -1286,15 +1220,10 @@ def main() -> None:
     host = os.environ.get("CLOUD_SERVICE_HOST", "127.0.0.1")
     port = int(os.environ.get("CLOUD_SERVICE_PORT", "8001"))
     try:
-        if cuda_tp:
-            _TPHTTPServer(uvicorn.Config(app, host=host, port=port, workers=1)).run()
-        else:
-            uvicorn.run(app, host=host, port=port, workers=1)
+        uvicorn.run(app, host=host, port=port, workers=1)
     finally:
-        _shutdown_worker_process(drain_timeout=15 if cuda_tp else 30)
+        _shutdown_worker_process()
         _persist_idempotency_metrics()
-    if cuda_tp and worker_proc.exitcode != 0:
-        raise SystemExit(worker_proc.exitcode or 1)
 
 
 if __name__ == "__main__":

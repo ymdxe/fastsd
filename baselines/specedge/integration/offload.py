@@ -1,9 +1,7 @@
 """Bounded device residency for the official verifier's persistent client KV slots."""
 
 from collections import OrderedDict
-from time import perf_counter, time_ns
-
-from tp import ShardedSlots
+from time import perf_counter
 
 import torch
 
@@ -15,53 +13,27 @@ def empty_stats():
 
 
 class LRUSlots:
-    def __init__(self, sample, capacity, *, synchronize, observe_copy=None):
-        samples = (sample,) if isinstance(sample, torch.Tensor) else tuple(sample)
-        self.device_slots = tuple(tensor.new_empty((capacity, 2, *tensor.shape)) for tensor in samples)
+    def __init__(self, sample, capacity, *, synchronize):
+        self.device_slots = sample.new_empty((capacity, 2, *sample.shape))
         self.available = list(range(capacity))
         self.resident = OrderedDict()
         self.backing = {}
         self.dirty = set()
         self.synchronize = synchronize
-        self.observe_copy = observe_copy
         self.stats = {}
         self.writing = False
-        self.slot_bytes = sum(2 * tensor.numel() * tensor.element_size() for tensor in samples)
-        self.request_ids = {}
-        self.valid_lengths = {}
+        self.slot_bytes = 2 * sample.numel() * sample.element_size()
 
     def begin(self, requests):
         self.stats = {request.client_idx: empty_stats() for request in requests}
         self.writing = False
         for request in requests:
             if request.prefill:
-                self.release(request.client_idx)
-                self.request_ids[request.client_idx] = request.req_idx
-
-    def release(self, client, req_idx=None):
-        if req_idx is not None and self.request_ids.get(client) != req_idx:
-            return False
-        self.request_ids.pop(client, None)
-        self.valid_lengths.pop(client, None)
-        self.backing.pop(client, None)
-        self.dirty.discard(client)
-        slot = self.resident.pop(client, None)
-        if slot is not None:
-            self.available.append(slot)
-        return True
-
-    def commit_length(self, client, length):
-        if not 0 < length <= self.device_slots[0].size(-2):
-            raise ValueError("invalid committed SpecEdge KV length")
-        self.valid_lengths[client] = length
-
-    def prefix(self, slot, client):
-        length = self.valid_lengths.get(client)
-        return tuple(shard[slot, ..., :length, :] for shard in self.device_slots)
-
-    def observe(self, direction, client, started, elapsed, nbytes):
-        if self.observe_copy is not None:
-            self.observe_copy(direction, client, self.request_ids.get(client), nbytes, started, elapsed)
+                self.backing.pop(request.client_idx, None)
+                self.dirty.discard(request.client_idx)
+                slot = self.resident.pop(request.client_idx, None)
+                if slot is not None:
+                    self.available.append(slot)
 
     def slot(self, client):
         if client in self.resident:
@@ -74,45 +46,26 @@ class LRUSlots:
             else:
                 victim, slot = self.resident.popitem(last=False)
                 if victim in self.dirty:
-                    source = self.prefix(slot, victim)
-                    nbytes = sum(tensor.numel() * tensor.element_size() for tensor in source)
                     host = self.backing.get(victim)
-                    if host is None or host[0].shape != source[0].shape:
-                        host = tuple(torch.empty(tensor.shape, device="cpu", dtype=tensor.dtype) for tensor in source)
+                    if host is None:
+                        host = torch.empty_like(self.device_slots[slot], device="cpu")
                         self.backing[victim] = host
-                    self.synchronize()
-                    started = perf_counter()
-                    started_epoch = time_ns()
-                    for dest, origin in zip(host, source):
-                        dest.copy_(origin)
-                    self.synchronize()
-                    elapsed = (perf_counter() - started) * 1000
-                    self.observe("d2h", victim, started_epoch, elapsed, nbytes)
-                    stats["io_stall_ms_total"] += elapsed
-                    stats["io_stall_count"] += 1
+                    host.copy_(self.device_slots[slot])
                     self.dirty.remove(victim)
-                    stats["d2h_bytes"] += nbytes
+                    stats["d2h_bytes"] += self.slot_bytes
                 stats["evictions"] += 1
             if not self.writing:
                 self.synchronize()
                 started = perf_counter()
-                started_epoch = time_ns()
-                host = self.backing[client]
-                for dest, origin in zip(self.prefix(slot, client), host):
-                    dest.copy_(origin)
+                self.device_slots[slot].copy_(self.backing[client])
                 self.synchronize()
                 elapsed = (perf_counter() - started) * 1000
-                nbytes = sum(tensor.numel() * tensor.element_size() for tensor in host)
-                self.observe("h2d", client, started_epoch, elapsed, nbytes)
-                stats["restores"] += 1
-                stats["h2d_bytes"] += nbytes
-                stats["io_stall_ms_total"] += elapsed
-                stats["io_stall_count"] += 1
-                stats["exposed_h2d_stall_ms"] += elapsed
+                stats.update(restores=1, h2d_bytes=self.slot_bytes, io_stall_ms_total=elapsed,
+                             io_stall_count=1, exposed_h2d_stall_ms=elapsed)
             self.resident[client] = slot
         if self.writing:
             self.dirty.add(client)
-        return tuple(shard[slot] for shard in self.device_slots)
+        return self.device_slots[slot]
 
 
 class SlotView:
@@ -122,9 +75,7 @@ class SlotView:
 
     def __getitem__(self, key):
         layers, client, *dimensions = key
-        shards = self.slots.slot(int(client))
-        views = tuple(shard[(self.component, layers, *dimensions)] for shard in shards)
-        return views[0] if len(views) == 1 else ShardedSlots(views)
+        return self.slots.slot(int(client))[(self.component, layers, *dimensions)]
 
 
 class BatchResponses:

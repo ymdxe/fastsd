@@ -130,14 +130,14 @@ def make_forward_batch_runner(
     return run_batch
 
 
-def make_forward_job_runner(run_batch: Callable[[list], dict], *,
-                            stop_requested: Optional[Callable[[], bool]] = None):
-    """Run every admitted row in one model batch."""
+def make_forward_job_runner(run_batch: Callable[[list], dict]):
+    """Run every row in the admitted plan in one model forward."""
 
     def run_job(job: Any):
-        if stop_requested is not None and stop_requested():
-            return ExecutionOutcome(job=job, cancelled=True)
-        return ExecutionOutcome(job=job, responses=run_batch(job.batch))
+        responses = run_batch(job.verify_batch + job.prefill_batch)
+        return ExecutionOutcome(job=job,
+            verify_responses={r["proc_id"]: responses[r["proc_id"]] for r in job.verify_batch},
+            prefill_responses={r["proc_id"]: responses[r["proc_id"]] for r in job.prefill_batch})
 
     return run_job
 
@@ -434,7 +434,7 @@ class CacheResidency:
             self._next_epoch += 1
             self.epochs[pid] = self._next_epoch
         return CacheSnapshot.capture(cache, session_epoch=self.epochs[pid],
-                                     content_version=self.versions.get(pid, 0), owner=pid)
+                                     content_version=self.versions.get(pid, 0))
 
     def claim_locked(self, pid, cache, job_id):
         snapshot = self.snapshot_locked(pid, cache)
@@ -974,16 +974,47 @@ class KVPrefetchWorker:
 # ---------------------------------------------------------------------------
 @dataclass
 class ExecutionOutcome:
-    """Result of one complete model batch, keyed by session."""
+    """Raw result of one admitted plan; never mutates scheduler state.
+
+    A plan may be produced in phases (Verify then Prefill).  An intermediate
+    phase is marked ``final=False``; the control owner applies it, delivers
+    the already-available Verify responses, and then acknowledges the stage so
+    the executor can start Prefill.  This preserves the "Verify response is
+    not delayed until Prefill completes" ordering while keeping every
+    scheduler mutation on the control owner.
+    """
 
     job: Any
-    responses: dict = field(default_factory=dict)
-    cancelled: bool = False
+    verify_responses: dict = field(default_factory=dict)
+    prefill_responses: dict = field(default_factory=dict)
+    phase: str = "complete"
+    final: bool = True
     error: Optional[BaseException] = None
 
 
+@dataclass
+class ExecutorResult:
+    """One phase handed back to the control owner, plus its release gate."""
+
+    outcome: ExecutionOutcome
+    final: bool
+    ack: Optional[threading.Event] = None
+
+
 class SinglePlanExecutor:
-    """One background thread with at most one admitted plan in flight."""
+    """One background thread; at most one admitted plan in flight.
+
+    Lifecycle contract:
+
+    * ``stop()`` asks the thread to exit.  A pending phase acknowledgement is
+      abandoned rather than waited on forever, and no subsequent model phase
+      may start after stop is observed.
+    * ``abort()`` is the fatal path (control-side exception).  It is the same
+      signal but named explicitly at call sites to document that a partially
+      applied plan must not continue.
+    * Graceful shutdown is the caller's job: drain/ack the current plan first,
+      then stop.  This class never fabricates an acknowledgement.
+    """
 
     def __init__(
         self,
@@ -1013,7 +1044,7 @@ class SinglePlanExecutor:
         self._stop.set()
 
     def abort(self) -> None:
-        """Stop the executor after a fatal control-side error."""
+        """Fatal stop: do not begin the next phase of a partial plan."""
 
         self._stop.set()
 
@@ -1035,24 +1066,26 @@ class SinglePlanExecutor:
             self._outstanding = 1
         self._jobs.put_nowait(job)
 
-    def poll_result(self) -> Optional[ExecutionOutcome]:
+    def poll_result(self) -> Optional[ExecutorResult]:
         try:
             result = self._results.get_nowait()
         except queue.Empty:
             return None
-        with self._outstanding_lock:
-            self._outstanding = 0
+        if result.final:
+            with self._outstanding_lock:
+                self._outstanding = 0
         return result
 
-    def wait_result(self, timeout: Optional[float] = None) -> Optional[ExecutionOutcome]:
-        """Block for the current batch (used during graceful shutdown)."""
+    def wait_result(self, timeout: Optional[float] = None) -> Optional[ExecutorResult]:
+        """Block for the next phase (used during graceful shutdown)."""
 
         try:
             result = self._results.get(timeout=timeout)
         except queue.Empty:
             return None
-        with self._outstanding_lock:
-            self._outstanding = 0
+        if result.final:
+            with self._outstanding_lock:
+                self._outstanding = 0
         return result
 
     def _run(self) -> None:
@@ -1066,10 +1099,38 @@ class SinglePlanExecutor:
                     # CUDA's current device is thread-local; bind this
                     # executor thread before any model/tensor operation.
                     self._thread_setup()
-                outcome = self._run_job(job)
+                produced = self._run_job(job)
+                if isinstance(produced, ExecutionOutcome):
+                    self._results.put(ExecutorResult(produced, final=True))
+                    continue
+                # Generator jobs produce Verify and Prefill phases.  Wait for
+                # the control owner to apply each non-final phase before
+                # asking the model for the next one.
+                for outcome in produced:
+                    if outcome.error is not None:
+                        self._results.put(ExecutorResult(outcome, final=True))
+                        break
+                    ack = threading.Event()
+                    self._results.put(
+                        ExecutorResult(outcome, final=outcome.final, ack=ack)
+                    )
+                    if not outcome.final:
+                        # Also observe stop so a control-owner failure cannot
+                        # leave this thread blocked on an acknowledgement that
+                        # will never arrive.
+                        while not ack.wait(0.1):
+                            if self._stop.is_set():
+                                return
+                        # A stop that raced the acknowledgement still wins:
+                        # never begin the next model phase after stop/abort.
+                        if self._stop.is_set():
+                            return
+                    if outcome.final:
+                        break
             except BaseException as exc:  # surfaced to the control owner
-                outcome = ExecutionOutcome(job=job, error=exc)
-            self._results.put(outcome)
+                self._results.put(
+                    ExecutorResult(ExecutionOutcome(job=job, error=exc), final=True)
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1087,8 +1148,6 @@ class TargetSchedulerRuntime:
         changes; raise :class:`ShutdownRequested` on the ``None`` sentinel.
     ``build_plan()``
         Build an admission plan from the current stable queue snapshot.
-    ``build_shutdown_plan()``
-        Optional admission policy for draining after ingress has closed.
     ``submit_plan(plan)``
         Atomically reserve the plan and hand it to the executor.
     ``apply_outcome(outcome)``
@@ -1119,13 +1178,11 @@ class TargetSchedulerRuntime:
         terminate_unrunnable: Optional[Callable[[], int]] = None,
         wake_event: Optional[threading.Event] = None,
         maintenance: Optional[Callable[[], None]] = None,
-        build_shutdown_plan: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.executor = executor
         self.queues = queues
         self._poll_ingress = poll_ingress
         self._build_plan = build_plan
-        self._build_shutdown_plan = build_shutdown_plan or build_plan
         self._submit_plan = submit_plan
         self._apply_outcome = apply_outcome
         self._refresh_prefetch = refresh_prefetch
@@ -1144,6 +1201,9 @@ class TargetSchedulerRuntime:
             self._shutdown = True
             self._drain_on_shutdown()
         except BaseException:
+            # Fatal control-side failure: a partially applied plan must not
+            # continue into its next model phase.  The engine joins the
+            # executor in its own finally block.
             self.executor.abort()
             raise
 
@@ -1155,10 +1215,9 @@ class TargetSchedulerRuntime:
                 self._wake_event.clear()
             if self._maintenance is not None:
                 self._maintenance()
-            outcome = self.executor.poll_result()
-            if outcome is not None:
-                self._apply_outcome(outcome)
-                self._refresh_prefetch()
+            stage = self.executor.poll_result()
+            if stage is not None:
+                self._apply_stage(stage)
                 continue
 
             if self.executor.busy():
@@ -1193,37 +1252,54 @@ class TargetSchedulerRuntime:
             else:
                 self._poll_ingress(None)
 
+    def _apply_stage(self, stage: ExecutorResult) -> None:
+        """Apply one phase; only acknowledge it if application succeeded."""
+
+        try:
+            self._apply_outcome(stage.outcome)
+        except BaseException:
+            # Do not release the phase gate: the executor must not start the
+            # next model phase after a control-side failure.
+            self.executor.abort()
+            raise
+        if stage.ack is not None:
+            stage.ack.set()
+        self._refresh_prefetch()
+
     def _drain_on_shutdown(self) -> None:
         """Graceful shutdown: complete or explicitly terminate accepted work.
 
         Ingress is closed once the ``None`` sentinel is observed, but every
         request already accepted into the scheduler queues is still run (or
         terminated with an explicit error when it can never become runnable).
-        The control owner applies each completed batch exactly once.
+        An in-flight Verify response is applied exactly once; a pending
+        Prefill phase is acknowledged so the current plan can finish.
         """
 
         while True:
-            outcome = self.executor.poll_result()
-            if outcome is None and self.executor.busy():
-                # The model call is not interruptible; wait for its result.
-                outcome = self.executor.wait_result(timeout=self.shutdown_timeout)
-                if outcome is None:
+            stage = self.executor.poll_result()
+            if stage is None and self.executor.busy():
+                # The model call is not interruptible; wait for its phase.
+                stage = self.executor.wait_result(timeout=self.shutdown_timeout)
+                if stage is None:
                     self.metrics["shutdown_inflight_timeout"] += 1
                     # A configured timeout means we cannot wait for the
                     # forward; make the remaining accepted work terminal
                     # instead of leaving it queued forever.
                     self._terminate_remaining()
                     return
-            if outcome is not None:
+            if stage is not None:
                 try:
-                    self._apply_outcome(outcome)
+                    self._apply_outcome(stage.outcome)
                 except BaseException:
                     self.executor.abort()
                     raise
+                if stage.ack is not None:
+                    stage.ack.set()
                 continue
 
             try:
-                plan = self._build_shutdown_plan()
+                plan = self._build_plan()
                 if plan is not None and plan.selected_work_ids:
                     self._submit_plan(plan)
                     self.metrics["shutdown_drained_plans"] += 1

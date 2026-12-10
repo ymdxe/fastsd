@@ -1,8 +1,6 @@
 """Buffered observational events for the isolated Config1 diagnostic campaign."""
 import atexit
 import bisect
-import csv
-import itertools
 import json
 import os
 from pathlib import Path
@@ -13,9 +11,6 @@ import time
 class DiagnosticTrace:
     def __init__(self):
         self.enabled = bool(os.environ.get("FASTSD_DIAGNOSTIC_DIR"))
-        self.final_dir = os.environ.get("FASTSD_FINAL_TRACE_DIR")
-        self.active = self.enabled or bool(self.final_dir)
-        self.ticket_ids = itertools.count(1)
         self.path = None
         self.events = queue.Queue(maxsize=200000)
         self.emit_count = self.dropped = self.emit_ns = self.writer_cpu_ns = 0
@@ -28,8 +23,6 @@ class DiagnosticTrace:
         self.origin = None
         self.gpu_pending = []
         self.gpu_limit_drops = 0
-        self.kv_io_traced = False
-        self.kv_io_wait_drops = 0
 
     def _start(self):
         if self.thread is not None:
@@ -37,21 +30,15 @@ class DiagnosticTrace:
         with self.start_lock:
             if self.thread is not None:
                 return
-            root = Path(self.final_dir or os.environ["FASTSD_DIAGNOSTIC_DIR"])
+            root = Path(os.environ["FASTSD_DIAGNOSTIC_DIR"])
             root.mkdir(parents=True, exist_ok=True)
-            self.path = root / ("events-" + str(os.getpid()) + (".csv" if self.final_dir else ".jsonl"))
+            self.path = root / ("events-" + str(os.getpid()) + ".jsonl")
             self.thread = threading.Thread(target=self._writer, name="diagnostic-writer", daemon=True)
             self.thread.start()
             atexit.register(self.close)
 
     def emit(self, kind, **fields):
-        if self.closing or not (self.enabled or (self.final_dir and kind in {
-            "cuda_span", "gpu_clock_origin", "plan_built", "target_batch_done",
-            "target_queue", "kv_consumed", "kv_state", "kv_copy_submit", "trace_closing",
-            "window_forward_done", "window_target_request_done", "window_kv_activity", "kv_rebalance",
-            "window_kv_io_start", "kv_io_host_wait",
-            "prefetch_driven_dispatch",
-        })):
+        if not self.enabled or self.closing:
             return
         start = time.perf_counter_ns()
         self._start()
@@ -63,15 +50,6 @@ class DiagnosticTrace:
         except queue.Full:
             self.dropped += 1
         self.emit_ns += time.perf_counter_ns() - start
-
-    def ticket_fields(self, ticket):
-        identifier = getattr(ticket, "_trace_id", None)
-        if identifier is None:
-            identifier = ticket._trace_id = next(self.ticket_ids)
-        snap = ticket.snapshot
-        return dict(ticket_id=identifier, cache_owner=snap.owner, source_identity=snap.source_identity,
-                    session_epoch=snap.session_epoch, content_version=snap.content_version,
-                    valid_len=snap.valid_len)
 
     def _memory(self, handle):
         try:
@@ -99,10 +77,7 @@ class DiagnosticTrace:
 
     def _writer(self):
         try:
-            with self.path.open("x", encoding="utf-8", newline="", buffering=1024*1024) as handle:
-                if self.final_dir:
-                    writer = csv.writer(handle)
-                    writer.writerow(("run_id", "kind", "mono_ns", "epoch_ns", "pid", "tid", "raw_json"))
+            with self.path.open("x", encoding="utf-8", buffering=1024*1024) as handle:
                 next_sample = 0
                 while True:
                     cpu = time.thread_time_ns()
@@ -113,16 +88,10 @@ class DiagnosticTrace:
                     if event is False:
                         break
                     if event is not None:
-                        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-                        if self.final_dir:
-                            writer.writerow((os.environ.get("FASTSD_FINAL_RUN_ID"), event["kind"],
-                                             event["mono_ns"], event["epoch_ns"], event["pid"], event["tid"], payload))
-                        else:
-                            handle.write(payload + "\n")
+                        handle.write(json.dumps(event, ensure_ascii=False, separators=(",",":"))+"\n")
                         self.written += 1
                     if time.monotonic() >= next_sample:
-                        if not self.final_dir:
-                            self._memory(handle)
+                        self._memory(handle)
                         handle.flush()
                         next_sample = time.monotonic() + 1
                     self.writer_cpu_ns += time.thread_time_ns() - cpu
@@ -131,7 +100,7 @@ class DiagnosticTrace:
             self.writer_error = repr(exc)
 
     def gpu_init(self, torch, device):
-        if not self.active or self.origin is not None or str(device) == "cpu":
+        if not self.enabled or self.origin is not None or str(device) == "cpu":
             return
         from src.runtime import accelerator_runtime
 
@@ -141,34 +110,21 @@ class DiagnosticTrace:
         origin = runtime.Event(enable_timing=True)
         origin.record(runtime.current_stream(device))
         origin.synchronize()
-        origin_epoch_ns = time.time_ns()
         self.origin = origin
-        self.emit("gpu_clock_origin", device=str(device), scope="one accelerator device",
-                  origin_epoch_ns=origin_epoch_ns)
-
-    def start_kv_io_trace(self):
-        self.kv_io_traced = bool(self.final_dir)
-        if self.kv_io_traced:
-            self.emit("window_kv_io_start")
-
-    def kv_io_host_wait(self, start_epoch_ns, direction, stage):
-        self.emit("kv_io_host_wait", start_epoch_ns=start_epoch_ns, end_epoch_ns=time.time_ns(),
-                  direction=direction, stage=stage)
+        self.emit("gpu_clock_origin", device=str(device), scope="one accelerator device")
 
     def gpu_span(self, kind, start, end, **fields):
-        if not self.active or self.origin is None:
-            self.kv_io_wait_drops += int(kind == "kv_io_wait")
+        if not self.enabled or self.origin is None:
             return
         with self.gpu_lock:
             if len(self.gpu_pending) >= 100000:
                 self.gpu_limit_drops += 1
-                self.kv_io_wait_drops += int(kind == "kv_io_wait")
                 return
             self.gpu_pending.append((kind, start, end, fields))
         self.gpu_collect()
 
     def gpu_collect(self):
-        if not self.active or self.origin is None:
+        if not self.enabled or self.origin is None:
             return
         with self.gpu_lock:
             remaining = []
@@ -198,8 +154,6 @@ class DiagnosticTrace:
                    "writer_errors":self.writer_errors,"writer_error":getattr(self,"writer_error",None),
                    "writer_alive_at_close":self.thread.is_alive(),
                    "unresolved_cuda_spans":len(self.gpu_pending),"cuda_limit_drops":self.gpu_limit_drops,
-                   "kv_io_wait_drops":self.kv_io_wait_drops,
-                   "unresolved_kv_io_waits":sum(kind == "kv_io_wait" for kind, *_ in self.gpu_pending),
                    "scope":"Observer overhead is recorded, not subtracted from experiment latency."}
         self.path.with_name("trace-summary-"+str(os.getpid())+".json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
 

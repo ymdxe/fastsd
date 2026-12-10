@@ -92,11 +92,15 @@ def check_npu_kv_transport(device):
             compute_stream.wait_event(done)
             restored.record_stream(compute_stream)
             value = restored.sum().item()
-        if value != 16 or not done.query() or start.elapsed_time(done) < 0:
-            raise RuntimeError("NPU KV transfer probe failed value, fence or timing check")
     finally:
         compute_stream.synchronize()
         copy_stream.synchronize()
+    # The cross-stream consumer above checks data ordering. Sample the host-side
+    # event state only after its existing stream fences, not after item() alone.
+    complete = done.query()
+    elapsed_ms = start.elapsed_time(done)
+    if value != 16 or not complete or elapsed_ms < 0:
+        raise RuntimeError(f"NPU KV transfer probe failed: value={value}, complete={complete}, elapsed_ms={elapsed_ms}")
 
 
 def resolve_dtype(dtype: str | torch.dtype | None, device: Any) -> torch.dtype:

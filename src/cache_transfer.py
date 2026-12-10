@@ -9,9 +9,7 @@ from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta 
 import weakref
 import torch
 from .runtime import accelerator_runtime, is_accelerator, is_pinned_for, pinned_buffer_like
-from .cache_views import dynamic_cache_from_views, transfer_views
-from .paged_kv import PageCapacityError, PagedHostCache, PagedKVCache
-from .cache_devices import kv_copy_group, kv_copy_stream, kv_layer_device, record_cache_consumer
+from .cache_views import dynamic_cache_from_views
 from .cache_protocol import CacheSnapshot, CacheLease, KVTransferTicket
 
 
@@ -381,13 +379,12 @@ class CacheTransferManager:
         self._events = []
         self._cache_owners = {}
         self.calibration_context = None
-        self.timeline = [] if record_timeline or DIAG.active else None
+        self.timeline = [] if record_timeline or DIAG.enabled else None
         # Streams are created on first use so a BYPASS run allocates nothing.
         self._h2d_stream = None
         self._prefetch_stream = None
         self._d2h_stream = None
-        self._tp_copy_streams = {"h2d": {}, "d2h": {}}
-        if DIAG.active and self.enabled: DIAG.gpu_init(torch, self.device)
+        if DIAG.enabled and self.enabled: DIAG.gpu_init(torch, self.device)
         if self.enabled and warmup_pool:
             self.warmup_prefetch_pool()
 
@@ -494,10 +491,7 @@ class CacheTransferManager:
 
     @staticmethod
     def _storage_ranges(cache):
-        # Paged caches are owned by their block pool, never by the slab arena.
         ranges = []
-        if isinstance(cache, (PagedKVCache, PagedHostCache)):
-            return ranges
         for layer in cache.to_legacy_cache():
             for tensor in layer:
                 if tensor.numel():
@@ -534,15 +528,11 @@ class CacheTransferManager:
 
     @staticmethod
     def mark_computed(cache, *, producer_stream):
-        if isinstance(cache, PagedKVCache):
-            device = cache.pool.devices[0]
-        else:
-            legacy = transfer_views(cache)
-            device = legacy[0][0].device if legacy else torch.device("cpu")
-        if is_accelerator(device):
+        legacy = cache.to_legacy_cache()
+        if legacy and is_accelerator(legacy[0][0].device):
             if producer_stream is None:
                 raise ValueError("CUDA KV requires its actual producer stream")
-            event = accelerator_runtime(device).Event()
+            event = accelerator_runtime(legacy[0][0].device).Event()
             event.record(producer_stream)
             cache._fastsd_ready_event = event
             return event
@@ -557,7 +547,9 @@ class CacheTransferManager:
             if compute_stream is None:
                 raise ValueError("consumer must specify compute_stream")
             compute_stream.wait_event(event)
-            record_cache_consumer(cache, accelerator_runtime(device), compute_stream, ready=event)
+            for layer in cache.to_legacy_cache():
+                for tensor in layer:
+                    tensor.record_stream(compute_stream)
         else:
             event.synchronize()
 
@@ -645,7 +637,6 @@ class CacheTransferManager:
         if purpose == "prefetch":
             with self._speculation_slot(preparing=True) as allowed:
                 return self._prepare(snapshot, self.device, purpose) if allowed else None
-        io_started = time.time_ns() if DIAG.kv_io_traced else None
         with self.gate:
             self.demand_submitting += 1
         try:
@@ -656,11 +647,8 @@ class CacheTransferManager:
         finally:
             with self.gate:
                 self.demand_submitting -= 1
-            if io_started is not None:
-                DIAG.kv_io_host_wait(io_started, "h2d", "submit")
 
     def submit_d2h(self, snapshot, *, purpose="offload"):
-        io_started = time.time_ns() if DIAG.kv_io_traced else None
         if not isinstance(snapshot, CacheSnapshot):
             snapshot = CacheSnapshot.capture(snapshot)
         with self.gate:
@@ -672,34 +660,9 @@ class CacheTransferManager:
         finally:
             with self.gate:
                 self.offload_submitting -= 1
-            if io_started is not None:
-                DIAG.kv_io_host_wait(io_started, "d2h", "submit")
-
-    def drain_paged_offloads(self, pool):
-        return self.drain_offloads(pool=pool)
-
-    def drain_offloads(self, *, pool=None):
-        """Wait for D2H fences before reusing their source storage."""
-        with self.lock:
-            events = [ticket.copy_done for ticket in self.pending
-                      if ticket.direction == "d2h" and ticket.copy_done is not None
-                      and (pool is None or getattr(ticket.source_lease, "pool", None) is pool)]
-        for event in events:
-            event.synchronize()
-        if events:
-            self.poll_completed()
-        return bool(events)
-
-    def pending_d2h_bytes(self):
-        """GPU source bytes retained while an offload is in flight."""
-        with self.lock:
-            tickets = list(self.pending)
-        return sum(ticket.bytes_reserved for ticket in tickets
-                   if ticket.direction == "d2h" and not ticket.ready())
 
     def _prepare(self, snapshot, device, purpose):
-        cache = snapshot.cache
-        legacy = transfer_views(cache)
+        cache, legacy = snapshot.cache, snapshot.cache.to_legacy_cache()
         size = sum(t.numel() * t.element_size() for layer in legacy for t in layer)
         ticket = KVTransferTicket(snapshot, purpose, source_lease=cache,
                                   bytes_reserved=size,
@@ -721,9 +684,6 @@ class CacheTransferManager:
             ticket.bytes_reserved = 0
             return ticket
         speculative = purpose == "prefetch"
-        devices = getattr(cache, "_fastsd_devices", ())
-        if speculative and devices:
-            raise ValueError("Sharded NPU KV requires H1 prefetch instead of the single-device arena")
         sources = [source for layer in legacy for source in layer]
         if speculative and any(not is_pinned_for(source, self.device) for source in sources):
             # A check for GPU idleness cannot serialize a subsequent CPU copy
@@ -731,44 +691,19 @@ class CacheTransferManager:
             # offloaded production KV is already pinned for asynchronous H2D.
             self.metrics["prefetch_deferred_cpu_staging"] += 1
             return None
-        paged_restore = device.type != "cpu" and isinstance(cache, PagedHostCache)
-        if speculative and paged_restore:
-            raise ValueError("Paged KV speculative transfers require H1")
         if speculative and not self._reserve_speculation(size):
             return None
-
-        def wrap_copies(copies):
-            if isinstance(cache, PagedKVCache):
-                return cache.host_copy(copies)
-            return dynamic_cache_from_views(copies, devices=devices)
-
         pinned = []
         storage_lease = None
         try:
             with self.lock:
                 for source_storage in ticket._source_storage_leases:
                     source_storage.owners.add(("dma-source", id(ticket)))
-            paged_targets = None
-            if paged_restore:
-                try:
-                    ticket.destination_cache = cache.pool.create(snapshot.valid_len)
-                except PageCapacityError:
-                    # An evicted sequence owns its source pages until its DMA
-                    # completes. Wait only on actual pressure in the page pool.
-                    self.drain_paged_offloads(cache.pool)
-                    ticket.destination_cache = cache.pool.create(snapshot.valid_len)
-                paged_targets = transfer_views(ticket.destination_cache)
             if not self.enabled:
                 if ticket.producer_ready is not None:
                     ticket.producer_ready.synchronize()
-                if paged_targets is not None:
-                    for sources, targets in zip(legacy, paged_targets, strict=True):
-                        for source, target in zip(sources, targets, strict=True):
-                            target.copy_(source)
-                else:
-                    copied = [tuple(t.to(kv_layer_device(cache, index, device)) for t in pair)
-                              for index, pair in enumerate(legacy)]
-                    ticket.destination_cache = wrap_copies(copied)
+                copied = [(k.to(device), v.to(device)) for k, v in legacy]
+                ticket.destination_cache = dynamic_cache_from_views(copied)
                 ticket.copy_state = "ready"
             else:
                 if is_accelerator(legacy[0][0].device) and ticket.producer_ready is None:
@@ -787,10 +722,9 @@ class CacheTransferManager:
                     ticket._pooled_events = []
                 copied = []
                 tensor_index = 0
-                for layer_index, layer in enumerate(legacy):
-                    layer_device = kv_layer_device(cache, layer_index, device)
+                for layer in legacy:
                     pair = []
-                    for component, source in enumerate(layer):
+                    for source in layer:
                         if device.type == "cpu":
                             target = self.pool.acquire(source)
                             pinned.append(target)
@@ -804,15 +738,9 @@ class CacheTransferManager:
                                 staged.copy_(source)
                                 pinned.append(staged)
                                 source = staged
-                            if paged_targets is not None:
-                                target = paged_targets[layer_index][component]
-                            elif not speculative:
-                                stream = self.h2d_stream
-                                if devices:
-                                    stream = kv_copy_stream(self.runtime, stream,
-                                                            self._tp_copy_streams["h2d"], layer_device)
-                                with self.runtime.stream(stream):
-                                    target = torch.empty_like(source, device=layer_device)
+                            if not speculative:
+                                with self.runtime.stream(self.h2d_stream):
+                                    target = torch.empty_like(source, device=device)
                         pair.append(target)
                         tensor_index += 1
                         # Valid views only, never unused preallocated capacity.
@@ -832,8 +760,7 @@ class CacheTransferManager:
                                           dst.narrow(dim, half, dst.shape[dim] - half)))
                             views.append((src.narrow(dim, 0, half), dst.narrow(dim, 0, half)))
                     copied.append(tuple(pair))
-                if paged_targets is None:
-                    ticket.destination_cache = wrap_copies(copied)
+                ticket.destination_cache = dynamic_cache_from_views(copied)
             ticket.destination_cache._fastsd_valid_length = snapshot.valid_len
             if pinned:
                 lease = _Lease(pinned)
@@ -886,8 +813,8 @@ class CacheTransferManager:
                 # final copy events remain ticket-owned through consumption.
                 previous_events = getattr(ticket, "_pooled_events", [])
                 if (ticket.copy_done is None and ticket.last_copy is not None
-                        and ticket.last_copy.query() and (self.timeline is None or DIAG.active)):
-                    if DIAG.active:
+                        and ticket.last_copy.query() and (self.timeline is None or DIAG.enabled)):
+                    if DIAG.enabled:
                         DIAG.gpu_collect()
                     lease = ticket._storage_lease
                     lease.events[:] = [old for old in lease.events if not old.query()]
@@ -926,39 +853,32 @@ class CacheTransferManager:
                         total += size
                         limit += 1
                 ticket.last_chunk_bytes = 0
-                copy_sizes = [] if DIAG.final_dir else None
-                with kv_copy_group(self.runtime, stream, self._tp_copy_streams[ticket.direction],
-                                   dependency=trace_start or dependency,
-                                   sharded=bool(getattr(ticket.source_lease, "_fastsd_devices", ()))) as copy:
-                    for index in range(ticket.next_chunk, limit):
-                        source, target = ticket.chunks[index]
-                        copy(source, target)
-                        size = source.numel() * source.element_size()
-                        if copy_sizes is not None:
-                            copy_sizes.append(size)
-                        ticket.submitted_bytes += size
-                        ticket.last_chunk_bytes += size
-                        self.metrics[ticket.direction + "_bytes"] += size
-                        if ticket.purpose == "prefetch":
-                            key = str(ticket.transfer_horizon)
-                            counts = self.metrics["prefetch_bytes_by_horizon"]
-                            counts[key] = counts.get(key, 0) + size
-                        if ticket.purpose == "prefetch" and ticket.claimed_by is None:
-                            self.metrics["speculative_submitted_bytes"] += size
-                            counts = self.metrics["speculative_bytes_by_horizon"]
-                            counts[key] = counts.get(key, 0) + size
+                for index in range(ticket.next_chunk, limit):
+                    source, target = ticket.chunks[index]
+                    target.copy_(source, non_blocking=True)
+                    if is_accelerator(source.device):
+                        source.record_stream(stream)
+                    if is_accelerator(target.device):
+                        target.record_stream(stream)
+                    size = source.numel() * source.element_size()
+                    ticket.submitted_bytes += size
+                    ticket.last_chunk_bytes += size
+                    self.metrics[ticket.direction + "_bytes"] += size
+                    if ticket.purpose == "prefetch":
+                        key = str(ticket.transfer_horizon)
+                        counts = self.metrics["prefetch_bytes_by_horizon"]
+                        counts[key] = counts.get(key, 0) + size
+                    if ticket.purpose == "prefetch" and ticket.claimed_by is None:
+                        self.metrics["speculative_submitted_bytes"] += size
+                        counts = self.metrics["speculative_bytes_by_horizon"]
+                        counts[key] = counts.get(key, 0) + size
                 ticket.next_chunk = limit
                 if event is None:
                     event = self.runtime.Event(enable_timing=self.timeline is not None)
                 event.record(stream)
                 if self.timeline is not None:
-                    if DIAG.active:
-                        fields = dict(direction=ticket.direction, purpose=ticket.purpose,
-                                      bytes=ticket.last_chunk_bytes, **DIAG.ticket_fields(ticket))
-                        if DIAG.final_dir:
-                            DIAG.emit("kv_copy_submit", chunk_end=limit, copy_sizes_bytes=copy_sizes,
-                                      destination_identity=id(ticket.destination_cache), **fields)
-                        DIAG.gpu_span("kv_copy", trace_start, event, chunk_end=limit, **fields)
+                    if DIAG.enabled:
+                        DIAG.gpu_span("kv_copy", trace_start, event, direction=ticket.direction, purpose=ticket.purpose if ticket.claimed_by is None else "demand", ticket_id=id(ticket), bytes=ticket.last_chunk_bytes, source_identity=ticket.source_identity, session_epoch=ticket.session_epoch, valid_len=ticket.valid_len)
                     else:
                         self.timeline.append((trace_start, event, ticket.direction,
                             ticket.purpose if ticket.claimed_by is None else "demand"))
@@ -1010,7 +930,6 @@ class CacheTransferManager:
                     self.controller.consume(ticket.submitted_bytes - before)
 
     def bind_to_consumer(self, ticket, *, compute_stream):
-        io_started = time.time_ns() if DIAG.kv_io_traced and ticket.bytes_reserved else None
         started = ticket.demand_started_at or time.perf_counter()
         prefetch = ticket.purpose == "prefetch"
         needs_host_submission = not prefetch or ticket.copy_done is None
@@ -1032,24 +951,19 @@ class CacheTransferManager:
             if ticket.bytes_reserved and needs_host_submission:
                 lease.host_setup_ms = (time.perf_counter() - started) * 1000.0
             if copy_pending:
-                trace_wait = DIAG.kv_io_traced and not ticket.copy_done.query()
                 lease.wait_start = self.runtime.Event(enable_timing=True)
                 lease.wait_end = self.runtime.Event(enable_timing=True)
                 lease.wait_start.record(compute_stream)
                 compute_stream.wait_event(ticket.copy_done)
                 lease.wait_end.record(compute_stream)
-                if trace_wait:
-                    DIAG.gpu_span("kv_io_wait", lease.wait_start, lease.wait_end,
-                                  direction=ticket.direction, stage="consume", **DIAG.ticket_fields(ticket))
-            record_cache_consumer(lease.cache, self.runtime, compute_stream,
-                                  ready=ticket.copy_done if copy_pending else None)
+            for layer in lease.cache.to_legacy_cache():
+                for tensor in layer:
+                    tensor.record_stream(compute_stream)
         else:
             if copy_pending:
                 ticket.copy_done.synchronize()
             if ticket.bytes_reserved and (needs_host_submission or copy_pending):
                 lease.host_setup_ms = (time.perf_counter() - started) * 1000.0
-        if io_started is not None and (needs_host_submission or copy_pending):
-            DIAG.kv_io_host_wait(io_started, ticket.direction, "bind")
         return lease
 
     def release_consumer(self, lease, *, compute_stream):
@@ -1096,21 +1010,9 @@ class CacheTransferManager:
                 self._advance(ticket, all_chunks=True)
             if ticket.last_copy is not None:
                 if producer_stream is not None:
-                    trace_wait = DIAG.kv_io_traced and not ticket.last_copy.query()
-                    if trace_wait:
-                        start = self.runtime.Event(enable_timing=True)
-                        end = self.runtime.Event(enable_timing=True)
-                        start.record(producer_stream)
                     producer_stream.wait_event(ticket.last_copy)
-                    if trace_wait:
-                        end.record(producer_stream)
-                        DIAG.gpu_span("kv_io_wait", start, end, direction=ticket.direction,
-                                      stage="protect_write", **DIAG.ticket_fields(ticket))
                 else:
-                    io_started = time.time_ns() if DIAG.kv_io_traced and not ticket.last_copy.query() else None
                     ticket.last_copy.synchronize()
-                    if io_started is not None:
-                        DIAG.kv_io_host_wait(io_started, ticket.direction, "protect_write")
 
     def retire(self, ticket):
         with ticket.lock:
@@ -1214,10 +1116,10 @@ class CacheTransferManager:
                     ticket.chunks.clear()
                     ticket.source_lease = None
                     # Timeline consumers retain their event values until export.
-                    if DIAG.active:
+                    if DIAG.enabled:
                         DIAG.gpu_collect()
                     with self.lock:
-                        if self.timeline is None or DIAG.active:
+                        if self.timeline is None or DIAG.enabled:
                             events = list(getattr(ticket, "_pooled_events", ()))
                             storage = getattr(ticket, "_storage_lease", None)
                             if storage is not None:

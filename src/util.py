@@ -140,7 +140,7 @@ def model_zoo(args):
         except (OSError, ValueError, TypeError):
             pass
 
-def parse_arguments(*, target_tokenizer_only=False):
+def parse_arguments():
     """Specified arguments for running scripts."""
     parser = argparse.ArgumentParser(description='args for this file')
 
@@ -191,7 +191,7 @@ def parse_arguments(*, target_tokenizer_only=False):
         '--verify_method',
         type=str,
         default='rejection',
-        choices=['greedy', 'rejection'],
+        choices=['greedy', 'rejection', 'target_match'],
         help='speculative verification rule; rejection preserves target sampling distribution',
     )
     parser.add_argument(
@@ -338,22 +338,14 @@ def parse_arguments(*, target_tokenizer_only=False):
         "--server_sched_mode",
         type=str,
         default="fastsd",
-        choices=["fastsd", "prefetch_driven", "standard_sd", "pipeline", "vanilla", "specedge"],
-        help="cloud scheduler: FastSD, prefetch-driven FastSD, standard SD, singleton FCFS, or SpecEdge",
+        choices=["fastsd", "pipeline", "vanilla", "specedge"],
+        help="cloud scheduler: fastsd planner, pipeline/vanilla singleton FCFS, or specedge dynamic FIFO",
     )
-    parser.add_argument("--specedge_max_context", type=int,
-                        help="enable single-chain SpecEdge drafting on the standard SD runtime with this context limit")
     parser.add_argument(
         "--target_attention_backend",
         default="sdpa_per_sequence",
         choices=BACKENDS,
         help="target attention kernel (packed: flash-attn 2.8.3 on CUDA or torch_npu fused attention on Ascend)",
-    )
-    parser.add_argument(
-        "--target_compile",
-        default="eager",
-        choices=["eager", "torchair", "inductor"],
-        help="compile the varlen decoder MLP with TorchAir (Ascend) or Inductor (CUDA)",
     )
     parser.add_argument(
         "--kv_batch_mode",
@@ -427,7 +419,7 @@ def parse_arguments(*, target_tokenizer_only=False):
         default=8,
         help="max token comparison steps to print per verify request",
     )
-    parser.add_argument("--session_idle_timeout", type=float, default=0.0,
+    parser.add_argument("--session_idle_timeout", type=float, default=300.0,
                         help="release inactive sessions after this many seconds; 0 disables expiry")
     parser.add_argument("--ahead_max_tokens", type=int, default=4,
                         help="independent proactive token cap, including the bridge token")
@@ -441,13 +433,8 @@ def parse_arguments(*, target_tokenizer_only=False):
     parser.add_argument("--scheduler_policy", choices=("legacy", "fifo", "rr", "fcfs", "progress"), default="legacy",
                         help="legacy: full WRR/softfill; fifo: joint queue/scheduling ablation; "
                              "rr: equal six-queue RR without WRR/softfill; fcfs/progress: diagnostic policies")
-    parser.add_argument("--batch_planner", choices=("standard_sd_fifo",),
-                        help="use Standard SD's FIFO batch admission for FastSD execution and lookahead")
-    parser.add_argument("--scheduler_max_wait_s", type=float, default=1.0)
-    parser.add_argument("--freeze_prefetch_batch", action="store_true",
-                        help="admit the FastSD lookahead batch without re-ranking after prediction")
-    parser.add_argument("--prefetch_session_lookahead", action="store_true",
-                        help="extend H1 KV lookahead with likely sessions and admit from the live queue")
+    parser.add_argument("--scheduler_max_wait_s", type=float,
+                        help="wait threshold in seconds: progress urgency (default 1), or opt-in oldest Verify first slot for legacy WRR")
     parser.add_argument("--kv_transfer_gbps", type=float, default=10.0,
                         help="initial exposed-transfer cost estimate; calibrate for the host")
     parser.add_argument("--kv_prefetch", action=argparse.BooleanOptionalAction, default=True)
@@ -464,17 +451,21 @@ def parse_arguments(*, target_tokenizer_only=False):
                              "cache on the GPU and never runs offload/prefetch machinery")
     parser.add_argument(
         "--kv_residency_activation",
-        choices=("eager", "bypass"),
-        default=os.environ.get("KV_RESIDENCY_ACTIVATION", "eager").strip().lower(),
-        help="track KV immediately when a positive budget is configured, or bypass residency",
+        choices=("lazy", "eager", "bypass"),
+        default=os.environ.get("KV_RESIDENCY_ACTIVATION", "lazy").strip().lower(),
+        help="KV residency startup policy; lazy checks free memory at each plan boundary, "
+             "eager preserves the historical first-plan activation, bypass never activates",
     )
-    parser.add_argument("--kv_residency_reclaim_policy", choices=("budget",), default="budget",
-                        help="reclaim just enough space for the upcoming KV")
+    parser.add_argument("--kv_residency_high_ratio", type=float, default=0.90,
+                        help="offload when KV used/budget reaches this ratio, "
+                             "or free CUDA memory falls below 256 MiB")
+    parser.add_argument("--kv_residency_low_ratio", type=float, default=0.75,
+                        help="stop evicting once used/budget falls below this ratio")
     parser.add_argument(
         "--kv_residency_victim_policy",
         choices=("lru", "cost_minus_idle_descending"),
         default=os.environ.get("KV_RESIDENCY_VICTIM_POLICY", "cost_minus_idle_descending"),
-        help="GPU KV eviction policy: lru for AR, standard SD and SpecEdge, cost_minus_idle_descending for FastSD",
+        help="GPU KV eviction policy: lru for vanilla SD, cost_minus_idle_descending for FastSD",
     )
     parser.add_argument("--measure_forward_gpu", action=argparse.BooleanOptionalAction, default=False,
                         help="record forward GPU events; requires a stream synchronize per batch")
@@ -502,8 +493,6 @@ def parse_arguments(*, target_tokenizer_only=False):
     args = parser.parse_args()
     if args.gamma is None:
         args.gamma = 4 if args.server_sched_mode == "specedge" else 6
-    if args.gamma < 1:
-        parser.error("--gamma must be positive")
     if args.kv_prefetch_implementation not in {"h1", "legacy"}:
         parser.error("--kv_prefetch_implementation must be h1 or legacy")
     if args.arrival_distribution == "poisson" and args.arrival_rate <= 0:
@@ -522,13 +511,14 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("--min_prefill_chunk_tokens must be positive")
     if args.prefill_chunk_quantum <= 0:
         parser.error("--prefill_chunk_quantum must be positive")
-    if args.server_sched_mode in {"standard_sd", "prefetch_driven"} and args.token_budget < 2:
-        parser.error(f"{args.server_sched_mode} requires --token_budget >= 2 for a bridge and a draft token")
-    if args.server_sched_mode not in {"specedge", "standard_sd", "prefetch_driven"} and args.min_prefill_chunk_tokens > args.token_budget:
+    if args.server_sched_mode != "specedge" and args.min_prefill_chunk_tokens > args.token_budget:
         parser.error("--min_prefill_chunk_tokens must not exceed --token_budget")
     if args.session_idle_timeout < 0 or args.ahead_max_tokens < 0:
         parser.error("session timeout and ahead limit must be non-negative")
-    for name in ("session_idle_timeout", "kv_headroom_mb", "scheduler_max_wait_s", "kv_transfer_gbps", "kv_overlap_max_slowdown"):
+    if args.scheduler_max_wait_s is not None and (not math.isfinite(args.scheduler_max_wait_s)
+                                                  or args.scheduler_max_wait_s <= 0):
+        parser.error("--scheduler_max_wait_s must be finite and positive")
+    for name in ("session_idle_timeout", "kv_headroom_mb", "kv_transfer_gbps", "kv_overlap_max_slowdown"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
             parser.error(f"--{name} must be finite and non-negative")
@@ -539,12 +529,12 @@ def parse_arguments(*, target_tokenizer_only=False):
             args.kv_prefetch_rate_mb_s, args.kv_prefetch_idle_rate_mb_s))
             or args.kv_prefetch_event_pool_size < 2):
         parser.error("prefetch rates must be finite and non-negative; event pool must contain at least two events")
-    if args.pinned_pool_mb < 0 or args.kv_transfer_gbps == 0 or args.scheduler_max_wait_s == 0:
-        parser.error("pinned pool must be non-negative; transfer bandwidth and maximum wait must be positive")
+    if args.pinned_pool_mb < 0 or args.kv_transfer_gbps == 0:
+        parser.error("pinned pool must be non-negative; transfer bandwidth must be positive")
     if args.kv_residency_budget_mb < 0:
         parser.error("residency budget must be non-negative")
-    if args.kv_residency_activation not in {"eager", "bypass"}:
-        parser.error("--kv_residency_activation / KV_RESIDENCY_ACTIVATION must be eager or bypass")
+    if args.kv_residency_activation not in {"lazy", "eager", "bypass"}:
+        parser.error("--kv_residency_activation / KV_RESIDENCY_ACTIVATION must be lazy, eager, or bypass")
     if args.target_tp_size < 1:
         parser.error("--target_tp_size must be positive")
     tp_gpus = [part.strip() for part in str(args.target_tp_gpus).split(',') if part.strip()]
@@ -552,6 +542,8 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("TARGET_TP_GPUS must name exactly one GPU when TARGET_TP_SIZE=1")
     if args.target_tp_size > 1 and len(tp_gpus) != args.target_tp_size:
         parser.error("TARGET_TP_GPUS count must equal TARGET_TP_SIZE; TP is explicit")
+    if not (0.0 <= args.kv_residency_low_ratio < args.kv_residency_high_ratio <= 1.0):
+        parser.error("--kv_residency_low_ratio must be < --kv_residency_high_ratio, both within [0, 1]")
     if not (0.0 <= args.kv_prefetch_online_fraction <= 1.0):
         parser.error("--kv_prefetch_online_fraction must be within [0, 1]")
     if args.pipeline_gamma_min < 1:
@@ -563,42 +555,28 @@ def parse_arguments(*, target_tokenizer_only=False):
     if args.timing_max_clock_uncertainty_ms < 0:
         parser.error("--timing_max_clock_uncertainty_ms must be non-negative")
     if args.server_sched_mode == "specedge":
+        if args.verify_method != "target_match":
+            parser.error("SpecEdge requires --verify_method target_match")
+        if not 1 <= args.gamma < args.token_budget:
+            parser.error("SpecEdge token budget must fit gamma plus one bridge token")
+        if args.kv_batch_mode != "varlen":
+            parser.error("SpecEdge Validate uses the varlen target backend")
         if args.kv_residency_budget_mb and args.kv_residency_activation == "bypass":
-            parser.error("SpecEdge positive KV budget requires eager activation")
+            parser.error("SpecEdge positive KV budget requires lazy or eager activation")
         args.pipeline_gamma_adapt = False
         args.kv_residency_victim_policy = "lru"
-    if args.server_sched_mode == "standard_sd":
-        args.pipeline_gamma_adapt = False
-        args.kv_residency_victim_policy = "lru"
-    if args.specedge_max_context is not None:
-        if args.server_sched_mode != "standard_sd":
-            parser.error("--specedge_max_context requires the standard SD runtime")
-        if args.specedge_max_context < args.max_tokens + args.gamma + 2:
-            parser.error("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
-    if args.freeze_prefetch_batch and (args.server_sched_mode != "fastsd" or not args.kv_prefetch):
-        parser.error("--freeze_prefetch_batch requires the FastSD scheduler with prefetch enabled")
-    if args.prefetch_session_lookahead and (args.server_sched_mode != "fastsd" or not args.kv_prefetch
-                                          or args.freeze_prefetch_batch or args.batch_planner):
-        parser.error("--prefetch_session_lookahead requires live Robin admission with KV prefetch enabled")
-    if args.batch_planner and (args.server_sched_mode != "fastsd" or args.freeze_prefetch_batch):
-        parser.error("--batch_planner standard_sd_fifo requires FastSD without frozen batches")
-    if args.server_sched_mode == "prefetch_driven":
-        if (not args.kv_prefetch or args.kv_prefetch_mb <= 0 or not args.async_kv_transfer
-                or args.kv_prefetch_implementation != "h1" or args.kv_prefetch_mode != "overlap"
-                or args.kv_residency_budget_mb <= 0 or args.kv_residency_activation == "bypass"):
-            parser.error("prefetch_driven requires async H1 prefetch in overlap mode and positive KV budgets")
-        args.kv_residency_activation = "eager"
-    fastsd_protocol = args.server_sched_mode in {"fastsd", "prefetch_driven"}
+    elif args.verify_method == "target_match":
+        parser.error("target_match is specific to --server_sched_mode specedge")
     if args.enable_latency_priority is None:
-        args.enable_latency_priority = fastsd_protocol
-    if args.enable_latency_priority and not fastsd_protocol:
+        args.enable_latency_priority = args.server_sched_mode == "fastsd"
+    if args.enable_latency_priority and args.server_sched_mode != "fastsd":
         parser.error("--enable_latency_priority is FastSD-only")
     if args.profile != "custom":
         # Baseline profiles must not be mixed with FastSD scheduler.
-        if fastsd_protocol:
+        if args.server_sched_mode == "fastsd":
             raise ValueError(
                 f"profile='{args.profile}' is a baseline setting and cannot be used with "
-                f"server_sched_mode='{args.server_sched_mode}'. Use --profile custom for FastSD runs."
+                "server_sched_mode='fastsd'. Use --profile custom for FastSD runs."
             )
         if args.profile == "vanilla":
             args.enable_proactive_draft = False
@@ -616,8 +594,7 @@ def parse_arguments(*, target_tokenizer_only=False):
     os.makedirs(args.exp_name, exist_ok=True)
     model_zoo(args)
     model_hint = os.path.basename(os.path.normpath(str(args.target_model))).lower()
-    if not target_tokenizer_only and args.target_tp_size == 1 and any(
-            token in model_hint for token in ('32b', '32-b')):
+    if args.target_tp_size == 1 and any(token in model_hint for token in ('32b', '32-b')):
         parser.error(
             'Qwen3-32B requires explicit TARGET_TP_SIZE=2; refusing a TP=1 launch'
         )

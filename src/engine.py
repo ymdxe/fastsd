@@ -1,5 +1,4 @@
 import os
-import sys
 import json
 from dataclasses import dataclass, field
 from contextlib import nullcontext
@@ -17,9 +16,9 @@ from abc import ABC, abstractmethod
 from accelerate import Accelerator
 from .kvcache import KVCacheModel
 from .kvcache_batching import KVCacheModel_batching
-from .kvcache_varlen import varlen_generate, supports_varlen_model, require_full_attention
+from .kvcache_varlen import attention_head_counts, varlen_generate, supports_varlen_model, require_full_attention
 from .kvcache4RC import KVCacheModel as KVCache2Model
-from .cache_offload_policy import should_offload_target_cache, target_cache_offload_disabled
+from .cache_offload_policy import should_offload_target_cache
 from .cache_residency import (
     CPU_RESIDENT,
     EVICTION_PENDING,
@@ -27,14 +26,14 @@ from .cache_residency import (
     PREFETCH_PENDING,
     RESTORE_PENDING,
     ResidencyManager,
+    resident_kv_bytes,
 )
 from .specedge_scheduler import WorkerInbox, run_dynamic_fifo
-from .standard_sd_planner import plan_standard_sd
-from .prefetch_driven import revalidate_batch
 from .session_lifecycle import SessionLifecycle
 from .cache_transfer import CacheTransferManager
-from .cache_protocol import CacheSnapshot, PrefetchTarget
+from .cache_protocol import PrefetchTarget
 from .common_metrics import IO_STALL_NOT_APPLICABLE, IOStall
+from .cloud_token_events import record_cloud_tokens
 from .minimal_prefetch import CudaH1Copy, H1Prefetcher
 from .progress_control import AcceptanceProfile, BatchCostModel, GammaController, choose_gamma, draft_seconds_per_token
 from .util import seed_everything, norm_logits, sample, max_fn
@@ -44,7 +43,9 @@ from .speculative_sampling import (
     decode_sparse_block,
     greedy_accept_count,
     make_generator,
+    match_target_chain,
     rejection_sample,
+    sample_with_generator,
     seeded_sampling_device,
     slice_sparse_block,
     sparse_block_from_dense,
@@ -61,8 +62,8 @@ import threading
 import requests
 
 from .energy_meter import EnergyControlService, EnergyServiceConfig
-from .gpu_device_mapping import resolve_target_nvml_gpu_indices
-from .tp_runtime import configured_tp, init_process_group_if_needed, target_npu_indices, target_tp_metrics
+from .gpu_device_mapping import resolve_npu_indices, resolve_target_nvml_gpu_indices
+from .tp_runtime import configured_tp, init_process_group_if_needed, memory_snapshot
 from .fastsd_scheduler import (
     AdmissionPlan,
     cost_features,
@@ -83,7 +84,6 @@ from .fastsd_scheduler import (
     commit_admission_plan,
     plan_iteration,
     predict_next_plan,
-    project_after_plan,
     reserve_admission_plan,
     should_switch_to_prefill as _should_switch_to_prefill,
     update_length_thresholds as _update_length_thresholds,
@@ -104,6 +104,7 @@ PREFETCH_BEFORE_SUBMIT = os.environ.get("KV_PREFETCH_BEFORE_SUBMIT", "0").lower(
 from .scheduler_runtime import (
     CacheResidency,
     IngressRelay,
+    ExecutionOutcome,
     KVPrefetchWorker,
     PrefetchCoordinator,
     SchedulerQueues,
@@ -125,25 +126,28 @@ class _ExecutionJob:
 
     plan: AdmissionPlan
     item_by_id: dict
-    batch: list
+    verify_batch: list
+    prefill_batch: list
     reserved_pids: set
     completed: set = field(default_factory=set)
     progress: dict = field(default_factory=dict)
+    verify_applied: bool = False
     cache_tickets: dict = field(default_factory=dict)
     ready_at: float = field(default_factory=time.monotonic)
 
 
 class Decoding(ABC):
-    def __init__(self, args, *, service_worker=False):
+    def __init__(self, args):
         self.args = args
-        self.accelerator = None if service_worker else Accelerator()
+        self.target_tp = None
+        self.accelerator = Accelerator()
         
         seed_everything(self.args.seed)
         self.seed = self.args.seed
         self.seed_set = set()
         
         # ! only parallel speculative decoding can use 2 processes
-        assert service_worker or (self.accelerator.num_processes == 1 and args.eval_mode in ["small", "large", "sd"]) or (self.accelerator.num_processes == 2 and args.eval_mode in ["para_sd", "para_sd_wo_1", "para_sd_wo_1", "rc_para_sd"])
+        assert (self.accelerator.num_processes == 1 and args.eval_mode in ["small", "large", "sd"]) or (self.accelerator.num_processes == 2 and args.eval_mode in ["para_sd", "para_sd_wo_1", "para_sd_wo_1", "rc_para_sd"])
 
         # record metrics for report
         self.draft_forward_times = 0
@@ -221,14 +225,13 @@ class Decoding(ABC):
         self.vocab_size = self.args.vocab_size
 
     def _load_target_model_for_service(self, model_path: str, device: str):
-        tp_size, tp_gpus = configured_tp(self.args)
+        if self.target_tp is not None:
+            return self.target_tp.load()
         runtime = accelerator_runtime(device)
-        if runtime is not None and (tp_size == 1 or device_type(device) == "npu"):
+        if runtime is not None:
             runtime.set_device(device)
         quant_config = os.path.join(model_path, "quantize_config.json")
         if os.path.exists(quant_config):
-            if tp_size > 1:
-                raise ValueError("AutoGPTQ target loading does not support FastSD TP")
             if device_type(device) == "npu":
                 raise ValueError("AutoGPTQ target loading is unavailable on NPU")
             if AutoGPTQForCausalLM is None:
@@ -243,56 +246,31 @@ class Decoding(ABC):
                 use_triton=False,
             )
 
-        if tp_size > 1 and device_type(device) == "npu":
-            from .npu_tensor_parallel import NpuQwen3TensorParallel
-
-            if getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
-                raise ValueError("NPU tensor parallelism requires --kv_batch_mode varlen")
-            if (getattr(self.args, "kv_residency_budget_mb", 0) > 0 and getattr(self.args, "kv_prefetch", False)
-                    and getattr(self.args, "kv_prefetch_implementation", "h1") != "h1"):
-                raise ValueError("NPU tensor parallelism requires H1 for asynchronous prefetch")
-            model = AutoModelForCausalLM.from_pretrained(
-                model_path, device_map={"": "cpu"}, low_cpu_mem_usage=True,
-                torch_dtype=resolve_dtype(getattr(self.args, "target_dtype", "bfloat16"), device),
-                trust_remote_code=True,
-            ).eval()
-            parallel = NpuQwen3TensorParallel(model, [f"npu:{index}" for index in tp_gpus])
-            parallel.generation_config = model.generation_config
-            parallel.probe()
-            return parallel
+        tp_size, tp_gpus = configured_tp(self.args)
         if tp_size > 1:
-            from .cuda_tp_service import CudaTPService
-
-            if getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
-                raise ValueError("CUDA TP requires --kv_batch_mode varlen")
-            if (getattr(self.args, "kv_residency_budget_mb", 0) > 0 and getattr(self.args, "kv_prefetch", False)
-                    and getattr(self.args, "kv_prefetch_implementation", "h1") != "h1"):
-                raise ValueError("CUDA TP requires H1 for asynchronous KV prefetch")
+            if os.environ.get("FASTSD_TP_IMPL") == "split_qwen_ffn":
+                from .config2_devices import load_split_target
+                return load_split_target(model_path)
             local_rank = init_process_group_if_needed(tp_size, tp_gpus, device=device)
-            local_device = f"cuda:{tp_gpus[local_rank]}"
-            # Some supported Transformers versions silence nonzero ranks
-            # during TP loading. Restore streams for actionable worker errors.
-            stdout, stderr = sys.stdout, sys.stderr
+            # Transformers' native TP plan shards attention Q/K/V, MLP and KV
+            # heads and inserts the required collectives.  Unsupported model
+            # implementations fail here instead of silently duplicating a full
+            # 32B checkpoint on each GPU.
             try:
                 model = AutoModelForCausalLM.from_pretrained(
-                    model_path, tp_plan="auto",
-                    torch_dtype=resolve_dtype(getattr(self.args, "target_dtype", "bfloat16"), local_device),
+                    model_path,
+                    tp_plan="auto",
+                    torch_dtype=resolve_dtype(
+                        getattr(self.args, "target_dtype", "bfloat16"),
+                        f"cuda:{tp_gpus[local_rank]}",
+                    ),
                     trust_remote_code=True,
                 ).eval()
-            finally:
-                sys.stdout, sys.stderr = stdout, stderr
-            if (not supports_varlen_model(model) or model.device != torch.device(local_device)
-                    or model.config.num_attention_heads % tp_size or model.config.num_key_value_heads % tp_size):
-                raise ValueError("CUDA TP needs a supported full-attention model with evenly divisible Q and KV heads")
-            attention = model.model.layers[0].self_attn
-            for projection, total_heads in ((attention.q_proj, model.config.num_attention_heads),
-                                            (attention.k_proj, model.config.num_key_value_heads)):
-                weight = projection.weight
-                local_weight = weight.to_local() if hasattr(weight, "to_local") else weight
-                if local_weight.shape[0] * tp_size != total_heads * attention.head_dim:
-                    raise RuntimeError("Transformers did not shard the attention projections for CUDA TP")
-            model._fastsd_cuda_tp_size = tp_size
-            self._cuda_tp = CudaTPService(model)
+            except TypeError as exc:
+                raise RuntimeError(
+                    "explicit TP requested but this Transformers/model version "
+                    "does not expose tp_plan='auto'"
+                ) from exc
             return model
 
         return AutoModelForCausalLM.from_pretrained(
@@ -1027,490 +1005,173 @@ class Decoding(ABC):
 
     @torch.no_grad()
     def run_target_process_autoregressive(self, tokenizer, request_queue, response_queues):
-        """Run continuous batches of prompt chunks and one-token AR decode steps."""
-        from .attention_backend import PAGED_BACKENDS, probe_paged_attention, require_attention_backend
-        from .paged_kv import make_paged_pool
+        """Serve real target-only autoregressive generation requests.
 
-        batch_size = int(self.args.batch_size)
-        token_budget = int(self.args.token_budget)
-        chunk_size = int(self.args.prefill_chunk_quantum)
-        if min(batch_size, token_budget, chunk_size) <= 0:
-            raise ValueError("AR batch size, token budget and prefill chunk size must be positive")
+        This path intentionally has no draft model, speculative verify, KV
+        residency manager, or prefetch.  It performs one prompt forward and
+        then one cached forward per generated token so TTFT/TPOT are measured
+        per request.
+        """
         self.color_print(f"Loading AR target model: {self.args.target_model}", 3)
         target_model = self._load_target_model_for_service(
             self.args.target_model, self._service_target_device()
         )
-        tp_devices = getattr(target_model, "tp_devices", ())
-        cuda_tp = getattr(self, "_cuda_tp", None)
-        model_device = target_model.device if tp_devices or cuda_tp else next(target_model.parameters()).device
-        use_varlen = bool(tp_devices or cuda_tp or supports_varlen_model(target_model))
-        attention_backend = self.args.target_attention_backend
-        tp_size, tp_gpus = configured_tp(self.args)
-        paged = attention_backend in PAGED_BACKENDS
-        activation_mode = getattr(self.args, "kv_residency_activation", None) or "eager"
-        if target_cache_offload_disabled():
-            activation_mode = "bypass"
-        if not use_varlen:
-            require_full_attention(target_model)
-        if paged:
-            if not use_varlen or cuda_tp or int(self.args.kv_residency_budget_mb) <= 0 or activation_mode == "bypass":
-                raise ValueError("AR paged attention requires single-process execution and an active KV budget")
-            require_attention_backend(attention_backend, device=model_device, dtype=target_model.dtype)
-            config = target_model.config
-            for device in tp_devices or (model_device,):
-                probe_paged_attention(
-                    attention_backend, device=device, dtype=target_model.dtype,
-                    query_heads=config.num_attention_heads // tp_size,
-                    kv_heads=config.num_key_value_heads // tp_size,
-                    head_dim=getattr(target_model.model.layers[0].self_attn, "head_dim",
-                                     config.hidden_size // config.num_attention_heads),
-                )
-        cache = KVCacheModel_batching(target_model, temperature=0, top_k=0, top_p=1,
-                                     attention_backend=self.args.target_attention_backend)
-        kv_budget_bytes = int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2
-        paged_pool = make_paged_pool(target_model, self.args, tp_size=tp_size) if paged else None
-        if paged_pool is not None:
-            cache.paged_pool = paged_pool
-            cache._attention_backend_checked = True
-            kv_budget_bytes = paged_pool.capacity * paged_pool.block_bytes
-        residency = ResidencyManager(
-            budget_bytes=kv_budget_bytes,
-            headroom_bytes=int(float(getattr(self.args, "kv_headroom_mb", 512.0)) * 1024 ** 2),
-            victim_policy="lru",
-            activation_mode=activation_mode,
-        )
-        kv_bytes_per_token = None
-        if residency.enabled:
-            cfg = target_model.config
-            layers = int(getattr(cfg, "num_hidden_layers", 0) or 0)
-            kv_heads = int(getattr(cfg, "num_key_value_heads", 0) or getattr(cfg, "num_attention_heads", 1))
-            head_dim = int(getattr(cfg, "head_dim", 0) or (cfg.hidden_size // cfg.num_attention_heads))
-            dtype_bytes = torch.finfo(target_model.dtype).bits // 8
-            kv_bytes_per_token = (paged_pool.bytes_per_token if paged_pool is not None
-                                  else 2 * layers * kv_heads * head_dim * dtype_bytes)
-
-        def kv_bytes_for(tokens):
-            return paged_pool.rounded_bytes(tokens) if paged_pool is not None else tokens * kv_bytes_per_token
-        cache.bounded_probabilities = True
-        cache.greedy_ar = True
-        cache.vocab_size = target_model.config.vocab_size
-        forward_varlen = cuda_tp.forward if cuda_tp else varlen_generate
+        peer = self.target_tp
+        if peer is not None:
+            ar_cache = KVCacheModel_batching(target_model,self.args.temp,self.args.top_k,self.args.top_p,
+                                            attention_backend=self.args.target_attention_backend)
+            ar_cache.bounded_probabilities = True
+        model_device = next(target_model.parameters()).device
+        meter_dir = os.environ.get("FORMAL_DIR")
         max_default = int(self.args.max_tokens)
         eos_ids = getattr(self.args, "eos_token_ids", None) or tokenizer.eos_token_id
         eos_set = {int(eos_ids)} if isinstance(eos_ids, int) else set(eos_ids or [])
         tokenize_options = {}
         if hasattr(self.args, "ar_add_special_tokens"):
             tokenize_options["add_special_tokens"] = self.args.ar_add_special_tokens
-        runtime = accelerator_runtime(model_device) if is_accelerator(model_device) else None
-        stream = runtime.current_stream(model_device) if runtime is not None else None
-        transfers = CacheTransferManager(
-            model_device, enabled=bool(getattr(self.args, "async_kv_transfer", True)),
-            pinned_pool_bytes=int(getattr(self.args, "pinned_pool_mb", 128)) * 1024 ** 2,
-            chunk_bytes=int(getattr(self.args, "kv_prefetch_chunk_kb", 4096)) * 1024,
-            warmup_pool=False,
-        ) if residency.enabled else None
+        tp_size, tp_gpus = configured_tp(self.args)
         energy_service = self._maybe_start_energy_service()
-        energy_metadata = {"worker_mode": "autoregressive_target"}
-        energy_campaign_started = self._start_energy_campaign(energy_service, metadata=energy_metadata)
-        metrics = self.last_generation_metrics["fastsd_scheduler"] = {
-            "target_mode": "ar", "target_runtime": "cloud_service", "target_model": str(self.args.target_model),
-            "ar_scheduler": "decode_first_continuous_batching", "batch_size": batch_size,
-            "token_budget": token_budget, "ar_prefill_chunk_tokens": chunk_size,
-            "kv_batch_mode": "paged" if paged_pool is not None else "varlen" if use_varlen else "padded",
-            "ar_forward_count": 0, "ar_multi_request_forwards": 0, "ar_mixed_forwards": 0,
-            "ar_prefill_tokens": 0, "ar_decode_tokens": 0, "ar_peak_batch_size": 0,
-            "ar_peak_batch_tokens": 0, "campaign_start_monotonic_s": time.monotonic(),
-            "kv_residency_budget_mb": int(getattr(self.args, "kv_residency_budget_mb", 0)),
-            "kv_bytes_per_token": kv_bytes_per_token,
-            "ar_sampling": "greedy", "kv_eos_releases": 0,
-            "target_attention_backend": self.args.target_attention_backend if use_varlen else None,
+        energy_campaign_started = self._start_energy_campaign(
+            energy_service, metadata={"worker_mode": "autoregressive_target"}
+        )
+        self.last_generation_metrics["fastsd_scheduler"] = {
+            "target_mode": "ar", "campaign_start_monotonic_s": time.monotonic(),
             "target_device": str(model_device), "target_dtype": str(target_model.dtype),
-            "target_npu_indices": target_npu_indices(model_device, tp_devices),
+            "target_npu_indices": list(resolve_npu_indices(model_device)),
         }
-        if paged_pool is not None:
-            metrics.update(kv_block_tokens=paged_pool.block_tokens, kv_pool_bytes=kv_budget_bytes,
-                           kv_budget_effective_bytes=kv_budget_bytes, target_attention_preflight_passed=True)
-        metrics["kv_residency"] = residency.stats()
         self.persist_target_metrics("running")
         ready_callback = getattr(self, "_service_ready_callback", None)
-        window_round = os.environ.get("FASTSD_WINDOW_ROUND") == "1"
-        cancel_path = os.path.join(self.args.exp_name, "window-cancel") if window_round else None
-        if window_round:
-            DIAG.start_kv_io_trace()
+        if ready_callback is not None:
+            ready_callback()
 
-        @dataclass
-        class RequestState:
-            key: str
-            prompt: torch.Tensor
-            limit: int
-            stream_first_token: bool
-            enqueued_ns: int | None
-            task_id: str = ""
-            offset: int = 0
-            output_ids: list[int] = field(default_factory=list)
-            started_ns: int | None = None
-            first_token_ns: int | None = None
-            last_kv_use: float = 0.0
-            last_kv_tick: int = -1
-            stream_tokens: bool = False
-
-            @property
-            def queue_wait_ms(self):
-                if self.started_ns is not None and self.enqueued_ns is not None:
-                    return (self.started_ns - self.enqueued_ns) / 1e6
-                return None
-
-        def send_error(key, exc, wait_ms=None):
-            response_queues[key].put({
-                "status": "error", "success": False, "error": f"{type(exc).__name__}: {exc}",
-                "queue_wait_ms": wait_ms, **IO_STALL_NOT_APPLICABLE,
-            })
-
-        def release_cache(key, *, eos=False):
-            cache.reset(key)
-            record = residency.release(key)
-            if eos:
-                metrics["kv_eos_releases"] += 1
-                if window_round:
-                    DIAG.emit("window_kv_activity", reason="eos", releases=1,
-                              released_gpu_bytes=record.gpu_nbytes if record and record.state == GPU_RESIDENT else 0)
-            if transfers is not None:
-                transfers.release_cache(owner=key)
-            if cuda_tp is not None and not cuda_tp.failed:
-                cuda_tp.send("drop", key)
-
-        tick = 0
-
-        def record_cache(state):
-            current = cache._past_key_values[state.key]
-            record = residency.note_created(
-                state.key, valid_len=int(current.get_seq_length()), bytes_per_token=kv_bytes_per_token,
-                version=state.last_kv_tick, cache=current,
-            )
-            residency.note_used(state.key, state.last_kv_tick)
-            record.last_used_time = state.last_kv_use
-
-        def evict_cache(pid):
-            record = residency.get(pid)
-            reclaimed_bytes = record.gpu_nbytes
-            current = cache._past_key_values[pid]
-            snapshot = CacheSnapshot.capture(current, content_version=record.version, owner=pid)
-            residency.transition(pid, EVICTION_PENDING)
-            try:
-                transfers.mark_computed(current, producer_stream=stream)
-                moved = transfers.submit_d2h(snapshot).destination_cache
-            except Exception:
-                residency.force_state(pid, GPU_RESIDENT)
-                metrics["kv_residency_eviction_errors"] = metrics.get("kv_residency_eviction_errors", 0) + 1
-                return 0
-            if cuda_tp is not None:
-                cuda_tp.send("evict", pid, record.valid_len, id(moved))
-            cache._past_key_values[pid] = moved
-            transfers.retain_cache(moved, owner=pid)
-            cache._prob_history.pop(pid, None)  # AR only consumes this forward's last logit.
-            cache._prob_start.pop(pid, None)
-            record.cpu_cache = moved
-            record.gpu_cache = None
-            residency.transition(pid, CPU_RESIDENT)
-            residency.counters["evictions"] += 1
-            if window_round:
-                DIAG.emit("window_kv_activity", evictions=1, evicted_bytes=record.nbytes,
-                          reason="demand_budget")
-            return reclaimed_bytes
-
-        def prepare_residency(batch):
-            selected = {state.key for state, _ in batch}
-            extra = 0
-            for state, residual in batch:
-                record = residency.get(state.key)
-                current = cache._past_key_values.get(state.key)
-                cached = int(current.get_seq_length()) if current is not None else 0
-                before = kv_bytes_for(cached)
-                if record is not None and record.state == CPU_RESIDENT:
-                    before = 0
-                extra += kv_bytes_for(cached + residual.numel()) - before
-            # The paged pool is preallocated. Device free memory does not
-            # represent how many of its slots can be reused.
-            free = None
-            if runtime is not None and paged_pool is None:
-                devices = tp_gpus if cuda_tp else tp_devices or (model_device,)
-                free = len(devices) * min(runtime.mem_get_info(device)[0] for device in devices)
-            residency.mark_started()
-            residency.update_pressure(residency.used_bytes(), guard_free_bytes=free)
-            needed = residency.deficit_bytes(extra, guard_free_bytes=free)
-            if needed > 0:
-                for pid in residency.rank_victims(tick, exclude=selected):
-                    needed -= evict_cache(pid)
-                    if needed <= 0:
-                        break
-            if paged_pool is not None and paged_pool.available_bytes() < extra:
-                wait_ns = time.time_ns()
-                if transfers.drain_paged_offloads(paged_pool) and window_round:
-                    DIAG.kv_io_host_wait(wait_ns, "d2h", "ar_paged_reclaim")
-
-        def record_forward(rows, tokens, started):
-            decode_rows = sum(bool(state.output_ids) for state, _ in rows)
-            prefill_rows = len(rows) - decode_rows
-            prefill_tokens = sum(residual.numel() for state, residual in rows if not state.output_ids)
-            metrics["ar_forward_count"] += 1
-            metrics["ar_multi_request_forwards"] += int(len(rows) > 1)
-            metrics["ar_mixed_forwards"] += int(bool(decode_rows and prefill_rows))
-            metrics["ar_peak_batch_size"] = max(metrics["ar_peak_batch_size"], len(rows))
-            metrics["ar_peak_batch_tokens"] = max(metrics["ar_peak_batch_tokens"], tokens)
-            metrics["ar_prefill_tokens"] += prefill_tokens
-            metrics["ar_decode_tokens"] += decode_rows
-            if window_round:
-                DIAG.emit("window_forward_done", batch_size=len(rows), batch_tokens=tokens,
-                          ar_decode_rows=decode_rows, ar_prefill_rows=prefill_rows,
-                          ar_prefill_tokens=prefill_tokens,
-                          forward_host_ms=(time.perf_counter() - started) * 1000)
-
-        active = deque()
-        closing = False
-        last_metrics_persist = time.monotonic()
-        try:
-            if ready_callback is not None:
-                ready_callback()
-            while active or not closing:
-                if cancel_path and os.path.isfile(cancel_path):
-                    break
-                while not closing and len(active) < batch_size:
-                    try:
-                        req = request_queue.get_nowait() if active else request_queue.get()
-                    except queue.Empty:
-                        break
-                    if req is None:
-                        closing = True
-                        if cancel_path and os.path.isfile(cancel_path):
-                            active.clear()
-                        break
-                    key = req.get("response_key", req.get("proc_id"))
-                    try:
-                        prompt = tokenizer(str(req.get("prompt", "")), return_tensors="pt",
-                                           **tokenize_options)["input_ids"].reshape(-1)
-                        if prompt.numel() == 0:
-                            raise ValueError("prompt must contain at least one token")
-                        limit = max(1, int(req.get("max_tokens", max_default)))
-                        if max_default > 0:
-                            limit = min(limit, max_default)
-                        if paged_pool is not None and kv_bytes_for(prompt.numel() + limit - 1) > kv_budget_bytes:
-                            raise ValueError("AR prompt plus requested generation exceeds the paged KV capacity")
-                        active.append(RequestState(key, prompt, limit, bool(req.get("stream_first_token")),
-                                                   req.get("_ar_enqueued_monotonic_ns"), req.get("task_id", ""),
-                                                   stream_tokens=bool(req.get("stream_tokens"))))
-                    except Exception as exc:
-                        send_error(key, exc)
-                if not active:
-                    continue
-
-                # Keep running decoders in the batch first. Partial and new
-                # prefills share the leftover budget, then skipped rows lead
-                # their class in the next iteration.
-                batch = []
-                tick += 1
-                remaining = token_budget
-                remaining_kv = kv_budget_bytes
-                # Padded fresh and cached rows are separate forwards. Track
-                # each group's maximum query width when reserving tokens.
-                padded_shapes = {}
-                candidates = [state for state in active if state.output_ids]
-                candidates.extend(state for state in active if not state.output_ids)
-                active.clear()
-                for state in candidates:
-                    if remaining == 0:
-                        active.append(state)
-                        continue
-                    decode = bool(state.output_ids)
-                    count = 1 if decode else min(chunk_size, remaining, state.prompt.numel() - state.offset)
-                    fresh = state.offset == 0
-                    if not use_varlen:
-                        rows, width = padded_shapes.get(fresh, (0, 0))
-                        max_width = (remaining + rows * width) // (rows + 1)
-                        if max_width < max(1, width):
-                            active.append(state)
-                            continue
-                        count = min(count, max_width)
-                    if residency.enabled and kv_bytes_per_token:
-                        current = cache._past_key_values.get(state.key)
-                        cached = int(current.get_seq_length()) if current is not None else 0
-                        if paged_pool is not None:
-                            room = remaining_kv // paged_pool.block_bytes * paged_pool.block_tokens - cached
-                        else:
-                            room = remaining_kv // kv_bytes_per_token - cached
-                        if room < 1 and batch:
-                            active.append(state)
-                            continue
-                        # Keep the existing single-sequence escape hatch for
-                        # a nonpaged request larger than its residency budget.
-                        count = min(count, max(1, room))
-                        remaining_kv -= kv_bytes_for(cached + count)
-                    residual = (state.prompt.new_tensor([state.output_ids[-1]]) if decode
-                                else state.prompt[state.offset:state.offset + count])
-                    batch.append((state, residual))
-                    if use_varlen:
-                        remaining -= count
-                    else:
-                        new_width = max(width, count)
-                        remaining -= (rows + 1) * new_width - rows * width
-                        padded_shapes[fresh] = (rows + 1, new_width)
-
-                started_ns = time.monotonic_ns()
-                for state, _ in batch:
-                    if state.started_ns is None:
-                        state.started_ns = started_ns
-                if energy_service is not None:
-                    energy_service.enter_active()
-                leases = []
-
-                try:
-                    if residency.enabled:
-                        prepare_residency(batch)
-                        for pid in residency.pending_restore([state.key for state, _ in batch]):
-                            record = residency.get(pid)
-                            snapshot = CacheSnapshot.capture(record.cpu_cache, content_version=record.version, owner=pid)
-                            residency.transition(pid, RESTORE_PENDING)
-                            ticket = transfers.submit_h2d(snapshot, purpose="demand")
-                            lease = transfers.bind_to_consumer(ticket, compute_stream=stream)
-                            leases.append(lease)
-                            cache._past_key_values[pid] = lease.cache
-                            transfers.retain_cache(lease.cache, owner=pid)
-                            record.gpu_cache = lease.cache
-                            record.cpu_cache = None
-                            residency.transition(pid, GPU_RESIDENT)
-                            residency.counters["restores"] += 1
-                            if window_round:
-                                DIAG.emit("window_kv_activity", restores=1)
-                    if use_varlen:
-                        # All AR steps need just the final-position logits for
-                        # each row, including when decode and prefill share a batch.
-                        forward_start = time.perf_counter()
-                        sequences = forward_varlen(
-                            cache, target_model, [residual for _, residual in batch],
-                            [state.key for state, _ in batch], None, is_prefill=True, sample_next=False,
-                        )
-                        tokens = torch.stack([sequence[-1] for sequence in sequences]).tolist()
-                        record_forward(batch, token_budget - remaining, forward_start)
-                    else:
-                        # The padded backend accepts full prefixes and executes
-                        # fresh and cached rows in separate model forwards.
-                        tokens = [None] * len(batch)
-                        for fresh in (False, True):
-                            rows = [i for i, (state, _) in enumerate(batch)
-                                    if (state.offset == 0) == fresh]
-                            if not rows:
-                                continue
-                            prefixes = []
-                            for i in rows:
-                                state, residual = batch[i]
-                                prefix = (torch.cat((state.prompt, state.prompt.new_tensor(state.output_ids)))
-                                          if state.output_ids else state.prompt[:state.offset + residual.numel()])
-                                prefixes.append(prefix)
-                            padded = torch.nn.utils.rnn.pad_sequence(
-                                prefixes, batch_first=True, padding_value=tokenizer.pad_token_id,
-                            ).to(model_device)
-                            forward_start = time.perf_counter()
-                            sequences = cache.generate(
-                                padded, 1, [batch[i][0].key for i in rows], tokenizer.pad_token_id,
-                                is_prefill=fresh, input_lens=[prefix.numel() for prefix in prefixes], sample_next=False,
-                            )
-                            for i, token in zip(rows, torch.stack([seq[-1] for seq in sequences]).tolist(), strict=True):
-                                tokens[i] = token
-                            selected = [batch[i] for i in rows]
-                            record_forward(selected, len(rows) * max(residual.numel() for _, residual in selected),
-                                           forward_start)
-                except Exception as exc:
-                    if cuda_tp is not None and cuda_tp.failed:
-                        raise
-                    for state, _ in batch:
-                        release_cache(state.key)
-                        send_error(state.key, exc, state.queue_wait_ms)
-                    continue
-                finally:
-                    for lease in leases:
-                        transfers.release_consumer(lease, compute_stream=stream)
-                    if energy_service is not None:
-                        energy_service.exit_active()
-
-                if residency.enabled:
-                    now = time.monotonic()
-                    for state, _ in batch:
-                        state.last_kv_use = now
-                        state.last_kv_tick = tick
-                        if residency.active:
-                            record_cache(state)
-                    if residency.active:
-                        used_bytes = residency.used_bytes()
-                        transfers.collect()
-                    else:
-                        used_bytes = sum(int(value.get_seq_length()) for value in cache._past_key_values.values()) * kv_bytes_per_token
-                    metrics["max_gpu_resident_kv_bytes"] = max(metrics.get("max_gpu_resident_kv_bytes", 0), used_bytes)
-                    metrics["kv_residency"] = residency.stats()
-                    if time.monotonic() - last_metrics_persist >= 2.0:
-                        self.persist_target_metrics("running")
-                        last_metrics_persist = time.monotonic()
-                first_token_ns = time.monotonic_ns()
-                completed = []
-                for (state, residual), token in zip(batch, tokens, strict=True):
-                    if not state.output_ids:
-                        state.offset += residual.numel()
-                        if state.offset < state.prompt.numel():
-                            active.append(state)
-                            continue
-                        state.first_token_ns = first_token_ns
-                        if state.stream_first_token:
-                            response_queues[state.key].put({"event": "ar_first_token", "token_id": token})
-                    state.output_ids.append(token)
-                    if state.stream_tokens:
-                        response_queues[state.key].put({"event": "ar_token", "position": len(state.output_ids),
-                                                       "token_id": token})
-                    if token in eos_set or len(state.output_ids) >= state.limit:
-                        completed.append(state)
-                    else:
-                        active.append(state)
-                # Publish all first-token notifications before decoding text or
-                # freeing the KV cache for completed requests in this batch.
-                for state in completed:
-                    try:
-                        result = {
-                            "status": "ok", "success": True, "output_token_ids": state.output_ids,
-                            "output_tokens": len(state.output_ids), "generated_tokens": len(state.output_ids),
-                            "input_token_count": state.prompt.numel(),
-                            "output_text": tokenizer.decode(state.output_ids, skip_special_tokens=True),
-                            "queue_wait_ms": state.queue_wait_ms, "target_tp_size": tp_size,
-                            "stop_reason": "eos" if state.output_ids[-1] in eos_set else "max_tokens",
-                            "target_tp_gpus": tp_gpus, **IO_STALL_NOT_APPLICABLE,
-                        }
-                        if not (state.stream_first_token or state.stream_tokens):
-                            ttft_ms = (state.first_token_ns - state.started_ns) / 1e6
-                            e2e_ms = (first_token_ns - state.started_ns) / 1e6
-                            result.update(ttft_ms=ttft_ms, e2e_ms=e2e_ms, request_e2e_ms=e2e_ms,
-                                          tpot_ms=(e2e_ms - ttft_ms) / max(1, len(state.output_ids) - 1),
-                                          tok_per_s=1000 * len(state.output_ids) / e2e_ms if e2e_ms > 0 else 0.0)
-                        if window_round:
-                            DIAG.emit("window_target_request_done", task_id=state.task_id)
-                        response_queues[state.key].put(result)
-                    except Exception as exc:
-                        send_error(state.key, exc, state.queue_wait_ms)
-                    finally:
-                        release_cache(state.key, eos=state.output_ids[-1] in eos_set)
-        finally:
-            for key in list(cache._past_key_values):
-                release_cache(key)
-            if transfers is not None:
-                transfers.close()
-            self._stop_energy_campaign(energy_service, energy_campaign_started, metadata=energy_metadata)
+        while True:
+            request = request_queue.get()
+            if request is None:
+                break
+            dequeued_ns = time.monotonic_ns()
+            enqueued_ns = request.get("_ar_enqueued_monotonic_ns")
+            queue_wait_ms = (dequeued_ns - enqueued_ns) / 1_000_000 if enqueued_ns is not None else None
+            response_key = request.get("response_key", request.get("proc_id"))
+            started = time.perf_counter()
             if energy_service is not None:
-                energy_service.shutdown()
-        metrics.update(
-            campaign_end_monotonic_s=time.monotonic(),
-            target_tp=target_tp_metrics(target_model, tp_size, tp_gpus),
-            kv_residency=residency.stats(), cache_transfers=dict(transfers.metrics) if transfers is not None else {},
+                energy_service.enter_active()
+            try:
+                prompt = str(request.get("prompt", ""))
+                requested = max(1, int(request.get("max_tokens", max_default)))
+                limit = min(requested, max_default) if max_default > 0 else requested
+                encoded = tokenizer(prompt, return_tensors="pt", **tokenize_options)
+                input_ids = encoded["input_ids"].to(model_device)
+                pct = int(os.environ.get("FASTSD_DECODE_PCT", 0))
+                if pct:
+                    from commands import decode_cap
+                    limit = decode_cap(input_ids.shape[1], limit, pct)
+                    if meter_dir:
+                        record_cloud_tokens(meter_dir, request['task_id'], 'ar_prefill', time.time_ns(), prompt_len=input_ids.shape[1])
+                attention_mask = encoded.get("attention_mask")
+                if attention_mask is not None:
+                    attention_mask = attention_mask.to(model_device)
+                # Give each request its own reproducible target-side random stream.
+                import hashlib
+                request_key = str(request['task_id']).encode()
+                request_seed = (self.args.seed + int.from_bytes(hashlib.sha256(request_key).digest()[:8], 'little')) % (2**63)
+                generator = make_generator(request_seed, model_device)
+                output_ids: list[int] = []
+                first_token_at = None
+                past = None
+                current = input_ids
+                for _ in range(limit):
+                    if peer is not None:
+                        peer.forward(ar_cache,target_model,[current],[0],tokenizer.pad_token_id,
+                                     is_prefill=not output_ids,sample_next=False)
+                        target_probs = ar_cache._prob_history[0][:,-1,:]
+                    else:
+                        outputs = target_model(
+                            input_ids=current,
+                            attention_mask=attention_mask,
+                            past_key_values=past,
+                            use_cache=True,
+                        )
+                        past = outputs.past_key_values
+                        target_probs = norm_logits(outputs.logits[:, -1, :].float(), self.args.temp, self.args.top_k, self.args.top_p)
+                    next_token = torch.multinomial(target_probs, 1, generator=generator).reshape(-1)
+                    token = int(next_token.item())
+                    output_ids.append(token)
+                    if meter_dir:
+                        record_cloud_tokens(meter_dir, request["task_id"], "ar", time.time_ns(),
+                                            position=len(output_ids)-1, tokens=[token])
+                    if first_token_at is None:
+                        first_token_at = time.perf_counter()
+                        if request.get("stream_first_token"):
+                            response_queues[response_key].put({"event": "ar_first_token", "token_id": token})
+                    if token in eos_set:
+                        break
+                    current = next_token.reshape(1, 1)
+                    if attention_mask is not None:
+                        attention_mask = torch.cat(
+                            [attention_mask, torch.ones((1, 1), device=model_device, dtype=attention_mask.dtype)],
+                            dim=1,
+                        )
+                finished = time.perf_counter()
+                ttft_ms = ((first_token_at or finished) - started) * 1000.0
+                e2e_ms = (finished - started) * 1000.0
+                tpot_ms = (e2e_ms - ttft_ms) / max(1, len(output_ids) - 1)
+                result = {
+                    "status": "ok",
+                    "output_token_ids": output_ids,
+                    "input_token_count": input_ids.shape[1],
+                    "max_tokens": limit,
+                    "input_ids_sha256": __import__("hashlib").sha256(",".join(map(str, encoded["input_ids"][0].tolist())).encode()).hexdigest(),
+                    "output_tokens": len(output_ids),
+                    "generated_tokens": len(output_ids),
+                    "output_text": tokenizer.decode(output_ids, skip_special_tokens=True),
+                    "queue_wait_ms": queue_wait_ms,
+                    "sampling": dict(method='target_distribution', temperature=self.args.temp, top_p=self.args.top_p, top_k=self.args.top_k, seed=request_seed),
+                    "target_tp_size": tp_size,
+                    "target_tp_gpus": tp_gpus,
+                    "success": True,
+                    **IO_STALL_NOT_APPLICABLE,
+                }
+                if not request.get("stream_first_token"):
+                    result.update(ttft_ms=ttft_ms, tpot_ms=tpot_ms, e2e_ms=e2e_ms,
+                                  request_e2e_ms=e2e_ms,
+                                  tok_per_s=len(output_ids) / (e2e_ms / 1000.0) if e2e_ms > 0 else 0.0)
+                response_queues[response_key].put(result)
+            except Exception as exc:
+                response_queues[response_key].put({
+                    "status": "error", "success": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "queue_wait_ms": queue_wait_ms,
+                    **IO_STALL_NOT_APPLICABLE,
+                })
+            finally:
+                if peer is not None:
+                    peer.call('reset',[0])
+                    ar_cache.reset(0)
+                if energy_service is not None:
+                    energy_service.exit_active()
+        self._stop_energy_campaign(
+            energy_service, energy_campaign_started,
+            metadata={"worker_mode": "autoregressive_target"},
         )
-        if paged_pool is not None:
-            metrics["kv_peak_pages"] = paged_pool.peak_pages
-        if window_round:
-            DIAG.close()
-        self.persist_target_metrics("draining" if cuda_tp else "complete")
+        if energy_service is not None:
+            energy_service.shutdown()
+        self.last_generation_metrics["fastsd_scheduler"].update(
+            campaign_end_monotonic_s=time.monotonic(),
+            target_tp={
+                "size": tp_size,
+                "gpus": tp_gpus,
+                "max_memory": memory_snapshot(tp_gpus, device=model_device),
+                "nccl_peak_bytes": None,
+                "collective_strategy": "transformers_tp_plan_auto" if tp_size > 1 else "single_device",
+                "partitioned_components": ["q_proj", "k_proj", "v_proj", "mlp", "kv_heads"] if tp_size > 1 else [],
+                "layer_collective": "all_reduce" if tp_size > 1 else None,
+                "embedding_lm_head": "native_tp_plan" if tp_size > 1 else "single_device",
+            },
+            kv_residency={"mode": "bypass", "residency_evictions": 0}, cache_transfers={},
+        )
+        if peer is not None:
+            self.last_generation_metrics['fastsd_scheduler']['target_tp'] = dict(peer.layout, metrics=dict(peer.metrics))
+        self.persist_target_metrics("complete")
 
     @torch.no_grad()
     def run_target_process_batching(self, tokenizer,
@@ -1518,23 +1179,7 @@ class Decoding(ABC):
                                     response_queues):  # proc_id → Queue
 
         sched_mode = getattr(self.args, "server_sched_mode", "fastsd")
-        standard_sd = sched_mode == "standard_sd"
-        fifo_planner = standard_sd or getattr(self.args, "batch_planner", None) == "standard_sd_fifo"
-        prefetch_driven = sched_mode == "prefetch_driven"
-        freeze_prefetch_batch = bool(getattr(self.args, "freeze_prefetch_batch", False))
-        activation_mode = getattr(self.args, "kv_residency_activation", None) or "eager"
-        if target_cache_offload_disabled():
-            activation_mode = "bypass"
-        window_round = os.environ.get("FASTSD_WINDOW_ROUND") == "1"
-        if window_round:
-            DIAG.start_kv_io_trace()
-        snapshot_cancel_path = (os.path.join(self.args.exp_name, "window-cancel")
-                                if window_round and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1" else None)
-
-        def snapshot_stop_requested():
-            return snapshot_cancel_path is not None and os.path.isfile(snapshot_cancel_path)
-
-        if sched_mode not in {"fastsd", "prefetch_driven", "standard_sd", "specedge", "pipeline", "vanilla"}:
+        if sched_mode not in {"fastsd", "specedge", "pipeline", "vanilla"}:
             raise ValueError(f"unknown server scheduler: {sched_mode}")
         specedge_inbox = WorkerInbox() if sched_mode == "specedge" else None
         self.color_print(f"Loading target model: {self.args.target_model}", 3)
@@ -1543,37 +1188,15 @@ class Decoding(ABC):
         )
         require_full_attention(target_model)
         tp_size, tp_gpus = configured_tp(self.args)
-        tp_devices = getattr(target_model, "tp_devices", ())
-        cuda_tp = getattr(self, "_cuda_tp", None)
-        if prefetch_driven and cuda_tp is not None:
-            raise ValueError("inline KV prefetch supports Ascend TP and single-device CUDA")
-        eos_ids = getattr(self.args, "eos_token_ids", None)
-        if eos_ids is None:
-            generation_config = getattr(target_model, "generation_config", None)
-            eos_ids = getattr(generation_config, "eos_token_id", None)
-        if eos_ids is None:
-            eos_ids = getattr(tokenizer, "eos_token_id", None)
-        eos_ids = {eos_ids} if isinstance(eos_ids, int) else set(eos_ids or ())
+        peer = self.target_tp
+        forward_varlen = varlen_generate if peer is None else peer.forward
+        kv_partitions = 1 if peer is None else tp_size
         compute_stream = None
         target_runtime = accelerator_runtime(target_model.device)
-        from .attention_backend import (
-            PACKED_BACKENDS, PAGED_BACKENDS, probe_npu_fused_attention,
-            probe_paged_attention, require_attention_backend,
-        )
-        from .cache_views import transfer_views
-        from .paged_kv import PagedAdmissionBudget, make_paged_pool
-        from .target_compile import configure_target_compile
+        from .attention_backend import PACKED_BACKENDS, probe_npu_fused_attention, require_attention_backend
         attention_backend = getattr(self.args, "target_attention_backend", "sdpa_per_sequence")
         requested_kv_batch_mode = getattr(self.args, "kv_batch_mode", "varlen")
-        paged = attention_backend in PAGED_BACKENDS
-        if paged and (int(getattr(self.args, "kv_residency_budget_mb", 0)) <= 0 or activation_mode == "bypass"):
-            raise ValueError("paged attention requires an active KV residency budget")
-        if paged and cuda_tp is not None:
-            raise ValueError("paged attention currently supports single-process targets, including Ascend TP")
-        if paged and (sched_mode in {"fastsd", "prefetch_driven"} and getattr(self.args, "kv_prefetch", True)
-                      and getattr(self.args, "kv_prefetch_implementation", "h1") != "h1"):
-            raise ValueError("paged attention requires H1 when FastSD prefetch is enabled")
-        if attention_backend in (*PACKED_BACKENDS, *PAGED_BACKENDS) and requested_kv_batch_mode != "varlen":
+        if attention_backend in PACKED_BACKENDS and requested_kv_batch_mode != "varlen":
             raise ValueError(f"{attention_backend} requires --kv_batch_mode varlen")
         if requested_kv_batch_mode == "varlen" and not supports_varlen_model(target_model):
             raise ValueError(
@@ -1582,26 +1205,19 @@ class Decoding(ABC):
                 "or explicitly select --kv_batch_mode padded."
             )
         attention_info = require_attention_backend(attention_backend, device=target_model.device, dtype=target_model.dtype)
-        for device in tp_devices or (target_model.device,):
-            if paged or attention_backend == "npu_fused_varlen":
-                config = target_model.config
-                head_dim = getattr(target_model.model.layers[0].self_attn, "head_dim",
-                                   config.hidden_size // config.num_attention_heads)
-                probe_args = dict(device=device, dtype=target_model.dtype,
-                                  query_heads=config.num_attention_heads // tp_size,
-                                  kv_heads=config.num_key_value_heads // tp_size, head_dim=head_dim)
-                if paged:
-                    probe_paged_attention(attention_backend, **probe_args)
-                else:
-                    probe_npu_fused_attention(**probe_args)
-                attention_info["target_attention_preflight_passed"] = True
-            if device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
-                check_npu_kv_transport(device)
-        paged_pool = make_paged_pool(target_model, self.args, tp_size=tp_size) if paged else None
-        compile_mode = getattr(self.args, "target_compile", "eager")
-        if compile_mode != "eager" and (requested_kv_batch_mode != "varlen" or cuda_tp is not None):
-            raise ValueError("target compilation requires single-process varlen execution")
-        compiled_mlp = configure_target_compile(compile_mode, target_model.device)
+        if attention_backend == "npu_fused_varlen":
+            config = target_model.config
+            head_dim = getattr(target_model.model.layers[0].self_attn, "head_dim",
+                               config.hidden_size // config.num_attention_heads)
+            query_heads, kv_heads = attention_head_counts(target_model)
+            probe_npu_fused_attention(
+                device=target_model.device, dtype=target_model.dtype,
+                query_heads=query_heads, kv_heads=kv_heads,
+                head_dim=head_dim,
+            )
+            attention_info["target_attention_preflight_passed"] = True
+        if target_model.device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
+            check_npu_kv_transport(target_model.device)
         if target_runtime is not None:
             compute_stream = target_runtime.Stream(device=target_model.device)
             compute_stream.wait_stream(target_runtime.current_stream(target_model.device))
@@ -1618,8 +1234,6 @@ class Decoding(ABC):
         kv_cache_manager.vocab_size = self.vocab_size
         kv_cache_manager.bounded_probabilities = True
         kv_cache_manager._attention_backend_checked = True
-        kv_cache_manager.paged_pool = paged_pool
-        kv_cache_manager.compiled_mlp = compiled_mlp
         # --------------------------- 队列与统计 ---------------------------
         # One control owner (this thread) mutates queues/WorkItems/scheduler
         # state; one executor thread runs forwards; one worker thread moves
@@ -1638,7 +1252,9 @@ class Decoding(ABC):
             "prefetch_demand_miss": 0,
             "prefetch_wasted": 0,
             "prefetch_fallback_to_demand": 0,
-            # Track readiness and demand restores per task type in mixed plans.
+            # Verify-only readiness counters.  Prefetch intents are built from
+            # verify plans, so these counters share one denominator.  Prefill
+            # restore claims are reported separately below.
             "prefetch_verify_ready_hit": 0,
             "prefetch_verify_pending_hit": 0,
             "prefetch_verify_demand_miss": 0,
@@ -1668,6 +1284,7 @@ class Decoding(ABC):
             "lookahead_build_count": 0,
             "prediction_snapshots_consumed": 0,
             "actual_plans": 0,
+            "verify_wait_rescues": 0,
             "prefetch_skipped_horizon": {},
             "prefetch_horizon_limit": PREFETCH_HORIZON_LIMIT,
             "prefetch_h2_max_pids": PREFETCH_H2_MAX_PIDS,
@@ -1705,6 +1322,7 @@ class Decoding(ABC):
             "max_total_kv_plus_prefetch_bytes": 0,
             "max_prefetch_reserved_bytes": 0,
             "residency_pressure_samples": 0,
+            "residency_high_samples": 0,
             "residency_pressure_guard_trips": 0,
             "residency_used_bytes_sum": 0,
             "residency_used_bytes_max": 0,
@@ -1721,18 +1339,31 @@ class Decoding(ABC):
             "timing_ready_prefill_forwards": 0,
             "prefill_cancels": 0,
             "prefill_cancels_deferred": 0,
+            # Lazy KV residency starts in SHADOW.  These fields are kept at
+            # the scheduler top level so reports can distinguish a configured
+            # lazy run that never activated from one that entered ACTIVE.
+            "lazy_activation_mode": "bypass",
+            "lazy_activation_triggered": False,
+            "lazy_activation_reason": None,
+            "lazy_activation_free_bytes": None,
+            "lazy_activation_tick": None,
+            "lazy_activation_latency_ms": None,
+            "shadow_pressure_samples": 0,
+            "shadow_live_kv_bytes": 0,
+            "shadow_live_kv_bytes_max": 0,
         }
         self.last_generation_metrics["fastsd_scheduler"] = scheduler_metrics
         sampling_device = seeded_sampling_device(target_model.device)
         scheduler_metrics["sampling_device"] = str(sampling_device)
         scheduler_metrics["target_device"] = str(target_model.device)
         scheduler_metrics["target_dtype"] = str(target_model.dtype)
-        scheduler_metrics.update(attention_info, target_compile=compile_mode)
-        if paged:
-            scheduler_metrics.update(kv_block_tokens=paged_pool.block_tokens,
-                                     kv_pool_bytes=paged_pool.capacity * paged_pool.block_bytes)
-        scheduler_metrics["target_npu_indices"] = target_npu_indices(target_model.device, tp_devices)
+        scheduler_metrics.update(attention_info)
+        scheduler_metrics["target_npu_indices"] = list(resolve_npu_indices(target_model.device))
         scheduler_metrics["target_model"] = str(self.args.target_model)
+        if peer is not None:
+            scheduler_metrics["target_npu_indices"] = [rank["physical_card"] for rank in peer.layout["ranks"]]
+            scheduler_metrics["kv_metrics_byte_scope"] = "per_rank"
+            scheduler_metrics["kv_prefetch_readiness_scope"] = "both_ranks"
         task_queues = SchedulerQueues(scheduler_metrics)
         work_items = {}
         pending_prefill_timing = {}
@@ -1747,44 +1378,39 @@ class Decoding(ABC):
         gamma_control = None if specedge_inbox is not None else self._gamma_controller()
         batch_cost = BatchCostModel()
         batch_cost_lock = threading.RLock()
-        length_classifier = (TaskLengthClassifier()
-                             if not fifo_planner and (sched_mode == "fastsd" or prefetch_driven) else None)
+        length_classifier = TaskLengthClassifier() if sched_mode == "fastsd" else None
         residency = CacheResidency()
         # Explicit-budget placement policy.  budget_bytes == 0 keeps every
         # cache on the GPU and never runs the transfer machinery at all.
         residency_manager = ResidencyManager(
-            budget_bytes=int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2,
+            budget_bytes=int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2 // kv_partitions,
+            high_ratio=float(getattr(self.args, "kv_residency_high_ratio", 0.90)),
+            low_ratio=float(getattr(self.args, "kv_residency_low_ratio", 0.75)),
             headroom_bytes=int(float(getattr(self.args, "kv_headroom_mb", 512.0)) * 1024 ** 2),
             victim_policy="lru" if specedge_inbox is not None else getattr(
                 self.args, "kv_residency_victim_policy", "cost_minus_idle_descending"
             ),
-            activation_mode=activation_mode,
+            activation_mode=(
+                getattr(self.args, "kv_residency_activation", None)
+                or os.environ.get("KV_RESIDENCY_ACTIVATION", "lazy")
+            ),
         )
-        if prefetch_driven and not residency_manager.active:
-            raise ValueError("prefetch_driven requires a positive residency budget and KV offloading")
+        scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
         plan_sequence = {"tick": 0}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
-        fastsd_prefetch = (sched_mode == "fastsd" or prefetch_driven) and prefetch_requested
+        fastsd_prefetch = sched_mode == "fastsd" and prefetch_requested
         scheduler_metrics["kv_prefetch_requested"] = prefetch_requested
-        if fifo_planner or sched_mode == "fastsd":
-            scheduler_metrics["batch_planner"] = "standard_sd_fifo" if fifo_planner else "robin"
-        if not prefetch_requested:
-            scheduler_metrics.update(kv_prefetch_effective_mode="disabled", predictive_kv_prefetch=False)
         prefetch_implementation = (
             getattr(self.args, "kv_prefetch_implementation", "h1")
             if fastsd_prefetch else "disabled"
         )
-        use_h1_prefetch = (fastsd_prefetch and prefetch_implementation == "h1"
-                           and (not prefetch_driven or is_accelerator(target_model.device)))
-        # Distributed CUDA H1 submits copies through the rank coordinator.
-        inline_budget_prefetch = use_h1_prefetch and cuda_tp is None and not prefetch_driven
-        session_lookahead_requested = bool(getattr(self.args, "prefetch_session_lookahead", False))
-        session_lookahead = session_lookahead_requested and inline_budget_prefetch and residency_manager.active
-        scheduler_metrics.update(prefetch_session_lookahead_requested=session_lookahead_requested,
-                                 prefetch_session_lookahead=session_lookahead)
+        use_h1_prefetch = fastsd_prefetch and prefetch_implementation == "h1"
         h1_prefetch = None
         prefetch_reclaim = {"required_free": 0}
-        budget_reclaim_lock = threading.Lock()
+        # A triggering SHADOW sample is reused by the executor boundary.  This
+        # keeps the lazy path to one mem_get_info call for that plan while still
+        # forcing emergency reclaim before its first forward allocation.
+        plan_boundary_free = {"value": None}
         scheduler_metrics["kv_prefetch_implementation"] = prefetch_implementation
         if use_h1_prefetch:
             scheduler_metrics.update(prefetch_lookahead_rounds=1, prefetch_horizon_limit=1,
@@ -1796,12 +1422,11 @@ class Decoding(ABC):
         # async prefetch worker must never touch these.
         active_pids = residency.active
         in_flight = {"plan": None, "job": None}
-        eos_releases = set()
 
         def cancel_session(pid):
             removed = set()
             for work_id, item in list(work_items.items()):
-                if item.proc_id != pid or item.finished:
+                if item.proc_id != pid:
                     continue
                 item.cancel_pending = True
                 removed.add(work_id)
@@ -1810,21 +1435,19 @@ class Decoding(ABC):
             if removed:
                 task_queues.remove_work_ids(removed)
 
+        def reset_target_caches(pids):
+            if peer is not None:
+                peer.call("reset", pids)
+            for pid in pids:
+                kv_cache_manager.reset(pid)
+                transfers.release_cache(owner=pid)
+
         def cleanup_session(pid):
             """Discard a terminal session without copying its KV to the CPU."""
             with cache_lock:
                 ticket = residency.retire_session_locked(pid)
-                kv_cache_manager.reset(pid)
-                transfers.release_cache(owner=pid)
-                record = residency_manager.release(pid)
-            if pid in eos_releases:
-                eos_releases.remove(pid)
-                scheduler_metrics["kv_eos_releases"] += 1
-                if window_round:
-                    DIAG.emit("window_kv_activity", reason="eos", releases=1,
-                              released_gpu_bytes=record.gpu_nbytes if record and record.state == GPU_RESIDENT else 0)
-            if cuda_tp is not None and not cuda_tp.failed:
-                cuda_tp.send("drop", pid)
+                reset_target_caches([pid])
+                residency_manager.release(pid)
             if ticket is not None:
                 if h1_prefetch is not None:
                     h1_prefetch.retire(ticket)
@@ -1843,17 +1466,8 @@ class Decoding(ABC):
             protected=residency.protected_snapshot,
             busy=lambda: specedge_inbox.busy() if specedge_inbox is not None else {item.proc_id for item in work_items.values() if not item.finished},
             reply=lambda key, payload: response_queues[key].put(payload),
-            idle_timeout=float(getattr(self.args, "session_idle_timeout", 0.0)),
+            idle_timeout=float(getattr(self.args, "session_idle_timeout", 300.0)),
         )
-
-        def update_session_metrics():
-            scheduler_metrics["released_sessions"] = lifecycle.released
-            scheduler_metrics["cache_sessions"] = len(kv_cache_manager._past_key_values)
-            scheduler_metrics["probability_sessions"] = len(kv_cache_manager._prob_history)
-            scheduler_metrics["peak_cache_sessions"] = max(
-                scheduler_metrics.get("peak_cache_sessions", 0),
-                scheduler_metrics["cache_sessions"],
-            )
 
         def flush_session_releases():
             # BYPASS must not touch the transfer registry at all.
@@ -1862,7 +1476,13 @@ class Decoding(ABC):
                 if h1_prefetch is not None:
                     h1_prefetch.collect()
             lifecycle.sweep()
-            update_session_metrics()
+            scheduler_metrics["released_sessions"] = lifecycle.released
+            scheduler_metrics["cache_sessions"] = len(kv_cache_manager._past_key_values)
+            scheduler_metrics["probability_sessions"] = len(kv_cache_manager._prob_history)
+            scheduler_metrics["peak_cache_sessions"] = max(
+                scheduler_metrics.get("peak_cache_sessions", 0),
+                scheduler_metrics["cache_sessions"],
+            )
 
         def _safe_float(value, default=0.0) -> float:
             """Sanitize a request-sourced float: JSON can carry inf/NaN or
@@ -1996,12 +1616,6 @@ class Decoding(ABC):
             text = tokenizer.decode(token_ids, skip_special_tokens=False)
             return repr(text)
 
-        def target_free_memory():
-            devices = tp_gpus if cuda_tp else tp_devices or (target_model.device,)
-            # Every KV shard has the same number of heads. Express allocatable
-            # KV as total bytes limited by the least-free device.
-            return len(devices) * min(target_runtime.mem_get_info(device)[0] for device in devices)
-
         transfers = CacheTransferManager(
             target_model.device,
             enabled=bool(getattr(self.args, "async_kv_transfer", True)),
@@ -2028,7 +1642,7 @@ class Decoding(ABC):
         # The prefetch arena, pinned pool and copy streams are created only
         # when the residency manager enters ACTIVE; BYPASS allocates nothing.
         calibration_path = getattr(self.args, "kv_prefetch_calibration", None)
-        if calibration_path and specedge_inbox is None and not (standard_sd or prefetch_driven) and not use_h1_prefetch:
+        if calibration_path and specedge_inbox is None and not use_h1_prefetch:
             if target_model.device.type != "cuda":
                 raise ValueError("legacy CUDA transfer calibration requires a CUDA target")
             gpu_uuid = (str(torch.cuda.get_device_properties(target_model.device).uuid)
@@ -2042,6 +1656,12 @@ class Decoding(ABC):
                                       else "KVCacheModel_batching"),
                 "kv_batch_mode": requested_kv_batch_mode,
             })
+        if os.environ.get("FORMAL_DIR"):
+            if fastsd_prefetch and not transfers.enabled:
+                raise RuntimeError("FastSD requires active NPU KV transfer backend")
+            with open(os.path.join(self.args.exp_name, "kv-backend.json"), "w") as stream:
+                json.dump(dict(device=str(target_model.device), async_transfer=transfers.enabled,
+                               prefetch=fastsd_prefetch, implementation=prefetch_implementation), stream)
         phase_leases = []
         phase_prefetch_tickets = []
 
@@ -2062,7 +1682,7 @@ class Decoding(ABC):
                 snapshot = residency.snapshot_locked(pid, cache)
                 ticket = req.pop("_cache_ticket", None)
             record = residency_manager.get(pid)
-            if h1_prefetch is not None and (req.get("task_type") == "verify" or req.get("_planned_h1")):
+            if h1_prefetch is not None and req.get("task_type") == "verify":
                 pending_before = scheduler_metrics["prefetch_pending_hit"]
                 ticket = h1_prefetch.claim(pid, snapshot)
                 if ticket is not None:
@@ -2070,8 +1690,6 @@ class Decoding(ABC):
                     # never inserts a stream wait for a speculative copy.
                     ready_cache = h1_prefetch.consume(ticket, compute_stream)
                     phase_prefetch_tickets.append(ticket)
-                    if getattr(ticket, "_trace_id", None) is not None:
-                        req["_final_prefetch_ticket"] = ticket
                     req["_io_restore_covered"] = True
                     with cache_lock:
                         kv_cache_manager._past_key_values[pid] = ready_cache
@@ -2082,23 +1700,14 @@ class Decoding(ABC):
                     residency_manager.transition(pid, GPU_RESIDENT)
                     residency_manager.note_used(pid, plan_sequence["tick"])
                     residency_manager.counters["restores"] += 1
-                    if window_round:
-                        DIAG.emit("window_kv_activity", restores=1)
                     residency_manager.counters["prefetch_claimed"] += 1
-                    kind = req["task_type"]
-                    key = f"prefetch_{kind}_ready_hit"
-                    scheduler_metrics[key] += 1
-                    horizon_key = ("prefetch_ready_by_horizon" if kind == "verify"
-                                   else "prefetch_prefill_ready_by_horizon")
-                    bucket = scheduler_metrics[horizon_key].setdefault("1", {"ready": 0})
+                    scheduler_metrics["prefetch_verify_ready_hit"] += 1
+                    bucket = scheduler_metrics["prefetch_ready_by_horizon"].setdefault("1", {"ready": 0})
                     bucket["ready"] += 1
                     return ready_cache
                 if scheduler_metrics["prefetch_pending_hit"] > pending_before:
-                    kind = req["task_type"]
-                    scheduler_metrics[f"prefetch_{kind}_pending_hit"] += 1
-                    horizon_key = ("prefetch_pending_by_horizon" if kind == "verify"
-                                   else "prefetch_prefill_pending_by_horizon")
-                    bucket = scheduler_metrics[horizon_key].setdefault("1", {"pending": 0})
+                    scheduler_metrics["prefetch_verify_pending_hit"] += 1
+                    bucket = scheduler_metrics["prefetch_pending_by_horizon"].setdefault("1", {"pending": 0})
                     bucket["pending"] += 1
             if ticket is not None and not ticket.matches(snapshot):
                 transfers.retire(ticket)
@@ -2110,6 +1719,8 @@ class Decoding(ABC):
                     # cache into a forward.
                     raise RuntimeError(f"session {pid!r} is being evicted")
                 ticket = transfers.submit_h2d(snapshot, purpose="demand")
+                if peer is not None:
+                    peer.call("restore", pid)
                 if restored:
                     miss_key = ("prefetch_verify_demand_miss"
                                 if req.get("task_type") == "verify"
@@ -2145,8 +1756,6 @@ class Decoding(ABC):
                 if record.state in (RESTORE_PENDING,):
                     residency_manager.transition(pid, GPU_RESIDENT)
                     residency_manager.counters["restores"] += 1
-                    if window_round:
-                        DIAG.emit("window_kv_activity", restores=1)
             return lease.cache
 
         forward_measurements = []
@@ -2156,11 +1765,10 @@ class Decoding(ABC):
 
         def timed_forward(callback, *args, **kwargs):
             start = end = None
-            if compute_stream is not None and (measure_forward_gpu or DIAG.final_dir):
+            if compute_stream is not None and measure_forward_gpu:
                 # Event timing requires a host/device rendezvous.  It is opt-in
                 # because the synchronize itself serializes the control loop.
-                if measure_forward_gpu:
-                    compute_stream.synchronize()
+                compute_stream.synchronize()
                 start, end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
                 start.record(compute_stream)
             launched = time.monotonic()
@@ -2171,27 +1779,17 @@ class Decoding(ABC):
             spec_before = transfers.metrics["speculative_submitted_bytes"]
             spec_active = (transfers.speculative_inflight()
                            if residency_manager.active else False)
-            if cuda_tp is not None:
-                assert callback is varlen_generate
-                result = cuda_tp.forward(*args, **kwargs,
-                    prefetched={ticket.pid: ticket.tp_ticket_id for ticket in phase_prefetch_tickets})
-            else:
-                result = callback(*args, **kwargs)
+            result = callback(*args, **kwargs)
             if end is not None:
                 end.record(compute_stream)
+                end.synchronize()
+                elapsed_gpu = start.elapsed_time(end)
                 DIAG.gpu_span("target_forward", start, end, forward_id=diag_forward_id, requests=[diag_req(r) for r in current_batch])
-                if measure_forward_gpu:
-                    end.synchronize()
-                    elapsed_gpu = start.elapsed_time(end)
-                    forward_measurements.append(elapsed_gpu)
-                    shape = forward_shape(current_batch)
-                    transfers.observe_forward(shape, elapsed_gpu, speculative=spec_active or
-                        transfers.metrics["speculative_submitted_bytes"] > spec_before)
-            DIAG.emit("forward_host_end", forward_id=diag_forward_id)
-            if window_round:
+                forward_measurements.append(elapsed_gpu)
                 shape = forward_shape(current_batch)
-                DIAG.emit("window_forward_done", batch_size=len(current_batch), batch_tokens=sum(shape[2]),
-                          task_type=shape[0], forward_host_ms=(time.monotonic() - launched) * 1000)
+                transfers.observe_forward(shape, elapsed_gpu, speculative=spec_active or
+                    transfers.metrics["speculative_submitted_bytes"] > spec_before)
+            DIAG.emit("forward_host_end", forward_id=diag_forward_id)
             return result
 
         residency_cache = {"bytes_per_token": 0}
@@ -2199,8 +1797,6 @@ class Decoding(ABC):
         def cache_bytes_per_token():
             """O(1) size estimate, measured once from a live cache."""
 
-            if paged:
-                return paged_pool.bytes_per_token
             if residency_cache["bytes_per_token"]:
                 return residency_cache["bytes_per_token"]
             for cache in list(kv_cache_manager._past_key_values.values()):
@@ -2211,19 +1807,33 @@ class Decoding(ABC):
                     continue
                 if legacy and length > 0:
                     total = sum(t.numel() * t.element_size() for layer in legacy for t in layer)
-                    if cuda_tp is not None:
-                        total *= tp_size
                     residency_cache["bytes_per_token"] = max(1, total // length)
                     return residency_cache["bytes_per_token"]
-            # Estimate the first prefill before a measured cache exists.
-            config = target_model.config
-            heads = getattr(config, "num_key_value_heads", None) or config.num_attention_heads
-            head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-            dtype_bytes = torch.empty(0, dtype=target_model.dtype, device="cpu").element_size()
-            return 2 * config.num_hidden_layers * heads * head_dim * dtype_bytes
+            return 0
+
+        def shadow_live_kv_bytes():
+            """Estimate valid GPU KV bytes without creating records."""
+
+            per_token = cache_bytes_per_token()
+            if not per_token:
+                return 0
+            total = 0
+            for cache in list(kv_cache_manager._past_key_values.values()):
+                try:
+                    length = max(0, int(cache.get_seq_length()))
+                except Exception:
+                    continue
+                total += resident_kv_bytes(cache, valid_bytes=length * per_token,
+                                           bytes_per_token=per_token)
+            return int(total)
 
         def ensure_cache_management():
-            """Seed live sessions and start transfer resources on the first plan."""
+            """One-time setup: seed live sessions, allocate the transfer pool.
+
+            Management is enabled by the budget, not by pressure, so this runs
+            on the first plan after start-up instead of on a high sample.
+            """
+
 
             if not residency_manager.active:
                 return False
@@ -2256,11 +1866,14 @@ class Decoding(ABC):
                 return False
             guard_free = None
             if is_accelerator(target_model.device):
-                guard_free = target_free_memory()
+                guard_free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
+            if peer is not None:
+                guard_free = min(guard_free, peer.call("free"))
             used = residency_manager.used_bytes()
             pressure = residency_manager.update_pressure(
                 used, guard_free_bytes=guard_free)
             scheduler_metrics["residency_pressure_samples"] += 1
+            scheduler_metrics["residency_high_samples"] += int(residency_manager.high)
             scheduler_metrics["residency_used_bytes_sum"] += int(used)
             scheduler_metrics["residency_used_bytes_max"] = max(
                 scheduler_metrics.get("residency_used_bytes_max", 0), int(used)
@@ -2270,10 +1883,96 @@ class Decoding(ABC):
             )
             return pressure
 
-        def prepare_plan_boundary():
+        def _sample_free_memory():
+            """Read target-device free memory once at a plan boundary."""
+
+            if not is_accelerator(target_model.device):
+                return None
+            try:
+                free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
+            except BaseException as exc:
+                raise RuntimeError(
+                    "KV residency activation could not sample CUDA free memory"
+                ) from exc
+            if peer is not None:
+                free = min(free, peer.call("free"))
+            return max(0, int(free))
+
+        def prepare_plan_boundary(*, kv_growth_bytes=0):
+            """Prepare residency before building an admission plan.
+
+            SHADOW deliberately does no residency bookkeeping.  It samples
+            free memory once and activates at the hard emergency line or when
+            a temporary live-KV estimate reaches the configured high watermark.
+            EAGER keeps the old first-plan setup and pressure sampling.  CPU
+            runs have no CUDA free-memory signal, so they retain the legacy
+            managed behavior when a positive budget is configured.
+            """
+
+            if not residency_manager.enabled:
+                scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+                return False
+
             if residency_manager.active:
+                plan_boundary_free["value"] = None
                 ensure_cache_management()
                 observe_memory()
+                scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+                return False
+
+            # A lazy CPU test/deployment has no CUDA memory API to observe.
+            # Preserve the established CPU residency path while keeping CUDA
+            # startup fully lazy.
+            if not is_accelerator(target_model.device):
+                if residency_manager.activate():
+                    ensure_cache_management()
+                    scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+                    observe_memory()
+                return False
+
+            free = _sample_free_memory()
+            shadow_used = shadow_live_kv_bytes()
+            scheduler_metrics["shadow_pressure_samples"] += 1
+            residency_manager.counters["shadow_pressure_samples"] += 1
+            scheduler_metrics["shadow_live_kv_bytes"] = shadow_used
+            for key in ("shadow_live_kv_bytes_max", "max_gpu_resident_kv_bytes",
+                        "max_total_kv_plus_prefetch_bytes"):
+                scheduler_metrics[key] = max(scheduler_metrics.get(key, 0), shadow_used)
+            scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+            budget_trigger = (
+                shadow_used >= residency_manager.high_watermark_bytes()
+                or shadow_used + kv_growth_bytes > residency_manager.budget_bytes
+            )
+            emergency_trigger = free <= residency_manager.emergency_free_bytes
+            if not emergency_trigger and not budget_trigger:
+                return False
+
+            started = time.perf_counter()
+            # Set the anticipated tick before activation so diagnostics identify
+            # the first plan as tick 1 even though admission increments the
+            # shared clock after planning.
+            activation_tick = int(plan_sequence["tick"]) + 1
+            scheduler_metrics["lazy_activation_triggered"] = True
+            scheduler_metrics["lazy_activation_reason"] = (
+                "budget_and_emergency" if budget_trigger and emergency_trigger
+                else "budget" if budget_trigger else "emergency"
+            )
+            scheduler_metrics["lazy_activation_free_bytes"] = free
+            scheduler_metrics["lazy_activation_tick"] = activation_tick
+            plan_boundary_free["value"] = free
+            try:
+                if residency_manager.activate():
+                    ensure_cache_management()
+                elif not residency_manager.active:
+                    raise RuntimeError("KV residency activation did not enter ACTIVE")
+            except BaseException as exc:
+                # Never allow an activation failure to fall through to model
+                # execution with an untracked, over-pressure GPU.
+                raise RuntimeError("KV residency activation failed") from exc
+            scheduler_metrics["lazy_activation_latency_ms"] = (
+                time.perf_counter() - started) * 1000.0
+            scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+            return True
 
         def finish_cache_phase(batch):
             if not residency_manager.active:
@@ -2284,8 +1983,6 @@ class Decoding(ABC):
                 pid = req["proc_id"]
                 with cache_lock:
                     cache = kv_cache_manager._past_key_values[pid]
-                if compute_stream is not None:
-                    transfers.mark_computed(cache, producer_stream=compute_stream)
                 residency.bump_locked(pid)
                 try:
                     length = int(cache.get_seq_length())
@@ -2308,10 +2005,16 @@ class Decoding(ABC):
                 # Register their recency after creation as well, so new KV
                 # does not appear older than every previously used session.
                 residency_manager.note_used(pid, plan_sequence["tick"])
-                if residency_manager.victim_policy != "lru" and req.get("task_type") in {"prefill", "verify"}:
+                if specedge_inbox is None and req.get("task_type") in {"prefill", "verify"}:
+                    with accept_stats_lock:
+                        accepted, proposed = accept_stats.get(pid, (0, 0))
+                    # Match the scheduler's smoothed acceptance estimate.
+                    probability = ((accepted + 1.0) / (proposed + 1.0)
+                                   if proposed > 0 else 1.0)
                     residency_manager.note_request_cost(
                         pid, draft_total_time=req.get("lag", 0.0),
-                        transport_rtt=req.get("transport_rtt", 0.0))
+                        transport_rtt=req.get("transport_rtt", 0.0),
+                        accept_prob=probability)
                 if is_accelerator(target_model.device):
                     preloaded_gpu_pids.add(pid)
             scheduler_metrics["max_gpu_resident_kv_bytes"] = max(
@@ -2330,65 +2033,48 @@ class Decoding(ABC):
                 residency_manager.used_bytes() + prefetch_reserved,
             )
 
-        def budget_deficit(extra, guard_free):
-            h1_bytes = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-            needed = residency_manager.deficit_bytes(
-                extra, guard_free_bytes=None if paged else guard_free,
-                physical_extra_bytes=0 if paged else extra - h1_bytes)
-            if paged:
-                needed = max(needed, residency_manager.used_bytes() + extra
-                             - paged_pool.capacity * paged_pool.block_bytes)
-            return needed
+        def rebalance_cache_memory(batch_pids, *, min_free_bytes=0, min_kv_reclaim=0):
+            """Trim at high residency or on the 256 MiB free-memory emergency.
 
-        def rebalance_cache_memory(batch_pids, *, min_free_bytes=0, offload_pids=None,
-                                   budget_extra_bytes=0, prefetch_room=False, lock_wait_ms=None):
-            """Evict unprotected caches to cover the active policy's deficit."""
+            Restore estimates alone cannot start offloading below high. Read
+            free memory at the execution boundary so a planner sample from
+            the preceding forward cannot hide or prolong an emergency.
+            """
 
             if not residency_manager.active:
                 return 0
-            trace_rebalance = bool(getattr(DIAG, "final_dir", None))
-            started = time.perf_counter() if trace_rebalance else None
-            reason = ("batch_end" if offload_pids is not None else
-                      "prefetch_budget" if prefetch_room else "demand_budget")
-            pressure_check = offload_pids is None
-            guard_free = (target_free_memory() if pressure_check and not paged
-                          and is_accelerator(target_model.device) else None)
-            needed = None
-            extra_bytes = None
-            protected = None
-
-            def emit_rebalance(victims, evicted, freed_bytes):
-                if not trace_rebalance:
-                    return
-                DIAG.emit("kv_rebalance", reason=reason, duration_ms=(time.perf_counter() - started) * 1000,
-                          lock_wait_ms=lock_wait_ms, batch_sequences=len(batch_pids),
-                          protected_count=len(protected) if protected is not None else None,
-                          eligible_victim_count=victims, deficit_bytes=needed, extra_bytes=extra_bytes,
-                          residual_deficit_bytes=max(0, needed - freed_bytes) if needed is not None else None,
-                          guard_free_bytes=guard_free, evictions=evicted, evicted_bytes=freed_bytes)
-
-            if pressure_check:
-                extra_bytes = budget_extra_bytes
-                needed = budget_deficit(extra_bytes, guard_free)
-                if guard_free is not None:
-                    needed = max(needed, min_free_bytes - guard_free)
-                if needed <= 0:
-                    emit_rebalance(None, 0, 0)
-                    return 0
+            guard_free = None
+            if is_accelerator(target_model.device):
+                try:
+                    boundary_free = plan_boundary_free
+                except NameError:  # lightweight AST-based boundary tests
+                    boundary_free = None
+                guard_free = (boundary_free.pop("value", None)
+                              if boundary_free is not None else None)
+                if guard_free is None:
+                    guard_free, _ = accelerator_runtime(target_model.device).mem_get_info(target_model.device)
+                    if peer is not None:
+                        guard_free = min(guard_free, peer.call("free"))
+            restore_bytes = sum(
+                record.nbytes for record in (
+                    residency_manager.get(pid) for pid in batch_pids)
+                if record is not None and record.state != GPU_RESIDENT)
+            needed = max(min_kv_reclaim, residency_manager.deficit_bytes(restore_bytes, guard_free_bytes=guard_free))
+            if guard_free is not None:
+                needed = max(needed, min_free_bytes - guard_free)
+            if needed <= 0:
+                return 0
             emergency = (guard_free is not None
                          and guard_free < residency_manager.emergency_free_bytes)
             if emergency:
                 residency_manager.counters["emergency_eviction_rounds"] += 1
-            if offload_pids is not None:
-                # Called by the executor after rollback and version update.
-                victims = offload_pids
-            else:
-                protected = set(batch_pids) | residency.protected_snapshot()
-                victims = residency_manager.rank_victims(plan_sequence["tick"], exclude=protected)
+            protected = set(batch_pids) | residency.protected_snapshot()
+            victims = residency_manager.rank_victims(
+                plan_sequence["tick"], exclude=protected)
             evicted = 0
             freed_bytes = 0
             for pid in victims:
-                if needed is not None and freed_bytes >= needed:
+                if freed_bytes >= needed:
                     break
                 if not should_offload_target_cache(
                         "verify", pid=pid, memory_pressure=True, continuing=False):
@@ -2401,15 +2087,12 @@ class Decoding(ABC):
                     if cache is None:
                         residency_manager.force_state(pid, CPU_RESIDENT)
                         continue
-                    victim_bytes = record.gpu_nbytes
-                    snapshot = residency.snapshot_locked(pid, cache) if DIAG.final_dir else cache
                     residency_manager.transition(pid, EVICTION_PENDING)
                 try:
-                    # Prefetch-room victims belong to earlier plans and
-                    # already carry those plans' producer fences.
-                    if not prefetch_room:
-                        transfers.mark_computed(cache, producer_stream=compute_stream)
-                    ticket = transfers.submit_d2h(snapshot)
+                    # Record the producer event only when a copy actually
+                    # happens; a resident phase pays nothing.
+                    transfers.mark_computed(cache, producer_stream=compute_stream)
+                    ticket = transfers.submit_d2h(cache)
                 except BaseException as exc:
                     # Staying over budget is recoverable; a half-moved cache
                     # is not.  Restore the durable state and skip this victim.
@@ -2419,14 +2102,14 @@ class Decoding(ABC):
                     scheduler_metrics["kv_residency_eviction_errors"] = (
                         scheduler_metrics.get("kv_residency_eviction_errors", 0) + 1)
                     scheduler_metrics["kv_residency_last_error"] = str(exc)
-                    if offload_pids is not None:
-                        raise
                     continue
                 moved = ticket.destination_cache
                 with cache_lock:
                     if (residency_manager.get(pid) is not record
                             or kv_cache_manager._past_key_values.get(pid) is not cache):
                         continue
+                    if peer is not None:
+                        peer.call("evict", pid)
                     kv_cache_manager._past_key_values[pid] = moved
                     transfers.retain_cache(moved, owner=pid)
                     residency.bump_locked(pid)
@@ -2438,89 +2121,55 @@ class Decoding(ABC):
                         pass
                     record.cpu_valid_len = record.valid_len
                     record.version = residency.version(pid)
-                    if cuda_tp is not None:
-                        cuda_tp.send("evict", pid, record.valid_len, id(moved))
                     residency_manager.transition(pid, CPU_RESIDENT)
                     preloaded_gpu_pids.discard(pid)
                 evicted += 1
-                freed_bytes += victim_bytes
+                freed_bytes += record.gpu_nbytes
             if evicted:
                 residency_manager.counters["evictions"] += evicted
-                if window_round:
-                    DIAG.emit("window_kv_activity", evictions=evicted, evicted_bytes=freed_bytes,
-                              reclaim_requested_bytes=needed, reason=reason)
                 if emergency:
                     residency_manager.counters["emergency_evictions"] += evicted
                 scheduler_metrics["kv_residency_evictions"] = (
                     scheduler_metrics.get("kv_residency_evictions", 0) + evicted)
             elif emergency:
                 residency_manager.counters["emergency_blocked_rounds"] += 1
-            emit_rebalance(len(victims), evicted, freed_bytes)
+            if freed_bytes < min_kv_reclaim:
+                raise RuntimeError("SpecEdge could not reclaim space for its sealed KV batch")
             return evicted
 
-        def budget_extra_for(rows, *, count_pending=False):
-            """Peak new KV required by the active rows and outstanding H1 destinations."""
-            with cache_lock:
-                extra = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-                per_token = cache_bytes_per_token()
-                for req in rows:
-                    pid = req["proc_id"]
-                    record = residency_manager.get(pid)
-                    cached = record.nbytes if record is not None else 0
-                    if req["task_type"] == "prefill" and not req.get("_prefill_continuation", False):
-                        peak = req["draft_output"].shape[1] * per_token
-                    elif req.get("tail_only", False):
-                        peak = cached + req["draft_output"].shape[1] * per_token
-                    else:
-                        peak = max(cached, req["draft_output"].shape[1] * per_token)
-                    if paged and per_token:
-                        peak = paged_pool.rounded_bytes(peak // per_token)
-                    covered = 0
-                    if record is not None and record.state == GPU_RESIDENT:
-                        covered = record.gpu_nbytes
-                    elif h1_prefetch is not None:
-                        cache = kv_cache_manager._past_key_values.get(pid)
-                        if cache is not None:
-                            ticket = h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
-                            if ticket is not None and (count_pending or h1_prefetch.driver.ready(ticket)):
-                                covered = ticket.nbytes
-                    extra += max(0, peak - covered)
-                return extra
-
-        def discard_conflicting_prefetch(batch, extra, guard_free):
-            """Give live work priority over destinations predicted for other sessions."""
-            if not session_lookahead or not h1_prefetch.reserved_bytes:
-                return extra
-            deficit = budget_deficit(extra, guard_free)
-            if paged:
-                deficit = max(deficit, extra - h1_prefetch.reserved_bytes - paged_pool.available_bytes())
-            if deficit <= 0:
-                return extra
-            device_ready_only = bool(batch[0].get("_device_ready_plan"))
-            with cache_lock:
-                protected = residency.protected_snapshot()
-                unneeded = {pid for pid, ticket in h1_prefetch.tickets.items()
-                            if pid not in protected and (not device_ready_only or h1_prefetch.driver.ready(ticket))}
-            wait_ns = time.time_ns()
-            discarded = h1_prefetch.discard_candidates(unneeded, wait=not device_ready_only, max_bytes=deficit)
-            if discarded:
-                DIAG.kv_io_host_wait(wait_ns, "h2d", "live_batch_prefetch_reclaim")
-                return budget_extra_for(batch)
-            return extra
-
         # --------------------- 批量处理（Prefill / Verify） ----------------
-        def batch_kind(kinds):
-            kinds = set(kinds)
-            return next(iter(kinds)) if len(kinds) == 1 else "mixed"
+        def batch_kind(batch):
+            kind = batch[0]["task_type"]
+            return kind if all(req["task_type"] == kind for req in batch) else "mixed"
 
         def forward_shape(batch):
             return (
-                batch_kind(req["task_type"] for req in batch), len(batch),
+                batch_kind(batch), len(batch),
                 tuple(int(cost_features(req)[1]) for req in batch),
                 tuple(int(req.get("_cached_context", 0)) for req in batch),
                 str(target_model.dtype),
                 str(getattr(self.args, "target_attention_backend", "sdpa_per_sequence")),
             )
+
+        budgeted = sched_mode in {"fastsd", "specedge"}
+        scheduler_metrics["mixed_target_forwards"] = 0
+        budget_rounds = {}
+        if budgeted:
+            scheduler_metrics.update(effective_token_budget=int(self.args.token_budget),
+                                     actual_round_tokens=budget_rounds, max_actual_round_tokens=0,
+                                     continuation_forwards=0, partial_prefill_forwards=0)
+
+        def count_forward(batch, residuals):
+            if not budgeted:
+                return
+            round_id = batch[0]["_budget_round"]
+            total = budget_rounds.get(round_id, 0) + sum(int(x.shape[1]) for x in residuals)
+            if total > self.args.token_budget:
+                raise RuntimeError(f'round {round_id} exceeds token budget: {total} > {self.args.token_budget}')
+            budget_rounds[round_id] = total
+            scheduler_metrics["max_actual_round_tokens"] = max(total, scheduler_metrics["max_actual_round_tokens"])
+            scheduler_metrics["continuation_forwards"] += sum(r.get("_prefill_continuation", False) for r in batch)
+            scheduler_metrics["partial_prefill_forwards"] += sum(not r.get("_prefill_final", True) for r in batch)
 
         def handle_request_batch(batch: list[dict], return_responses: bool = False):
             proc_ids = [req["proc_id"] for req in batch]
@@ -2548,49 +2197,16 @@ class Decoding(ABC):
                 started = time.perf_counter()
                 # Evict before touching this batch: victims are chosen outside
                 # the active/reserved set and never include a batch pid.
-                if (h1_prefetch is not None and residency_manager.active and (paged or inline_budget_prefetch)
-                        and not batch[0].get("_device_ready_plan")):
-                    for pid in proc_ids:
-                        wait_ns = time.time_ns()
-                        if h1_prefetch.wait_for_candidate(pid):
-                            DIAG.kv_io_host_wait(wait_ns, "h2d", "paged_prefetch_wait" if paged
-                                                 else "budget_prefetch_wait")
-                if paged:
-                    lock_started = time.perf_counter()
-                    with budget_reclaim_lock:
-                        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
-                        extra = discard_conflicting_prefetch(batch, budget_extra_for(batch), None)
-                        with cache_lock:
-                            reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-                            demand = max(0, extra - reserved)
-                            paged_pool.protect_demand(demand)
-                        rebalance_cache_memory(proc_ids, budget_extra_bytes=extra, lock_wait_ms=lock_wait_ms)
-                        if paged_pool.available_bytes() < demand:
-                            wait_ns = time.time_ns()
-                            if transfers.drain_paged_offloads(paged_pool):
-                                DIAG.kv_io_host_wait(wait_ns, "d2h", "paged_reclaim")
-                            if h1_prefetch is not None and paged_pool.available_bytes(wait=True) < demand:
-                                wait_ns = time.time_ns()
-                                if h1_prefetch.reclaim_paged_candidates(paged_pool, demand, proc_ids):
-                                    DIAG.kv_io_host_wait(wait_ns, "h2d", "paged_reclaim")
-                elif residency_manager.active:
-                    lock_started = time.perf_counter()
-                    with budget_reclaim_lock:
-                        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
-                        extra = budget_extra_for(batch)
-                        if session_lookahead and h1_prefetch.reserved_bytes:
-                            extra = discard_conflicting_prefetch(batch, extra, target_free_memory())
-                        with cache_lock:
-                            required_free = prefetch_reclaim["required_free"]
-                            prefetch_reclaim["required_free"] = 0
-                        evicted = rebalance_cache_memory(proc_ids, budget_extra_bytes=extra,
-                                                         min_free_bytes=required_free, lock_wait_ms=lock_wait_ms)
-                        reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-                        if evicted and is_accelerator(target_model.device) and (
-                                target_free_memory() < extra - reserved + residency_manager.emergency_free_bytes):
-                            wait_ns = time.time_ns()
-                            if transfers.drain_offloads():
-                                DIAG.kv_io_host_wait(wait_ns, "d2h", "budget_demand_reclaim")
+                if h1_prefetch is not None:
+                    # Formal placement is owned by the executor. A speculative
+                    # memory shortage requests eviction at this safe boundary;
+                    # the worker skips rather than blocking this forward.
+                    with cache_lock:
+                        required_free = prefetch_reclaim["required_free"]
+                        prefetch_reclaim["required_free"] = 0
+                    rebalance_cache_memory(proc_ids, min_free_bytes=required_free)
+                elif specedge_inbox is None:
+                    rebalance_cache_memory(proc_ids)
                 for req in batch:
                     with cache_lock:
                         existing = kv_cache_manager._past_key_values.get(req["proc_id"])
@@ -2599,12 +2215,11 @@ class Decoding(ABC):
                 if residency_manager.active:
                     transfers.begin_execution(shape=forward_shape(batch))
                 with target_runtime.stream(compute_stream) if compute_stream is not None else nullcontext():
-                    result = _handle_request_batch_inner(batch, proc_ids)
+                    result = _handle_request_batch_inner(batch, True, requested_kv_batch_mode, proc_ids)
                     gpu_ms = sum(forward_measurements)
                     for req in batch:
                         io_stall = IOStall()
                         lease = req.pop("_io_restore_lease", None)
-                        h1_consumed = req.pop("_final_prefetch_ticket", None)
                         if req.pop("_io_restore_covered", False):
                             io_stall.record(0.0, restored=True)
                         elif lease is not None and lease.ticket.direction == "h2d" and lease.ticket.bytes_reserved:
@@ -2614,34 +2229,17 @@ class Decoding(ABC):
                             payload.update(forward_gpu_ms=gpu_ms,
                                 batch_start_delay_ms=req.get("_batch_start_delay_ms", 0.0))
                             payload.update(io_stall.fields())
-                            if DIAG.final_dir:
-                                queued_ns = req.get("_diag_http_queue_mono_ns")
-                                wait_ms = max(0, launch_ns - queued_ns) / 1_000_000 if queued_ns is not None else None
-                                if sched_mode in {"vanilla", "pipeline"}:
-                                    payload["target_queue_wait_ms"] = wait_ms
-                                DIAG.emit("target_queue", task_id=req.get("task_id"),
-                                          cache_owner=req["proc_id"], work_id=req.get("work_id"),
-                                          rpc_id=req.get("response_key"), task_type=req["task_type"],
-                                          enqueued_ns=queued_ns, launched_ns=launch_ns, wait_ms=wait_ms)
-                                used_ticket = h1_consumed or (lease.ticket if lease is not None else None)
-                                consumed = DIAG.ticket_fields(used_ticket) if used_ticket is not None else None
-                                cache_outcome = ("prefetch_hit" if h1_consumed else "demand_restore" if lease else
-                                                 "resident_hit" if req.get("_cached_context") else "new_cache")
-                                if consumed and "error" not in payload:
-                                    DIAG.emit("kv_consumed", **consumed, task_id=req.get("task_id"),
-                                              exposed_stall_ms=lease.io_stall_ms() if lease else 0.0)
-                                DIAG.emit("kv_state", task_id=req.get("task_id"), cache_owner=req["proc_id"],
-                                          outcome=cache_outcome, residency_active=residency_manager.active)
                             if specedge_inbox is not None:
-                                queued_ns = req.get("_diag_http_queue_mono_ns")
-                                if queued_ns is None:
-                                    queued_ns = round(req["worker_enqueue_monotonic"] * 1_000_000_000)
-                                payload["target_queue_wait_ms"] = max(0, launch_ns - queued_ns) / 1_000_000
                                 scheduler_metrics["demand_restore_stall_ms"] += io_stall.total_ms
-                    if specedge_inbox is None and not standard_sd:
+                                if req["task_type"] == "verify":
+                                    payload.update(
+                                        target_queue_wait_ms=(req["validate_admitted_at"] - req["worker_enqueue_monotonic"]) * 1000.0,
+                                        validate_prefill_ms=req["validate_prefill_ms"],
+                                    )
+                    if specedge_inbox is None:
                         rows = [cost_features(req) for req in batch]
                         with batch_cost_lock:
-                            batch_cost.observe(batch_kind(req["task_type"] for req in batch), rows,
+                            batch_cost.observe(batch_kind(batch), rows,
                                 gpu_ms / 1000 if compute_stream is not None else time.perf_counter() - started)
                 if not return_responses:
                     for req in batch:
@@ -2660,19 +2258,9 @@ class Decoding(ABC):
                                         verify_s=service, queue_s=max(0, elapsed - service)))
                                     scheduler_metrics["gamma_rounds"] = gamma_control.rounds
                                 payload["request_e2e_ms"] = elapsed * 1000.0
-                                if payload.get("stop_reason") == "eos":
-                                    eos_releases.add(req["proc_id"])
-                                    lifecycle.release(req["proc_id"])
                             response_queues[req.get("response_key", req["proc_id"])].put(payload)
-                if DIAG.final_dir:
-                    DIAG.emit("target_batch_done", start_ns=launch_ns, end_ns=time.monotonic_ns(),
-                              batch_size=len(batch), requests=[diag_req(r) for r in batch],
-                              gpu_kv_bytes=residency_manager.used_bytes() if residency_manager.active else None,
-                              h1_reserved_bytes=h1_prefetch.reserved_bytes if h1_prefetch is not None else None)
                 return result if return_responses else None
             finally:
-                if paged:
-                    paged_pool.protect_demand(0)
                 for lease in phase_leases:
                     transfers.release_consumer(lease, compute_stream=compute_stream)
                 for ticket in phase_prefetch_tickets:
@@ -2683,21 +2271,33 @@ class Decoding(ABC):
                     transfers.end_execution(compute_stream=compute_stream)
                 residency.deactivate(proc_ids)
 
-        def _handle_request_batch_inner(batch, proc_ids):
+        def _handle_request_batch_inner(
+            batch, return_responses, kv_batch_mode, proc_ids
+        ):
+            response_keys = {
+                req["proc_id"]: req.get("response_key", req["proc_id"])
+                for req in batch
+            }
             collected_responses = {}
+
+            def deliver(pid, payload):
+                if return_responses:
+                    collected_responses[pid] = payload
+                else:
+                    response_queues[response_keys.get(pid, pid)].put(payload)
             prefill_rows = [req["task_type"] == "prefill" for req in batch]
             fresh = [prefill and not req.get("_prefill_continuation", False)
                      for req, prefill in zip(batch, prefill_rows)]
             with cache_lock:
                 preloaded_gpu_pids.difference_update(proc_ids)
-                for pid, reset in zip(proc_ids, fresh):
-                    if reset:
-                        kv_cache_manager.reset(pid)
-                        transfers.release_cache(owner=pid)
+                reset_pids = [pid for pid, reset in zip(proc_ids, fresh) if reset]
+                if reset_pids:
+                    reset_target_caches(reset_pids)
 
             residuals = []
             for req, prefill, reset in zip(batch, prefill_rows, fresh):
-                cached_len = 0 if reset else int(acquire_cache(req).get_seq_length())
+                initial_bridge = specedge_inbox is not None and not prefill and req["prefix_len"] == 1
+                cached_len = 0 if reset or initial_bridge else int(acquire_cache(req).get_seq_length())
                 tokens = req["draft_output"]
                 if prefill:
                     tokens = tokens[:, cached_len:req["prefix_len"]]
@@ -2705,17 +2305,22 @@ class Decoding(ABC):
                     tokens = tokens[:, cached_len:]
                 residuals.append(tokens.to(target_model.device))
 
+            mixed = any(prefill_rows) and not all(prefill_rows)
             verify_start = time.perf_counter()
             gpu_start = gpu_end = None
             if not all(prefill_rows) and is_accelerator(target_model.device):
                 gpu_start, gpu_end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
                 gpu_start.record()
-            if requested_kv_batch_mode == "varlen":
-                timed_forward(varlen_generate, kv_cache_manager, target_model, residuals, proc_ids,
-                              tokenizer.pad_token_id, is_prefill=prefill_rows, sample_next=False)
+            count_forward(batch, residuals)
+            if kv_batch_mode == "varlen":
+                timed_forward(forward_varlen, kv_cache_manager, target_model, residuals, proc_ids,
+                              tokenizer.pad_token_id, is_prefill=prefill_rows if mixed else all(prefill_rows),
+                              sample_next=False, cache_only=specedge_inbox is not None and all(prefill_rows))
             else:
                 timed_forward(kv_cache_manager.forward_residuals, residuals, proc_ids,
                               tokenizer.pad_token_id, prefill_rows, sample_next=False)
+            if mixed:
+                scheduler_metrics["mixed_target_forwards"] += 1
             verify_gpu_ms = None
             if gpu_end is not None:
                 gpu_end.record()
@@ -2723,25 +2328,25 @@ class Decoding(ABC):
                 verify_gpu_ms = gpu_start.elapsed_time(gpu_end)
             verify_elapsed = time.perf_counter() - verify_start
 
-            # ---------- 逐样本接受 / 采样 ---------------------------------
-            for req, residual in zip(batch, residuals):
+            peer_crops = []
+            for req in batch:
                 pid = req["proc_id"]
                 prefix_len = req["prefix_len"]
-                if req["task_type"] == "prefill":
-                    # prefill 仅初始化 cache，回滚到 prefix 长度供下一轮 verify 使用
-                    kv_cache_manager.rollback(pid, prefix_len)
-                    committed_prefix_tokens[pid] = req["draft_output"][0, :prefix_len].tolist()
-                    collected_responses[pid] = {"status": "prefill_ok" if req.get("_prefill_final", True) else "prefill_partial"}
-                    continue
-
-                probs = kv_cache_manager._prob_history[pid]
                 tail_only = req.get("tail_only", False) or req.get("_chunked_internal", False)
-                x = residual if tail_only else req["draft_output"].to(target_model.device)
                 has_bridge_token = req.get("has_bridge_token", False)
                 req_gamma = min(
                     int(getattr(self.args, "max_tokens", 400) or 400),
                     max(1, _safe_int(req.get("gamma", self.args.gamma), default=self.args.gamma)),
                 )
+
+                if req["task_type"] == "prefill":
+                    # prefill 仅初始化 cache，回滚到 prefix 长度供下一轮 verify 使用
+                    kv_cache_manager.rollback(pid, prefix_len)
+                    peer_crops.append((pid, prefix_len))
+                    if specedge_inbox is None:
+                        committed_prefix_tokens[pid] = req["draft_output"][0, :prefix_len].tolist()
+                    deliver(pid, {"status": "prefill_ok" if req.get("_prefill_final", True) else "prefill_partial"})
+                    continue
 
                 # Verify either with the legacy strict-match rule or with the
                 # exact sparse rejection sampler.  ``target_rows`` contains
@@ -2751,19 +2356,25 @@ class Decoding(ABC):
                     req.get("verify_method", getattr(self.args, "verify_method", "rejection"))
                 ).lower()
                 mismatch_pos = None
+                x = req["draft_output"].to(target_model.device)
                 if tail_only:
                     tail_offset = 1 if has_bridge_token else 0
                     draft_tokens = x[:, tail_offset:tail_offset + req_gamma]
                 else:
                     draft_tokens = x[:, prefix_len:prefix_len + req_gamma]
-                target_rows = torch.cat(
-                    [
-                        kv_cache_manager.probability_rows(pid, verify_logit_position(prefix_len, i), verify_logit_position(prefix_len, i) + 1)[:, 0, :self.vocab_size]
-                        for i in range(req_gamma)
-                    ]
-                    + [probs[:, -1, :self.vocab_size]],
-                    dim=0,
-                ).float()
+                if verify_method == "target_match":
+                    # Validate forwards the last committed token plus the draft;
+                    # these rows include every candidate prediction and the bonus.
+                    target_rows = kv_cache_manager.probability_rows(pid, prefix_len - 1, prefix_len + req_gamma)[0]
+                else:
+                    target_rows = torch.cat(
+                        [
+                            kv_cache_manager.probability_rows(pid, verify_logit_position(prefix_len, i), verify_logit_position(prefix_len, i) + 1)[:, 0, :self.vocab_size]
+                            for i in range(req_gamma)
+                        ]
+                        + [kv_cache_manager._prob_history[pid][:, -1, :self.vocab_size]],
+                        dim=0,
+                    ).float()
 
                 debug_enabled = getattr(self.args, "debug_verify_tokens", False)
                 debug_max_steps = max(0, int(getattr(self.args, "debug_max_print_steps", 8)))
@@ -2780,7 +2391,13 @@ class Decoding(ABC):
                         f"prefix_len={prefix_len} ctx_ids={ctx_ids} ctx_text={ids_text_repr(ctx_ids)}",
                         3,
                     )
-                if verify_method == "rejection":
+                if verify_method == "target_match":
+                    selection = sample_with_generator(target_rows, generator=_sampling_generator(
+                        pid, req["sampling_seed"])).flatten().tolist()
+                    accepted_cnt, new_token = match_target_chain(draft_tokens.flatten().tolist(), selection)
+                    if accepted_cnt < req_gamma:
+                        mismatch_pos = prefix_len + accepted_cnt
+                elif verify_method == "rejection":
                     sparse_ids, sparse_probs = decode_sparse_block(
                         req.get("draft_prob_block"),
                         device=target_model.device,
@@ -2824,62 +2441,55 @@ class Decoding(ABC):
                         )
 
                 accepted_len = prefix_len + accepted_cnt
-                if new_token is not None:
-                    new_token = new_token.reshape(1, 1)
+                if verify_method != "target_match" and new_token is not None:
+                    new_token = int(new_token.item())
 
                 # Keep only accepted prefix in target cache.
                 # final_token will be consumed in the next verify call together with new draft tokens.
                 kv_cache_manager.rollback(pid, accepted_len)
+                peer_crops.append((pid, accepted_len))
 
                 # 更新统计并回传
                 with accept_stats_lock:
                     accept_stats[pid][0] += accepted_len - prefix_len
                     accept_stats[pid][1] += req_gamma
                     accept_stats_version[0] += 1
-                if pid in committed_prefix_tokens:
+                if verify_method == "target_match":
+                    committed_prefix_tokens[pid] = [*x[0].tolist()[1:1+accepted_cnt], new_token]
+                elif pid in committed_prefix_tokens:
                     if tail_only:
                         req_tokens = x[0].tolist()
                         draft_start_idx = 1 if has_bridge_token else 0
                         accepted_draft_tokens = req_tokens[draft_start_idx:draft_start_idx + accepted_cnt]
                         committed_prefix_tokens[pid].extend(accepted_draft_tokens)
                     if new_token is not None:
-                        committed_prefix_tokens[pid].append(int(new_token.item()))
+                        committed_prefix_tokens[pid].append(new_token)
                 else:
                     committed_prefix_tokens[pid] = x[0, :accepted_len].tolist()
                     if new_token is not None:
-                        committed_prefix_tokens[pid].append(int(new_token.item()))
+                        committed_prefix_tokens[pid].append(new_token)
                 if debug_enabled:
                     accepted_cnt = accepted_len - prefix_len
                     mismatch_info = mismatch_pos if mismatch_pos is not None else "none"
                     self.color_print(
                         f"[VERIFY][pid={pid}] prefix_len={prefix_len} accepted={accepted_cnt}/{req_gamma} "
                         f"accepted_len={accepted_len} mismatch_pos={mismatch_info} "
-                        f"new_token={token_repr(int(new_token.item())) if new_token is not None else '<deferred>'}",
+                        f"new_token={token_repr(new_token) if new_token is not None else '<deferred>'}",
                         2,
                     )
 
-                final_token = int(new_token.item()) if new_token is not None else None
-                response_payload = {
-                    "accepted": accepted_len,
-                    "final_token": final_token,
-                    "verify_ms": verify_elapsed * 1000.0,
-                    "verify_gpu_ms": verify_gpu_ms,
-                }
-                if eos_ids:
-                    suffix = draft_tokens[0, :accepted_cnt].tolist()
-                    if final_token is not None:
-                        suffix.append(final_token)
-                    for offset, token in enumerate(suffix):
-                        if token in eos_ids:
-                            # Keep the wire contract: accepted prefix plus a
-                            # final token, even inside an all-accepted chunk.
-                            response_payload.update(accepted=prefix_len + offset,
-                                                    final_token=token, stop_reason="eos")
-                            break
-                collected_responses[pid] = response_payload
+                response_payload = {"verify_ms": verify_elapsed * 1000.0, "verify_gpu_ms": verify_gpu_ms}
+                if verify_method == "target_match":
+                    response_payload["selection"] = selection
+                else:
+                    response_payload.update(accepted=accepted_len, final_token=new_token)
+                deliver(pid, response_payload)
 
+            if peer is not None:
+                peer.call("rollback", peer_crops)
+                peer.metrics["rollback_rows"] += len(peer_crops)
             finish_cache_phase(batch)
-            return collected_responses
+            return collected_responses if return_responses else None
 
         def accept_stats_snapshot():
             with accept_stats_lock:
@@ -2908,7 +2518,9 @@ class Decoding(ABC):
         # daemon worker performs the copies.  Execution re-derives
         # stale/load sets and refuses to touch active or reserved pids.
         prefetch_enabled = (
-            sched_mode == "fastsd" and fastsd_prefetch and not target_cache_offload_disabled()
+            fastsd_prefetch
+            and os.environ.get("FASTSD_DISABLE_TARGET_CACHE_OFFLOAD", "").lower()
+            not in {"1", "true", "yes", "on"}
         )
 
         def _cache_get(pid):
@@ -2932,24 +2544,12 @@ class Decoding(ABC):
 
         prefetch_worker = None
         if use_h1_prefetch:
-            if residency_manager.active and inline_budget_prefetch:
-                if not callable(getattr(H1Prefetcher, "budget_source", None)):
-                    raise RuntimeError(
-                        "FastSD budget prefetch requires H1Prefetcher.budget_source. "
-                        "Sync src/minimal_prefetch.py and src/engine.py from the same checkout."
-                    )
-            if cuda_tp is not None:
-                from .cuda_tp_service import DistributedH1Copy
-                copy_driver = DistributedH1Copy(target_model.device, cuda_tp)
-            else:
-                copy_driver = CudaH1Copy(target_model.device, devices=tp_devices)
             h1_prefetch = H1Prefetcher(
                 residency=residency, manager=residency_manager, get_cache=_cache_get,
-                driver=copy_driver, metrics=scheduler_metrics,
-                max_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2 // (tp_size if cuda_tp else 1),
+                driver=CudaH1Copy(target_model.device), metrics=scheduler_metrics,
+                max_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2 // kv_partitions,
                 tick=lambda: plan_sequence["tick"], reclaim=request_prefetch_reclaim,
-                thread_setup=_bind_target_device,
-                on_ready=(lambda: wake_event.set()) if session_lookahead else None)
+                thread_setup=_bind_target_device, peer=peer)
             prefetch_worker = prefetch_coordinator = h1_prefetch
         elif sched_mode == "fastsd":
             prefetch_worker = KVPrefetchWorker(
@@ -2975,8 +2575,6 @@ class Decoding(ABC):
 
         def _slice_request(item: WorkItem, sl):
             req = dict(item.request)
-            if prefetch_driven or inline_budget_prefetch:
-                req["_planned_h1"] = True
             source = req["draft_output"]
             req["_forward_tokens"] = sl.forward_token_count
             req["_cost_features"] = cost_features(item, sl)
@@ -3043,11 +2641,11 @@ class Decoding(ABC):
         default_profile = AcceptanceProfile()
 
         def candidate_value(item, sl, selected, items):
-            rows = [cost_features(items[s.work_id], s) for s in selected]
-            kind = batch_kind([item.task_type, *(s.task_type for s in selected)])
+            rows = [cost_features(items[s.work_id], s) for s in selected
+                    if s.task_type == item.task_type]
             features = cost_features(item, sl)
             with batch_cost_lock:
-                diag_raw_marginal = batch_cost.estimate(kind, rows + [features]) - batch_cost.estimate(kind, rows)
+                diag_raw_marginal = batch_cost.estimate(item.task_type, rows + [features]) - batch_cost.estimate(item.task_type, rows)
                 marginal = max(1e-6, diag_raw_marginal)
             if diag_raw_marginal <= 0 and DIAG.enabled and getattr(DIAG.context,"plan_kind","") == "admission":
                 DIAG.emit("nonpositive_cost_increment", plan_id=getattr(DIAG.context,"plan_id",None), work_id=item.work_id, raw_seconds=diag_raw_marginal)
@@ -3057,7 +2655,7 @@ class Decoding(ABC):
                 ready = (cache is not None and ticket is not None
                          and ticket.matches(residency.snapshot_locked(item.proc_id, cache))
                          and ticket.ready())
-            legacy = transfer_views(cache) if cache is not None else ()
+            legacy = cache.to_legacy_cache() if cache is not None else ()
             if legacy and legacy[0][0].device != target_model.device and not ready:
                 nbytes = sum(t.numel() * t.element_size() for layer in legacy for t in layer)
                 if ticket is not None:
@@ -3073,75 +2671,11 @@ class Decoding(ABC):
         def category_for(item):
             return length_classifier.category(item)
 
-        def paged_admission():
-            return PagedAdmissionBudget(paged_pool).admit if paged_pool is not None else None
-
-        def build_standard_sd_plan(*, lookahead=False, projected_plan=None):
-            started = time.perf_counter()
-            if not lookahead:
-                prepare_plan_boundary()
-            boundary_done = time.perf_counter()
-            # Insertion order is worker ingress order, even across task types.
-            pending = work_items.values()
-            cycle = scheduler_state["current_cycle"]
-            queues = None
-            if lookahead:
-                queues = getattr(projected_plan, "_prediction_queues", None)
-                if queues is None:
-                    queues = task_queues.snapshot()
-                if projected_plan is not None:
-                    queues = project_after_plan(queues, projected_plan)
-                    cycle = projected_plan.next_cycle
-                    projected_items = {item.work_id: item for categories in queues.values()
-                                       for items in categories.values() for item in items}
-                    pending = (projected_items[key] for key in work_items if key in projected_items)
-            stats = {}
-            plan = plan_standard_sd(
-                pending, batch_size=self.args.batch_size,
-                token_budget=self.args.token_budget, cycle=cycle,
-                admit_kv=paged_admission(), stats=stats if DIAG.final_dir or DIAG.enabled else None,
-            )
-            if lookahead:
-                plan._prediction_queues = queues
-            metric = "lookahead_ms" if lookahead else "plan_ms"
-            value = (time.perf_counter() - started) * 1000.0
-            scheduler_metrics[metric + "_total"] = scheduler_metrics.get(metric + "_total", 0) + value
-            scheduler_metrics[metric + "_count"] = scheduler_metrics.get(metric + "_count", 0) + 1
-            scheduler_metrics[metric + "_max"] = max(scheduler_metrics.get(metric + "_max", 0), value)
-            plan.ready_at = time.monotonic()
-            plan._diag_id = time.monotonic_ns()
-            DIAG.emit("plan_built", plan_id=plan._diag_id,
-                      plan_kind="lookahead" if lookahead else "standard_sd_admission",
-                      batch_planner="standard_sd_fifo", source_plan_id=getattr(projected_plan, "_diag_id", None),
-                      duration_ms=value, boundary_ms=(boundary_done - started) * 1000,
-                      queue_sort_ms=0.0, queue_count=len(work_items),
-                      selected=plan.selected_work_ids, used_tokens=plan.used_tokens, **stats)
-            return plan
-
-        def matching_h1_candidate(pid):
-            with cache_lock:
-                cache = kv_cache_manager._past_key_values.get(pid)
-                if cache is None:
-                    return None
-                return h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
-
-        def device_ready(item):
-            if item.task_type == "prefill" and item.cursor == 0:
-                return True
-            with cache_lock:
-                state = residency_manager.state_of(item.proc_id)
-                if state == GPU_RESIDENT:
-                    return True
-                ticket = matching_h1_candidate(item.proc_id) if state == CPU_RESIDENT else None
-                return ticket is not None and h1_prefetch.driver.ready(ticket)
-
         def build_plan(reserved_work_ids=(), cycle=None, cursor=None, projected_plan=None,
-                       diagnostic_kind=None, excluded_proc_ids=(), planning_time=None, *,
-                       device_ready_only=False, max_num_seqs=None):
+                       diagnostic_kind=None, excluded_proc_ids=(), planning_time=None):
             started = time.perf_counter()
             planning_time = time.monotonic() if planning_time is None else planning_time
-            lookahead = diagnostic_kind in {"lookahead", "lookahead_prefetch_driven"}
-            if not lookahead:
+            if diagnostic_kind != "lookahead":
                 # Residency activation and the free-memory guard happen at the
                 # plan boundary, before the planner can hand work to the
                 # executor.  Lookahead plans are diagnostic only and must not
@@ -3167,30 +2701,21 @@ class Decoding(ABC):
                         sample_pressure = None
                     if sample_pressure is not None:
                         sample_pressure()
-            boundary_done = time.perf_counter()
-            if projected_plan is None and not lookahead:
+            if projected_plan is None and diagnostic_kind != "lookahead":
                 _sort_queues_if_dirty(now=planning_time)
-            sort_done = time.perf_counter()
             projected_queues = getattr(projected_plan, "_prediction_queues", None)
             queues = projected_queues if projected_queues is not None else task_queues.snapshot()
             thresholds = dict(length_classifier.thresholds)
             frozen_category = lambda item: _length_category(
                 item.remaining_tokens, *thresholds[item.task_type])
             items = {item.work_id: item for cats in queues.values() for rows in cats.values() for item in rows}
-            cold_ready = {}
-            if device_ready_only:
-                cold_ready = {item.work_id: item.proc_id for item in items.values()
-                              if item.state == "ready" and not item.finished and item.timing_ready
-                              and item.remaining_tokens > 0 and not getattr(item, "cancel_pending", False)
-                              and not device_ready(item)}
-                reserved_work_ids = set(reserved_work_ids) | cold_ready.keys()
             DIAG.context.plan_kind = diagnostic_kind or ("lookahead" if projected_plan is not None else "admission")
             DIAG.context.plan_id = time.monotonic_ns()
             kwargs = dict(
                 token_budget=int(self.args.token_budget),
                 current_cycle=scheduler_state["current_cycle"] if cycle is None else cycle,
                 wrr_cursor=scheduler_state["wrr_cursor"] if cursor is None else cursor,
-                max_num_seqs=int(self.args.batch_size) if max_num_seqs is None else max_num_seqs,
+                max_num_seqs=int(self.args.batch_size),
                 min_prefill_chunk_tokens=int(self.args.min_prefill_chunk_tokens),
                 prefill_chunk_quantum=int(self.args.prefill_chunk_quantum),
                 accept_stats=accept_stats_snapshot(),
@@ -3199,15 +2724,17 @@ class Decoding(ABC):
                 selection_policy=getattr(self.args, "scheduler_policy", "legacy"),
                 latency_priority=bool(getattr(self.args, "enable_latency_priority", True)),
                 candidate_value=lambda item, sl, selected: candidate_value(item, sl, selected, items),
-                max_wait_s=float(getattr(self.args, "scheduler_max_wait_s", 1.0)))
-            if device_ready_only:
-                kwargs["backfill"] = True
-            if getattr(self.args, "target_attention_backend", "sdpa_per_sequence").endswith("_paged"):
-                kwargs["admit_kv"] = paged_admission()
-            if lookahead or projected_plan is not None:
+                max_wait_s=self.args.scheduler_max_wait_s)
+            if diagnostic_kind == "lookahead" or projected_plan is not None:
+                job = in_flight["job"] if projected_queues is None else None
+                applied_ids = (() if job is None or not job.verify_applied else
+                               tuple(sl.work_id for sl in job.plan.verify_slices))
                 plan = predict_next_plan(
                     queues, projected_plan, category_for=frozen_category,
-                    planning_time=planning_time, **kwargs)
+                    planning_time=planning_time,
+                    known_phase_results=None if job is None else dict(job.progress),
+                    completed_work_ids=() if job is None else set(job.completed),
+                    applied_work_ids=applied_ids, **kwargs)
             else:
                 plan = plan_iteration(queues, now=planning_time, **kwargs)
             metric = "lookahead_ms" if DIAG.context.plan_kind.startswith("lookahead") else "plan_ms"
@@ -3217,29 +2744,7 @@ class Decoding(ABC):
             scheduler_metrics[metric + "_max"] = max(scheduler_metrics.get(metric + "_max", 0), value)
             plan.ready_at = time.monotonic()
             plan._diag_id = DIAG.context.plan_id
-            plan._device_ready_plan = device_ready_only
-            plan._cold_ready_pids = set(cold_ready.values())
-            if diagnostic_kind != "lookahead_prefetch_driven" or plan.selected_work_ids:
-                ready_count = None
-                if getattr(DIAG, "final_dir", None) and not lookahead:
-                    reserved = set(reserved_work_ids)
-                    excluded = set(excluded_proc_ids)
-                    ready_count = sum(
-                        item.state == "ready" and not item.finished and not getattr(item, "cancel_pending", False)
-                        and item.timing_ready and item.remaining_tokens > 0 and work_id not in reserved
-                        and item.proc_id not in excluded
-                        for work_id, item in items.items()
-                    )
-                DIAG.emit("plan_built", plan_id=plan._diag_id, plan_kind=DIAG.context.plan_kind, duration_ms=value,
-                          source_plan_id=getattr(projected_plan, "_diag_id", None),
-                          boundary_ms=(boundary_done - started) * 1000,
-                          queue_sort_ms=(sort_done - boundary_done) * 1000, queue_count=len(items),
-                          selected=plan.selected_work_ids, used_tokens=plan.used_tokens, pending_ready_count=ready_count,
-                          device_ready_only=device_ready_only,
-                          cpu_kv_deferred=len(cold_ready),
-                          budget_left=plan.remaining_tokens, selected_count=len(plan.selected_work_ids),
-                          selected_verify_count=len(plan.verify_slices), selected_prefill_count=len(plan.prefill_slices),
-                          seal_reason=plan.seal_reason)
+            DIAG.emit("plan_built", plan_id=plan._diag_id, plan_kind=DIAG.context.plan_kind, duration_ms=value, queue_count=len(items), selected=plan.selected_work_ids, used_tokens=plan.used_tokens)
             return plan
 
         last_prediction = {"signature": None}
@@ -3254,7 +2759,6 @@ class Decoding(ABC):
         # lookahead's priority clock to the expected start of the next plan;
         # it does not change the scheduler's scoring formula.
         forward_time_state = {"seconds": None, "samples": 0}
-        prediction_state = {"batch": None}
 
         def observe_forward_duration(duration_s):
             duration = max(0.001, min(float(duration_s), 10.0))
@@ -3271,189 +2775,30 @@ class Decoding(ABC):
                 scheduler_metrics["batch_compute_total_s"] /
                 scheduler_metrics["batch_compute_samples"])
 
-        def prepare_budget_prefetch(plan, job, session_hints=()):
-            """Make room for every H1 restore in the predicted plan."""
-            if plan is None or h1_prefetch is None or not is_accelerator(target_model.device):
-                return False
-            slices = plan.ordered_slices
-            current_pids = set(job.reserved_pids) if job is not None else set()
-            current_rows = job.batch if job is not None else ()
-            protected = current_pids | {sl.proc_id for sl in slices}
-            allow_reclaim_wait = not session_lookahead or job is None
-            started = time.perf_counter()
-            with budget_reclaim_lock:
-                lock_wait_ms = (time.perf_counter() - started) * 1000
-                h1_prefetch.collect()
-                candidates = {}
-                required = set()
-                unavailable = set()
-                growth = 0
-                with cache_lock:
-                    per_token = cache_bytes_per_token()
-                    for sl in slices:
-                        pid = sl.proc_id
-                        record = residency_manager.get(pid)
-                        fresh = sl.task_type == "prefill" and sl.offset == 0
-                        if paged:
-                            if fresh or pid in current_pids:
-                                growth += paged_pool.rounded_bytes(sl.forward_token_count)
-                            else:
-                                length = record.valid_len if record is not None else 0
-                                growth += (paged_pool.rounded_bytes(length + sl.forward_token_count)
-                                           - paged_pool.rounded_bytes(length))
-                        else:
-                            growth += sl.forward_token_count * per_token
-                        # A projected continuation of an in-flight row will
-                        # inherit that row's GPU KV once its forward completes.
-                        if fresh or pid in current_pids or (record is not None and record.state == GPU_RESIDENT):
-                            continue
-                        if pid in required:
-                            continue
-                        required.add(pid)
-                        source, size = h1_prefetch.budget_source(pid)
-                        if source is None:
-                            unavailable.add(pid)
-                        elif size:
-                            candidates[pid] = (source, size)
-                if not required and not session_hints:
-                    return False
-
-                def extra_bytes():
-                    return budget_extra_for(current_rows, count_pending=True) + growth + restore_bytes
-
-                restore_bytes = sum(size for _, size in candidates.values())
-                extra = None
-                residual = None
-                evicted = 0
-                submitted = []
-                outcome = "complete"
-                if unavailable:
-                    outcome = "source_unavailable"
-                elif candidates:
-                    extra = extra_bytes()
-                    # Give up stale forecasts only when their reservations
-                    # would otherwise compete with the current or next plan.
-                    deficit = budget_deficit(extra, target_free_memory())
-                    if deficit:
-                        with cache_lock:
-                            superseded = {pid for pid, ticket in h1_prefetch.tickets.items()
-                                          if pid not in protected and
-                                          (allow_reclaim_wait or h1_prefetch.driver.ready(ticket))}
-                        wait_ns = time.time_ns()
-                        if h1_prefetch.discard_candidates(superseded, wait=allow_reclaim_wait, max_bytes=deficit):
-                            DIAG.kv_io_host_wait(wait_ns, "h2d", "budget_prefetch_reclaim")
-                        extra = extra_bytes()
-                    evicted = rebalance_cache_memory(protected, budget_extra_bytes=extra, prefetch_room=True,
-                                                     lock_wait_ms=lock_wait_ms)
-
-                    def remaining_deficit():
-                        free = target_free_memory()
-                        extra = extra_bytes()
-                        deficit = budget_deficit(extra, free)
-                        if paged:
-                            deficit = max(deficit, residency_manager.emergency_free_bytes - free,
-                                          extra - h1_prefetch.reserved_bytes - paged_pool.available_bytes())
-                        return deficit
-
-                    residual = remaining_deficit()
-                    if residual and allow_reclaim_wait and budget_deficit(extra_bytes(), None) == 0:
-                        # D2H publishes the CPU record before its device
-                        # allocation or pages become reusable.
-                        wait_ns = time.time_ns()
-                        drained = transfers.drain_offloads(pool=paged_pool if paged else None)
-                        if drained:
-                            DIAG.kv_io_host_wait(wait_ns, "d2h", "budget_prefetch_reclaim")
-                            residual = remaining_deficit()
-                        if not paged and residual and (drained or evicted):
-                            # Completed D2H may leave reusable blocks in the
-                            # caching allocator, outside mem_get_info's free bytes.
-                            empty_cache = getattr(target_runtime, "empty_cache", None)
-                            if empty_cache is not None:
-                                wait_ns = time.time_ns()
-                                empty_cache()
-                                DIAG.kv_io_host_wait(wait_ns, "d2h", "budget_prefetch_allocator_release")
-                                residual = remaining_deficit()
-                    if residual:
-                        outcome = "insufficient_space"
-                    else:
-                        for pid, (source, _) in candidates.items():
-                            if not h1_prefetch.prepare(pid, wait_for_source=True, budget_source=source):
-                                outcome = "submit_failed"
-                                break
-                            submitted.append(pid)
-                        if outcome != "complete":
-                            h1_prefetch.discard_candidates([*submitted, pid])
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                if required:
-                    scheduler_metrics["kv_prefetch_budget_checks"] += 1
-                    scheduler_metrics["kv_prefetch_budget_ms_total"] += elapsed_ms
-                    outcomes = scheduler_metrics.setdefault("kv_prefetch_budget_outcomes", {})
-                    outcomes[outcome] = outcomes.get(outcome, 0) + 1
-                    if window_round or DIAG.final_dir:
-                        DIAG.emit("window_kv_activity", reason="prefetch_budget_check", duration_ms=elapsed_ms,
-                                  plan_id=getattr(plan, "_diag_id", None), outcome=outcome,
-                                  required_copies=len(required), reused_copies=len(required) - len(candidates) - len(unavailable),
-                                  submitted_copies=len(submitted), required_proc_ids=sorted(required),
-                                  submitted_proc_ids=submitted, unavailable_proc_ids=sorted(unavailable),
-                                  restore_bytes=restore_bytes, extra_bytes=extra, residual_deficit_bytes=residual,
-                                  evicted=evicted, used_bytes=residency_manager.used_bytes(),
-                                  budget_bytes=residency_manager.budget_bytes)
-                if outcome != "complete":
-                    return False
-
-                hinted_copies = []
-                if session_hints:
-                    # Primary restores are now accounted for in reserved_bytes.
-                    # Additional forecasts use only spare capacity after both
-                    # batches' known growth. They never initiate eviction.
-                    reserved = h1_prefetch.reserved_bytes
-                    extra = budget_extra_for(current_rows, count_pending=True) + growth
-                    future_allocations = max(0, extra - reserved)
-                    free = target_free_memory() - residency_manager.emergency_free_bytes
-                    spare = min(residency_manager.budget_bytes - residency_manager.used_bytes() - extra,
-                                free if paged else free - future_allocations)
-                    if paged:
-                        spare = min(spare, paged_pool.available_bytes() - future_allocations)
-                    for pid in session_hints:
-                        if spare <= 0:
-                            break
-                        source, size = h1_prefetch.budget_source(pid)
-                        if source is None or not 0 < size <= spare:
-                            continue
-                        reserved_before = h1_prefetch.reserved_bytes
-                        if h1_prefetch.prepare(pid, budget_source=source):
-                            hinted_copies.append(pid)
-                        # A failed submission can retain a destination while DMA drains.
-                        spare -= max(0, h1_prefetch.reserved_bytes - reserved_before)
-                    if hinted_copies:
-                        scheduler_metrics["prefetch_session_copies"] = (
-                            scheduler_metrics.get("prefetch_session_copies", 0) + len(hinted_copies))
-                        DIAG.emit("window_kv_activity", reason="session_lookahead_prefetch",
-                                  plan_id=getattr(plan, "_diag_id", None), submitted_proc_ids=hinted_copies,
-                                  submitted_copies=len(hinted_copies))
-                return bool(submitted or hinted_copies)
-
         def refresh_prefetch():
-            """Plan future KV copies. Only the frozen experiment reuses the plan for admission."""
-            frozen = getattr(self.args, "freeze_prefetch_batch", False)
-            if snapshot_stop_requested() or not prefetch_enabled or not getattr(self.args, "kv_prefetch", True):
+            """Plan the projected next batch, but only while ACTIVE.
+
+            BYPASS must not build a lookahead plan, hash the queue or touch
+            the transfer registry: residency means there is nothing to move.
+            """
+
+
+            if not prefetch_enabled or not getattr(self.args, "kv_prefetch", True):
                 return
-            overlap_enabled = not use_h1_prefetch or (transfers.enabled and transfers.mode == "overlap")
-            if not overlap_enabled and not frozen:
+            if use_h1_prefetch and (not transfers.enabled or transfers.mode != "overlap"):
                 return
-            job = in_flight["job"]
-            if frozen and (job is None or prediction_state["batch"] is not None):
-                return
-            can_prefetch_kv = (overlap_enabled and residency_manager.active
-                               and residency_manager.cpu_resident_count() > 0)
-            if not can_prefetch_kv and not frozen:
+            if (not residency_manager.enabled
+                    or getattr(residency_manager, "shadow", False)
+                    or residency_manager.cpu_resident_count() == 0):
                 # Nothing is offloaded, so there is nothing to prefetch.
                 return
+            job = in_flight["job"]
             # O(1) signature: queue version + acceptance version + plan tick.
             signature = (
                 task_queues.version,
                 accept_stats_version[0],
                 plan_sequence["tick"],
+                bool(job and job.verify_applied),
             )
             if signature == last_prediction["signature"]:
                 return
@@ -3474,52 +2819,19 @@ class Decoding(ABC):
             predicted_plans = []
             projected = in_flight["plan"]
             step_gap = float(estimate) if estimate is not None else 0.0
-            prediction_tick = plan_sequence["tick"]
+            prediction_tick = int(plan_sequence["tick"])
             lookahead_rounds = 1 if use_h1_prefetch else PREFETCH_LOOKAHEAD_ROUNDS
             for step in range(1, lookahead_rounds + 1):
-                if fifo_planner:
-                    lookahead = build_standard_sd_plan(lookahead=True, projected_plan=projected)
-                else:
-                    lookahead = build_plan(
-                        projected_plan=projected,
-                        diagnostic_kind="lookahead_prefetch_driven" if frozen else "lookahead",
-                        planning_time=planning_time + step_gap * (step - 1),
-                    )
+                lookahead = build_plan(
+                    projected_plan=projected,
+                    diagnostic_kind="lookahead",
+                    planning_time=planning_time + step_gap * (step - 1),
+                )
                 scheduler_metrics["lookahead_build_count"] += 1
                 predicted_plans.append(lookahead)
                 projected = lookahead
                 if not lookahead.verify_proc_ids:
                     break
-
-            first_lookahead = predicted_plans[0] if predicted_plans else None
-            if frozen and first_lookahead is not None and first_lookahead.selected_work_ids:
-                prediction_state["batch"] = first_lookahead
-                scheduler_metrics["prefetch_driven_predictions"] += 1
-            if not can_prefetch_kv:
-                last_prediction["signature"] = signature
-                return
-
-            session_hints = []
-            if session_lookahead and job is not None and first_lookahead is not None:
-                # Real queued work has priority. Use the remaining forecast
-                # slots for likely future proposals from known sessions.
-                excluded = {item.proc_id for item in first_lookahead._all_items}
-                excluded.update(item.proc_id for item in task_queues.iter_items()
-                                if item.task_type == "prefill" and not item.finished)
-                excluded.update(lifecycle.pending)
-                excluded.update(eos_releases)
-                forecast = residency_manager.predict_sessions(
-                    first_lookahead.max_num_seqs - first_lookahead.slots_consumed,
-                    now=now, next_forward_at=planning_time, in_flight=job.reserved_pids, exclude=excluded)
-                session_hints = [pid for pid in forecast if pid not in job.reserved_pids
-                                 and residency_manager.state_of(pid) == CPU_RESIDENT]
-                forecast_size = first_lookahead.slots_consumed + len(forecast)
-                scheduler_metrics["prefetch_session_forecast_peak"] = max(
-                    scheduler_metrics.get("prefetch_session_forecast_peak", 0), forecast_size)
-                if forecast:
-                    DIAG.emit("window_kv_activity", reason="session_lookahead_prediction",
-                              plan_id=getattr(first_lookahead, "_diag_id", None),
-                              forecast_size=forecast_size, forecast_proc_ids=forecast, cpu_hint_count=len(session_hints))
 
             # Preserve planner order across all projected rounds; the worker
             # treats this sequence as its transfer priority.
@@ -3533,6 +2845,7 @@ class Decoding(ABC):
                         ordered_pids.append(pid)
                         horizons[pid] = horizon
 
+            first_lookahead = predicted_plans[0] if predicted_plans else None
             prediction_compare_state["pids"] = set(
                 first_lookahead.verify_proc_ids if first_lookahead is not None else ())
             # A prediction made at tick T for tick T+step is consumed when that
@@ -3552,7 +2865,6 @@ class Decoding(ABC):
             scheduler_metrics["prefetch_lookahead_effective_rounds"] = max(
                 scheduler_metrics.get("prefetch_lookahead_effective_rounds", 0),
                 len(predicted_plans))
-
             protected = residency.protected_snapshot()
             # Only a CPU-resident cache can be prefetched; issuing for a cache
             # already on the GPU would mint an empty ticket every plan.
@@ -3585,11 +2897,9 @@ class Decoding(ABC):
                           policy=getattr(self.args, "scheduler_policy", "legacy"))
             if not ordered_pids and not task_queues.has_live_task("verify"):
                 scheduler_metrics["prefetch_no_verify_candidates"] += 1
-            if inline_budget_prefetch:
-                submitted = prepare_budget_prefetch(first_lookahead, job, session_hints)
-            else:
-                submitted = prefetch_coordinator.refresh(safe_pids, prediction_tick=prediction_tick)
-            if submitted:
+            # One intent covers this pid set; the legacy worker decides
+            # how many tickets it can actually prepare.
+            if prefetch_coordinator.refresh(safe_pids, prediction_tick=prediction_tick):
                 scheduler_metrics["prefetch_intents_issued"] = (
                     scheduler_metrics.get("prefetch_intents_issued", 0) + 1)
             reserved_prefetch = (
@@ -3606,108 +2916,25 @@ class Decoding(ABC):
             last_prediction["signature"] = signature
             scheduler_metrics["prefetch_prediction_versions"] = scheduler_metrics.get("prefetch_prediction_versions", 0) + 1
 
-        def build_device_ready_plan():
-            plan = build_plan(device_ready_only=True)
-            if plan.selected_work_ids or not plan._cold_ready_pids:
-                return plan
-
-            # With no runnable device KV, try H1 before admitting a demand
-            # restore. A completed ticket wakes the idle control loop.
-            refresh_prefetch()
-            if any(matching_h1_candidate(pid) is not None for pid in plan._cold_ready_pids):
-                return plan
-
-            # Guarantee progress when a CPU source cannot be prefetched or
-            # the forecast does not fit. Never do this alongside ready rows.
-            scheduler_metrics["device_ready_idle_demand_plans"] = (
-                scheduler_metrics.get("device_ready_idle_demand_plans", 0) + 1)
-            return build_plan(max_num_seqs=1)
-
-        def predict_prefetch_driven_batch():
-            job = in_flight["job"]
-            if snapshot_stop_requested() or job is None or prediction_state["batch"] is not None:
-                return
-            now = time.monotonic()
-            estimate = forward_time_state["seconds"]
-            remaining = max(0.0, estimate - max(0.0, now - job.ready_at)) if estimate is not None else 0.0
-            plan = build_plan(
-                projected_plan=job.plan, diagnostic_kind="lookahead_prefetch_driven",
-                planning_time=now + remaining,
-            )
-            if not plan.selected_work_ids:
-                return
-            prediction_state["batch"] = plan
-            scheduler_metrics["prefetch_driven_predictions"] += 1
-            if h1_prefetch is None:
-                return
-            # Protect growth for both batches as well as GPU sources still
-            # retained by D2H. H1 independently checks device free memory.
-            growth = (job.plan.used_tokens + plan.used_tokens) * cache_bytes_per_token()
-            overlap_budget = residency_manager.budget_bytes - growth
-            for sl in plan.ordered_slices:
-                # A projected continuation can be selected, but its source
-                # may still be changing in the current plan.
-                if sl.proc_id in job.reserved_pids:
-                    continue
-                record = residency_manager.get(sl.proc_id)
-                if (record is None or record.state != CPU_RESIDENT
-                        or (sl.task_type == "prefill" and sl.offset == 0)):
-                    continue
-                with residency_manager.lock:
-                    # The executor may not have restored the current batch's
-                    # CPU-resident rows yet. Reserve their full restore footprint.
-                    restore_bytes = sum(current.nbytes for pid in job.reserved_pids
-                                        if (current := residency_manager.get(pid)) is not None
-                                        and current.state == CPU_RESIDENT)
-                    used_bytes = residency_manager.used_bytes()
-                peak_bytes = (used_bytes + restore_bytes + transfers.pending_d2h_bytes()
-                              + h1_prefetch.reserved_bytes + record.nbytes)
-                if peak_bytes <= overlap_budget and h1_prefetch.prepare(sl.proc_id, wait_for_source=True):
-                    scheduler_metrics["prefetch_driven_submitted_copies"] += 1
-
-        def build_prefetch_driven_plan():
-            frozen = prediction_state["batch"]
-            prediction_state["batch"] = None
-            if frozen is None:
-                return build_plan()
-
-            started = time.perf_counter()
-            plan = revalidate_batch(frozen, work_items)
-            scheduler_metrics["prefetch_driven_invalidated_slices"] += (
-                frozen.slots_consumed - plan.slots_consumed
-            )
-            if not plan.selected_work_ids:
-                return build_plan()
-
-            prepare_plan_boundary()
-            # Charge the original WRR visits for a dispatched plan, even
-            # when a slice became invalid. Do not backfill from the queue.
-            prediction_id = frozen._diag_id
-            scheduler_metrics["prefetch_driven_dispatches"] += 1
-            duration_ms = (time.perf_counter() - started) * 1000
-            scheduler_metrics["plan_ms_total"] += duration_ms
-            scheduler_metrics["plan_ms_count"] += 1
-            scheduler_metrics["plan_ms_max"] = max(scheduler_metrics["plan_ms_max"], duration_ms)
-            plan._diag_id = time.monotonic_ns()
-            plan.prediction_id = prediction_id
-            plan.ready_at = time.monotonic()
-            DIAG.emit("plan_built", plan_id=plan._diag_id, plan_kind="prefetch_driven_admission",
-                      duration_ms=duration_ms, prediction_id=prediction_id,
-                      selected=plan.selected_work_ids, used_tokens=plan.used_tokens,
-                      budget_left=plan.remaining_tokens, selected_count=len(plan.selected_work_ids),
-                      selected_verify_count=len(plan.verify_slices), selected_prefill_count=len(plan.prefill_slices))
-            return plan
-
         def submit_plan(plan):
             """Atomically admit the whole plan, then hand it to the executor."""
 
 
             item_by_id = {item.work_id: item for item in plan._selected_items}
-            batch = [_slice_request(item_by_id[sl.work_id], sl) for sl in plan.ordered_slices]
-            if getattr(plan, "_device_ready_plan", False):
-                for req in batch:
-                    req["_device_ready_plan"] = True
-            reserved_pids = {req["proc_id"] for req in batch}
+            verify_batch = [
+                _slice_request(item_by_id[sl.work_id], sl) for sl in plan.verify_slices
+            ]
+            prefill_batch = [
+                _slice_request(item_by_id[sl.work_id], sl) for sl in plan.prefill_slices
+            ]
+            for req in verify_batch + prefill_batch:
+                req["_budget_round"] = scheduler_metrics["actual_plans"] + 1
+            reserved_pids = {sl.proc_id for sl in plan.verify_slices} | {
+                sl.proc_id for sl in plan.prefill_slices
+            }
+            # Compare the lookahead prediction with the plan that actually
+            # got admitted.  This is separate from KV readiness: a correct
+            # prediction can still miss if the transfer arrives too late.
             actual_verify_pids = {sl.proc_id for sl in plan.verify_slices}
             predicted_pids = set(prediction_compare_state.get("pids") or ())
             if predicted_pids:
@@ -3722,9 +2949,8 @@ class Decoding(ABC):
                 scheduler_metrics["prefetch_prediction_wasted"] += len(prediction_wasted)
                 prediction_compare_state["pids"] = set()
 
-            current_tick = plan_sequence["tick"]
-            snapshots = list(prediction_snapshots.items())
-            for source_tick, horizon_plans in snapshots:
+            current_tick = int(plan_sequence["tick"])
+            for source_tick, horizon_plans in list(prediction_snapshots.items()):
                 delta = current_tick - source_tick + 1
                 if delta < 1:
                     continue
@@ -3745,7 +2971,7 @@ class Decoding(ABC):
                 bucket["misses"] += len(actual_verify_pids - horizon_pids)
                 bucket["wasted"] += len(horizon_pids - actual_verify_pids)
             ready_at = getattr(plan, "ready_at", time.monotonic())
-            DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in batch])
+            DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in verify_batch+prefill_batch])
             reserve_admission_plan(plan)
             dispatched_ns = time.monotonic_ns()
             for item in item_by_id.values():
@@ -3753,15 +2979,15 @@ class Decoding(ABC):
                 if enqueued_ns is not None and not hasattr(item, "target_queue_wait_ms"):
                     item.target_queue_wait_ms = max(0, dispatched_ns - enqueued_ns) / 1_000_000
             plan_sequence["tick"] += 1
-            if getattr(plan, "prediction_id", None) is not None:
-                DIAG.emit("prefetch_driven_dispatch", plan_id=plan._diag_id,
-                          prediction_id=plan.prediction_id, selected=plan.selected_work_ids)
             tickets = {}
-            if residency_manager.active:
+            managed = residency_manager.active
+            if managed:
                 transfers.admit()
-                with cache_lock:
-                    residency.reserve(reserved_pids)
-                    for req in batch:
+            with cache_lock:
+                # Admission protects session lifetime, even before KV offload activates.
+                residency.reserve(reserved_pids)
+                if managed:
+                    for req in verify_batch + prefill_batch:
                         pid = req["proc_id"]
                         req["_plan_ready_at"] = ready_at
                         req["_prediction_horizon"] = prediction_horizon_by_pid.get(pid)
@@ -3809,11 +3035,12 @@ class Decoding(ABC):
                                     )
                                     bucket[state_name] += 1
                                 tickets[pid] = req["_cache_ticket"] = ticket
-            else:
-                for req in batch:
-                    req["_plan_ready_at"] = ready_at
+                else:
+                    for req in verify_batch + prefill_batch:
+                        req["_plan_ready_at"] = ready_at
             job = _ExecutionJob(
-                plan=plan, item_by_id=item_by_id, batch=batch, reserved_pids=reserved_pids,
+                plan=plan, item_by_id=item_by_id, verify_batch=verify_batch,
+                prefill_batch=prefill_batch, reserved_pids=reserved_pids,
                 cache_tickets=tickets, ready_at=ready_at)
             in_flight["plan"] = plan
             in_flight["job"] = job
@@ -3823,52 +3050,31 @@ class Decoding(ABC):
                     refresh_prefetch()
                 executor.submit(job)
                 scheduler_metrics["actual_plans"] += 1
+                scheduler_metrics["verify_wait_rescues"] += int(plan.verify_wait_rescue)
             except BaseException:
                 in_flight["plan"] = None
                 in_flight["job"] = None
-                if residency_manager.active:
-                    residency.release(reserved_pids)
+                residency.release(reserved_pids)
+                if managed:
                     transfers.release_admission()
                     for ticket in tickets.values():
                         transfers.retire(ticket)
                 abort_admission_plan(plan)
                 raise
 
-        def run_target_batch(batch):
-            result = handle_request_batch(batch, return_responses=True)
-            if prefetch_driven and compute_stream is not None:
-                continuing = [pid for pid, response in result.items() if response.get("stop_reason") != "eos"]
-                if continuing:
-                    scheduler_metrics["batch_end_kv_offloads"] += rebalance_cache_memory((), offload_pids=continuing)
-            return result
-
+        # The Verify->Prefill phase protocol and the no_grad/energy wrapper
+        # live in scheduler_runtime so tests exercise the production executor.
         run_job = make_forward_job_runner(
             make_forward_batch_runner(
-                run_target_batch,
+                lambda batch: handle_request_batch(batch, return_responses=True),
                 on_batch_start=(
                     energy_service.enter_active if energy_service is not None else None
                 ),
                 on_batch_end=(
                     energy_service.exit_active if energy_service is not None else None
                 ),
-            ),
-            stop_requested=snapshot_stop_requested if snapshot_cancel_path else None,
+            )
         )
-
-        def run_prefetch_driven_job(job):
-            # Fence all successful H1 candidates before the forward. The
-            # normal restore path covers any rows with no candidate.
-            if h1_prefetch is not None and not snapshot_stop_requested():
-                for sl in job.plan.ordered_slices:
-                    if snapshot_stop_requested():
-                        break
-                    wait_started = time.monotonic()
-                    wait_epoch_ns = time.time_ns()
-                    if h1_prefetch.wait_for_candidate(sl.proc_id):
-                        scheduler_metrics["prefetch_driven_wait_ms"] += (time.monotonic() - wait_started) * 1000
-                        if DIAG.kv_io_traced:
-                            DIAG.kv_io_host_wait(wait_epoch_ns, "h2d", "prefetch_ready")
-            return run_job(job)
 
         def _retire_finished(job, completed):
             finished = set(completed)
@@ -3912,11 +3118,13 @@ class Decoding(ABC):
             scheduler_metrics["gamma_rounds"] = gamma_control.rounds
             return response
 
-        def _apply_verify(job, verify_responses):
+        def _apply_verify_phase(job, verify_responses):
             """Commit Verify progress and return responses to callers."""
 
+            if job.verify_applied:
+                return
             plan = job.plan
-            for sl in plan.verify_slices:
+            for sl, sliced_req in zip(plan.verify_slices, job.verify_batch):
                 item = job.item_by_id[sl.work_id]
                 if getattr(item, "cancel_pending", False):
                     item.finished = True
@@ -3931,22 +3139,26 @@ class Decoding(ABC):
                 for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                     setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(response.get(metric, 0.0)))
                 accumulate_io_stall(item, response)
+                physical_prefix = int(sliced_req["prefix_len"])
                 accepted = int(response["accepted"])
+                accepted_chunk = max(0, accepted - physical_prefix)
                 current_prefix = item.base_prefix_len + item.accepted_so_far
-                accepted_chunk = max(0, accepted - current_prefix)
                 item.cursor += accepted_chunk
                 item.accepted_so_far += accepted_chunk
                 job.progress[item.work_id] = accepted_chunk
-                target_eos = response.get("stop_reason") == "eos"
-                if target_eos or accepted_chunk < sl.draft_token_count or item.cursor >= item.total_tokens:
+                if accepted_chunk < sl.draft_token_count:
                     item.finished = True
                     job.completed.add(item.work_id)
                     response = dict(response)
                     response["accepted"] = item.base_prefix_len + item.accepted_so_far
                     response = finish_logical_verify(item, response)
-                    if target_eos:
-                        eos_releases.add(item.proc_id)
-                        lifecycle.release(item.proc_id)
+                    response_queues[item.response_key or item.proc_id].put(response)
+                elif item.cursor >= item.total_tokens:
+                    item.finished = True
+                    job.completed.add(item.work_id)
+                    response = dict(response)
+                    response["accepted"] = item.base_prefix_len + item.accepted_so_far
+                    response = finish_logical_verify(item, response)
                     response_queues[item.response_key or item.proc_id].put(response)
                 else:
                     # An all-accepted internal chunk is still one logical
@@ -3959,16 +3171,17 @@ class Decoding(ABC):
                     if item.proc_id in committed_prefix_tokens:
                         committed_prefix_tokens[item.proc_id] = committed_prefix_tokens[item.proc_id][:current_prefix + accepted_chunk]
                     scheduler_metrics["partial_verify"] += 1
+            job.verify_applied = True
 
-        def _apply_prefill(job, prefill_responses):
+        def _apply_prefill_phase(job, prefill_responses):
             plan = job.plan
             for sl in plan.prefill_slices:
                 item = job.item_by_id[sl.work_id]
                 item.cursor = sl.offset + sl.draft_token_count
-                response = prefill_responses[item.proc_id]
+                phase_response = prefill_responses.get(item.proc_id, {})
                 for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
-                    setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(response.get(metric, 0.0)))
-                accumulate_io_stall(item, response)
+                    setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(phase_response.get(metric, 0.0)))
+                accumulate_io_stall(item, phase_response)
                 scheduler_metrics["timing_ready_prefill_forwards"] += 1
                 if getattr(item, "cancel_pending", False):
                     # The cancel arrived after admission; the forward is not
@@ -3980,6 +3193,9 @@ class Decoding(ABC):
                 if item.cursor >= item.total_tokens:
                     item.finished = True
                     job.completed.add(item.work_id)
+                    response = prefill_responses.get(item.proc_id)
+                    if response is None:
+                        raise RuntimeError(f"missing prefill response for {item.work_id}")
                     for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                         response[metric] = getattr(item, metric + "_total", 0.0)
                     response.update(item.io_stall.fields())
@@ -3992,32 +3208,38 @@ class Decoding(ABC):
                 job.progress[sl.work_id] = sl.draft_token_count
 
         def apply_outcome(outcome):
-            """Apply every row, then commit the admitted plan once."""
+            """Control-owner body: apply one phase exactly once.
+
+            A Verify-only intermediate phase keeps the plan in flight; the
+            final phase commits progress, advances WR state and retires
+            terminated WorkItems.
+            """
+
             job = outcome.job
             plan = job.plan
             committed = False
             try:
                 if outcome.error is not None:
+                    abort_admission_plan(plan)
                     raise outcome.error
 
-                if outcome.cancelled:
-                    abort_admission_plan(plan)
-                    _retire_finished(job, job.completed)
+                if outcome.phase == "verify":
+                    # Verify always runs before Prefill, even when one plan
+                    # admits both types.  Each WorkItem appears at most once.
+                    _apply_verify_phase(job, outcome.verify_responses)
                     return
 
-                _apply_verify(job, outcome.responses)
-                _apply_prefill(job, outcome.responses)
-                if fifo_planner:
-                    commit_admission_plan(plan, completed_work_ids=job.completed, progress=job.progress)
-                else:
-                    commit_admission_progress(
-                        plan,
-                        task_queues,
-                        lambda plan, **kwargs: commit_admission_plan(plan,
-                            all_items=work_items.values(), category_for=category_for, **kwargs),
-                        completed_work_ids=job.completed,
-                        progress=job.progress,
-                    )
+                if not job.verify_applied and outcome.verify_responses:
+                    _apply_verify_phase(job, outcome.verify_responses)
+                _apply_prefill_phase(job, outcome.prefill_responses)
+                commit_admission_progress(
+                    plan,
+                    task_queues,
+                    lambda plan, **kwargs: commit_admission_plan(plan,
+                        all_items=work_items.values(), category_for=category_for, **kwargs),
+                    completed_work_ids=job.completed,
+                    progress=job.progress,
+                )
                 committed = True
 
                 scheduler_state["wrr_cursor"] = plan.next_wrr_cursor
@@ -4030,17 +3252,22 @@ class Decoding(ABC):
             except BaseException:
                 if not committed:
                     abort_admission_plan(plan)
-                raise
-            finally:
-                if committed:
-                    observe_forward_duration(time.monotonic() - job.ready_at)
+                # An intermediate-stage failure still ends this plan.
                 in_flight["plan"] = None
                 in_flight["job"] = None
                 residency.release(job.reserved_pids)
-                if residency_manager.active:
-                    transfers.release_admission()
-                    for ticket in job.cache_tickets.values():
-                        transfers.retire(ticket)
+                raise
+            finally:
+                if outcome.final or outcome.error is not None:
+                    if outcome.final and outcome.error is None:
+                        observe_forward_duration(time.monotonic() - job.ready_at)
+                    in_flight["plan"] = None
+                    in_flight["job"] = None
+                    residency.release(job.reserved_pids)
+                    if residency_manager.active:
+                        transfers.release_admission()
+                        for ticket in job.cache_tickets.values():
+                            transfers.retire(ticket)
 
         # ---------------------- 主循环 -------------------------------
 
@@ -4165,11 +3392,10 @@ class Decoding(ABC):
                 cycle=scheduler_state["current_cycle"],
                 work_id=work_id,
             )
-            if length_classifier is not None:
-                item.category = length_classifier.observe(item)
-                DIAG.emit("length_classification", work_id=work_id, task_type=item.task_type,
-                          task_tokens=item.total_tokens, category=item.category,
-                          thresholds=length_classifier.thresholds[item.task_type])
+            item.category = length_classifier.observe(item)
+            DIAG.emit("length_classification", work_id=work_id, task_type=item.task_type,
+                      task_tokens=item.total_tokens, category=item.category,
+                      thresholds=length_classifier.thresholds[item.task_type])
             update = pending_prefill_timing.pop(req["proc_id"], None)
             if update is not None:
                 req = dict(req)
@@ -4178,7 +3404,6 @@ class Decoding(ABC):
             work_items[work_id] = item
             task_queues.enqueue(item)
             DIAG.emit("scheduler_enqueue", **diag_item(item), queue_depth=len(work_items))
-
         def poll_ingress(timeout):
             """Drain bounded ingress; ``timeout=None`` is an event wait.
 
@@ -4191,8 +3416,6 @@ class Decoding(ABC):
             limit = max(1, int(self.args.batch_size) * 10)
             next_timeout = timeout
             while changed < limit:
-                if snapshot_stop_requested():
-                    raise ShutdownRequested
                 try:
                     if next_timeout is None:
                         req = request_queue.get()
@@ -4240,17 +3463,9 @@ class Decoding(ABC):
                 scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
                 scheduler_metrics["kv_residency"] = residency_manager.stats()
                 scheduler_metrics["attention_calls"] = kv_cache_manager.attention_calls
-                update_session_metrics()
                 workspace = kv_cache_manager._attention_workspace
                 if workspace is not None:
-                    shards = [item.snapshot() for item in workspace] if tp_devices else [workspace.snapshot()]
-                    scheduler_metrics["packed_attention"] = {
-                        key: sum(shard[key] for shard in shards) for key in shards[0]
-                    }
-                    if paged:
-                        scheduler_metrics["kv_peak_pages"] = paged_pool.peak_pages
-                    if tp_devices:
-                        scheduler_metrics["packed_attention_by_device"] = dict(zip(map(str, tp_devices), shards))
+                    scheduler_metrics["packed_attention"] = workspace.snapshot()
                 self.persist_target_metrics(status)
 
         def maintain_scheduler():
@@ -4266,88 +3481,108 @@ class Decoding(ABC):
                 },
             )
             scheduler_metrics["campaign_start_monotonic_s"] = time.monotonic()
-            scheduler_metrics["kv_eos_releases"] = 0
-            if residency_manager.active and not prefetch_driven:
-                scheduler_metrics["kv_offload_policy"] = "budget"
-            if inline_budget_prefetch:
-                scheduler_metrics.update(kv_prefetch_budget_checks=0, kv_prefetch_budget_ms_total=0.0)
-            if freeze_prefetch_batch:
-                scheduler_metrics.update(method="fastsd_frozen_batch", scheduler="frozen_batch",
-                                         prefetch_driven_predictions=0, prefetch_driven_dispatches=0,
-                                         prefetch_driven_invalidated_slices=0,
-                                         plan_ms_count=0, plan_ms_total=0.0, plan_ms_max=0.0)
-            if prefetch_driven:
-                scheduler_metrics.update(
-                    method="fastsd_prefetch_driven", scheduler="prefetch_driven",
-                    batch_size=self.args.batch_size, effective_token_budget=self.args.token_budget,
-                    kv_offload_policy="batch_end", prefetch_lookahead_rounds=1,
-                    prefetch_horizon_limit=1, prefetch_before_submit=False,
-                    prefetch_driven_predictions=0, prefetch_driven_dispatches=0,
-                    prefetch_driven_invalidated_slices=0, prefetch_driven_submitted_copies=0,
-                    prefetch_driven_wait_ms=0.0, batch_end_kv_offloads=0,
-                    lookahead_ms_count=0, lookahead_ms_total=0.0,
-                    plan_ms_count=0, plan_ms_total=0.0, plan_ms_max=0.0,
-                )
-            if standard_sd:
-                scheduler_metrics.update(
-                    method="standard_sd", scheduler="standard_sd", batch_size=self.args.batch_size,
-                    effective_token_budget=self.args.token_budget, predictive_kv_prefetch=False,
-                    kv_prefetch_effective_mode="disabled", prefetch_lookahead_rounds=0,
-                    prefetch_horizon_limit=0, prefetch_h2_max_pids=0, prefetch_before_submit=False,
-                )
             snapshot_scheduler(force=True)
             ready_callback = getattr(self, "_service_ready_callback", None)
             if ready_callback is not None:
                 ready_callback()
             if specedge_inbox is not None:
-                effective = dict(method="specedge_sched", scheduler="dynamic_fifo", batch_wait_ms=0,
-                    implementation="fastsd_shared_backend", baseline_scope="server_scheduler_only",
-                    admission_limit="batch_size_only", effective_token_budget=None,
-                    prefill_protocol="fastsd_separate_rpc", phase_order="serial_prefill_then_batched_verify",
-                    draft_structure="single_chain", gamma_adaptation=False, gamma=self.args.gamma,
+                kv_bytes_per_token = (2 * len(target_model.model.layers) * attention_head_counts(target_model)[1]
+                                      * target_model.model.layers[0].self_attn.head_dim * target_model.dtype.itemsize)
+                effective = dict(method="specedge", scheduler="dynamic_fifo", batch_wait_ms=0,
+                    implementation="specedge_validate_chain_v1", backend="fastsd_shared_backend",
+                    baseline_scope="end_to_end_single_chain", upstream_commit="1edcaf02ffc41a7b57726450c5357ed216a3b9bc",
+                    admission_limit="batch_size_new_tokens_and_resident_kv", effective_token_budget=self.args.token_budget,
+                    prefill_protocol="first_validate", phase_order="serial_prefill_then_batched_verify",
+                    verify_method="target_match", draft_structure="single_chain", gamma_adaptation=False, gamma=self.args.gamma,
                     batch_size=self.args.batch_size, kv_prefetch_requested=prefetch_requested,
+                    kv_budget_bytes_per_rank=residency_manager.budget_bytes, kv_bytes_per_token_per_rank=kv_bytes_per_token,
                     predictive_kv_prefetch=False, device=str(target_model.device), dtype=str(target_model.dtype),
                     memory_adaptation="lru_demand" if residency_manager.enabled else "resident")
                 self.color_print(json.dumps(effective), 3)
                 scheduler_metrics.update(effective)
                 scheduler_metrics.update(prefetch_lookahead_rounds=0, prefetch_horizon_limit=0,
                     admission_batches=0, admitted_requests=0, prefill_forwards=0, verify_forwards=0,
-                    verify_rows=0, query_tokens=0, demand_restore_stall_ms=0.0)
+                    verify_rows=0, query_tokens=0, demand_restore_stall_ms=0.0,
+                    max_validate_batch_size=0, max_projected_resident_kv_bytes=0, validate_seal_reasons={})
 
                 def reply_error(req, error):
                     response_queues[req.get("response_key", req["proc_id"])].put({"error": error})
 
                 def admit(req):
-                    lifecycle.touch(req["proc_id"])
-                    req = canonicalize_ingress(req)
-                    if req and req["task_type"] == "verify" and req["proc_id"] not in kv_cache_manager._past_key_values:
-                        reply_error(req, "session has no target cache; prefill required")
+                    pid = req["proc_id"]
+                    prompt = req["prefill_tokens"]
+                    draft = req["draft_output"]
+                    if any(not 0 <= token < self.vocab_size for row in (prompt or (), draft) for token in row):
+                        reply_error(req, "Validate token is outside the shared model vocabulary")
                         return None
+                    existing = kv_cache_manager._past_key_values.get(pid)
+                    if prompt is not None:
+                        if existing is not None:
+                            reply_error(req, "session already has target KV; prompt is only sent on first Validate")
+                            return None
+                        req["prefill_tokens"] = torch.tensor([prompt], dtype=torch.long)
+                    elif (existing is None or existing.get_seq_length() != req["prefix_len"] - 1
+                          or committed_prefix_tokens[pid][-1] != draft[0]):
+                        reply_error(req, "Validate prefix or bridge does not match the committed target state")
+                        return None
+                    lifecycle.touch(pid)
+                    req["draft_output"] = torch.tensor([draft], dtype=torch.long)
+                    req["prefill_offset"] = 0
+                    req["validate_prefill_ms"] = 0.0
+                    req["validate_peak_kv_bytes"] = (req["prefix_len"] + req["gamma"]) * kv_bytes_per_token
                     return req
 
                 def control(msg):
-                    if msg["control_type"] in {"session_release", "prefill_cancel"}:
+                    if msg["control_type"] == "session_release":
                         lifecycle.release(msg["proc_id"], msg.get("response_key"))
                         flush_session_releases()
-                    elif msg["control_type"] != "prefill_timing":
-                        reply_error(msg, "unknown control message")
+                    else:
+                        reply_error(msg, "unknown SpecEdge control message")
 
                 def execute(phase):
                     if energy_service is not None:
                         energy_service.enter_active()
                     try:
                         plan_sequence["tick"] += 1
-                        prepare_plan_boundary()
-                        handle_request_batch(phase)
+                        prefill = phase[0]["task_type"] == "prefill"
+                        pids = [req["proc_id"] for req in phase]
+                        growth_bytes = 0
                         for req in phase:
-                            lifecycle.touch(req["proc_id"])
+                            cache = kv_cache_manager._past_key_values.get(req["proc_id"])
+                            record = residency_manager.get(req["proc_id"])
+                            resident_len = (cache.get_seq_length() if cache is not None and
+                                (record is None or record.state == GPU_RESIDENT) else 0)
+                            # Include the full restore for CPU-resident rows and
+                            # all query positions before rejection/rollback.
+                            peak_len = req["prefix_len"] + (0 if prefill else req["gamma"])
+                            growth_bytes += (peak_len - resident_len) * kv_bytes_per_token
+                        prepare_plan_boundary(kv_growth_bytes=growth_bytes)
+                        if residency_manager.active:
+                            budget = residency_manager.budget_bytes
+                            reclaim = residency_manager.used_bytes() + growth_bytes - budget
+                            rebalance_cache_memory(pids, min_kv_reclaim=reclaim)
+                            projected = residency_manager.used_bytes() + growth_bytes
+                            if projected > budget:
+                                raise RuntimeError(f"SpecEdge cannot reclaim enough KV: {projected} > {budget} bytes per rank")
+                        else:
+                            projected = scheduler_metrics["shadow_live_kv_bytes"] + growth_bytes if residency_manager.enabled else 0
+                        scheduler_metrics["max_projected_resident_kv_bytes"] = max(
+                            scheduler_metrics["max_projected_resident_kv_bytes"], projected)
+                        handle_request_batch(phase, return_responses=prefill)
+                        for pid in pids:
+                            lifecycle.touch(pid)
                     finally:
                         if energy_service is not None:
                             energy_service.exit_active()
 
                 def sealed(batch_id, requests, reason, at):
+                    for req in requests:
+                        req.setdefault("validate_admitted_at", at)
+                    reasons = scheduler_metrics["validate_seal_reasons"]
+                    reasons[reason] = reasons.get(reason, 0) + 1
                     scheduler_metrics["admission_batches"] += 1
                     scheduler_metrics["admitted_requests"] += len(requests)
+                    scheduler_metrics["max_validate_batch_size"] = max(scheduler_metrics["max_validate_batch_size"], len(requests))
                     if DIAG.enabled:
                         DIAG.emit("specedge_seal", batch_id=batch_id, reason=reason, at=at,
                             requests=[{**diag_req(r), "response_key": r.get("response_key"),
@@ -4367,20 +3602,24 @@ class Decoding(ABC):
                         DIAG.emit("specedge_phase", batch_id=batch_id, phase=kind, query_tokens=tokens,
                             enqueue_seq=[r["worker_enqueue_seq"] for r in phase], started=started, ended=ended)
 
+                def maintain_specedge():
+                    flush_session_releases()
+                    snapshot_scheduler()
+
                 snapshot_scheduler(force=True)
                 ingress_relay = IngressRelay(request_queue, wake_event, destination=specedge_inbox)
                 ingress_relay.start()
                 run_dynamic_fifo(specedge_inbox, self.args.batch_size, admit=admit, execute=execute,
+                    token_budget=self.args.token_budget, kv_budget_bytes=residency_manager.budget_bytes,
                     reserve=residency.reserve, release=residency.release, reject=reply_error,
-                    control=control, maintenance=maintain_scheduler, sealed=sealed, phase_done=phase_done,
-                    stop_requested=snapshot_stop_requested)
+                    control=control, maintenance=maintain_specedge, sealed=sealed, phase_done=phase_done)
                 return
             if sched_mode in {"pipeline", "vanilla"}:
                 while True:
                     snapshot_scheduler()
                     try:
                         req = request_queue.get(timeout=0.01)
-                        if req is None or snapshot_stop_requested():
+                        if req is None:
                             return
                         if isinstance(req, dict) and req.get("control_type") == "prefill_timing":
                             # A timing update is meaningful only to FastSD;
@@ -4416,13 +3655,7 @@ class Decoding(ABC):
                             else:
                                 ensure_cache_management()
                                 observe_memory()
-                            if DIAG.final_dir:
-                                DIAG.emit("plan_built", plan_kind="singleton_fcfs", queue_count=None,
-                                          duration_ms=(time.monotonic() - req["_plan_ready_at"]) * 1000,
-                                          selected=[req.get("task_id")])
                             handle_request_batch([req])
-                            if eos_releases:
-                                flush_session_releases()
                         finally:
                             if energy_service is not None:
                                 energy_service.exit_active()
@@ -4430,43 +3663,35 @@ class Decoding(ABC):
                         flush_session_releases()
                 return
 
-            # The shared batching runtime drains ingress while the single
-            # executor runs forwards. FastSD can also use this time to prefetch.
+            # FastSD: one control owner (this thread) continuously accepts
+            # ingress, one executor thread runs the single model forward path,
+            # and one worker thread moves KV caches.  The control owner spends
+            # the forward window updating queues and prefetch intent instead of
+            # being blocked inside the model call.
             ingress_relay = IngressRelay(request_queue, wake_event)
             request_queue = ingress_relay.queue
             ingress_relay.start()
             executor = SinglePlanExecutor(
-                run_prefetch_driven_job if prefetch_driven else run_job,
+                run_job,
                 name="fastsd-target-executor",
                 thread_setup=_bind_target_device,
                 wake_event=wake_event,
             )
             executor.start()
-            if prefetch_driven:
-                admission_planner = build_prefetch_driven_plan
-                prefetch_callback = predict_prefetch_driven_batch
-            else:
-                admission_planner = (build_standard_sd_plan if fifo_planner else
-                                     build_prefetch_driven_plan if freeze_prefetch_batch else
-                                     build_device_ready_plan if session_lookahead else build_plan)
-                prefetch_callback = refresh_prefetch
             # The KV prefetch thread is started lazily by the residency
             # manager, on the first BYPASS -> ACTIVE transition.
             runtime = TargetSchedulerRuntime(
                 executor=executor,
                 queues=task_queues,
                 poll_ingress=poll_ingress,
-                build_plan=lambda: None if snapshot_stop_requested() else admission_planner(),
+                build_plan=build_plan,
                 submit_plan=submit_plan,
                 apply_outcome=apply_outcome,
-                refresh_prefetch=prefetch_callback,
+                refresh_prefetch=refresh_prefetch,
                 metrics=scheduler_metrics,
                 terminate_unrunnable=terminate_pending_work,
                 wake_event=wake_event,
                 maintenance=maintain_scheduler,
-                build_shutdown_plan=(lambda: None if snapshot_stop_requested() else
-                                     build_plan())
-                if session_lookahead else None,
             )
             runtime.run()
         except BaseException as error:
@@ -4474,7 +3699,7 @@ class Decoding(ABC):
             raise
         finally:
             scheduler_metrics["campaign_end_monotonic_s"] = time.monotonic()
-            snapshot_scheduler("draining" if runtime_error is None else "partial", force=True)
+            snapshot_scheduler("draining", force=True)
             # Stop worker threads before declaring cleanup complete.  A model
             # forward and a cache copy are not interruptible, so wait for the
             # actual call to return rather than releasing its cache leases
@@ -4520,7 +3745,8 @@ class Decoding(ABC):
             scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
             scheduler_metrics["prefetch_bytes_by_horizon"] = dict(transfers.metrics["prefetch_bytes_by_horizon"])
             scheduler_metrics["kv_residency"] = residency_manager.stats()
-            # Stable aliases for transfer reports.
+            scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
+            # Stable aliases used by the lazy-activation diagnostics contract.
             for transfer_key in ("h2d_bytes", "d2h_bytes", "copies"):
                 scheduler_metrics[transfer_key] = int(
                     transfers.metrics.get(transfer_key, 0) or 0
@@ -4528,9 +3754,7 @@ class Decoding(ABC):
             scheduler_metrics["prefetch_ready"] = scheduler_metrics.get("prefetch_ready_hit", 0)
             scheduler_metrics["prefetch_candidates"] = scheduler_metrics.get("prefetch_candidates", 0)
             scheduler_metrics["kv_overlap_controller"] = transfers.controller_status()
-            scheduler_metrics["kv_prefetch_effective_mode"] = (
-                "disabled" if not prefetch_requested or standard_sd or specedge_inbox is not None else transfers.mode
-            )
+            scheduler_metrics["kv_prefetch_effective_mode"] = ("disabled" if specedge_inbox is not None else transfers.mode)
             actual_plans = scheduler_metrics["actual_plans"]
             ready = scheduler_metrics["prefetch_ready_hit"]
             scheduler_metrics["ready_per_actual_plan"] = ready / actual_plans if actual_plans else None
@@ -4569,8 +3793,20 @@ class Decoding(ABC):
                 bucket["coverage_per_actual_plan"] = bucket["plans"] / actual_plans if actual_plans else None
                 bucket["hits_per_actual_plan"] = bucket["hits"] / actual_plans if actual_plans else None
             scheduler_metrics["batch_cost_profiles"] = {str(k): v for k, v in batch_cost.table.items()}
-            scheduler_metrics["target_tp"] = target_tp_metrics(target_model, tp_size, tp_gpus)
-            self.persist_target_metrics("draining" if runtime_error is None else "partial", error=runtime_error)
+            scheduler_metrics["target_tp"] = {
+                "size": tp_size,
+                "gpus": tp_gpus,
+                "max_memory": memory_snapshot(tp_gpus, device=target_model.device),
+                "nccl_peak_bytes": None,
+                "collective_strategy": ("single_process_ffn_partition_via_host" if os.environ.get("FASTSD_TP_IMPL")=="split_qwen_ffn" else "transformers_tp_plan_auto") if tp_size > 1 else "single_gpu",
+                "partitioned_components": (["mlp"] if os.environ.get("FASTSD_TP_IMPL")=="split_qwen_ffn" else ["q_proj", "k_proj", "v_proj", "mlp", "kv_heads"]) if tp_size > 1 else [],
+                "layer_collective": ("sum_via_host" if os.environ.get("FASTSD_TP_IMPL")=="split_qwen_ffn" else "all_reduce") if tp_size > 1 else None,
+                "embedding_lm_head": ("gpu0" if os.environ.get("FASTSD_TP_IMPL")=="split_qwen_ffn" else "native_tp_plan") if tp_size > 1 else "single_gpu",
+            }
+            if peer is not None:
+                scheduler_metrics["target_tp"].update(peer.layout, metrics=dict(peer.metrics),
+                                                       collective_strategy="local_hccl")
+            self.persist_target_metrics("draining")
             self._stop_energy_campaign(
                 energy_service,
                 energy_campaign_started,
@@ -4582,10 +3818,7 @@ class Decoding(ABC):
             if energy_service is not None:
                 energy_service.shutdown()
 
-            if DIAG.final_dir:
-                DIAG.close()
-            final_status = "partial" if runtime_error is not None else "draining" if cuda_tp else "complete"
-            self.persist_target_metrics(final_status, error=runtime_error)
+            self.persist_target_metrics("complete" if runtime_error is None else "partial", error=runtime_error)
 
 
     @torch.no_grad()
@@ -4929,5 +4162,5 @@ class Decoding(ABC):
 
     def color_print(self, content: str, color_number: int=4):
         """print content with color. Some color numbers are listed: Gray: 0, Red: 1, Green: 2, Yellow: 3, Blue: 4."""
-        if self.accelerator is None or self.accelerator.is_main_process:
+        if self.accelerator.is_main_process:
             print(f"\033[9{color_number}m{content}\033[0m")

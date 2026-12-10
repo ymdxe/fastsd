@@ -35,7 +35,7 @@ def _wait_setting(name, default):
 # T0=0 preserves the original exp(lambda*t) policy. A positive T0 explicitly
 # enables the experimental continuous linear segment; no scheduler rewrite.
 WAIT_LINEAR_UNTIL_S = _wait_setting("FASTSD_WAIT_LINEAR_UNTIL_S", 0.0)
-WAIT_LAMBDA_DEFAULT = _wait_setting("FASTSD_WAIT_LAMBDA", 0.01)
+WAIT_LAMBDA_DEFAULT = _wait_setting("FASTSD_WAIT_LAMBDA", 0.1)
 WAIT_LINEAR_ALPHA = (None if not os.environ.get("FASTSD_WAIT_LINEAR_ALPHA", "").strip()
                      else _wait_setting("FASTSD_WAIT_LINEAR_ALPHA", 0.0))
 
@@ -430,13 +430,14 @@ class AdmissionPlan:
     start_cycle: int = 0
     plan_ms: float = 0.0
     seal_reason: str = ""
+    verify_wait_rescue: bool = False
     prediction_assumptions: dict[str, str] = field(default_factory=dict)
     _prediction_queues: dict | None = field(default=None, repr=False)
     _committed: bool = field(default=False, repr=False)
 
     @property
     def ordered_slices(self):
-        """Execution rows in admission order."""
+        """Slices in successful WRR visit order, before execution phase grouping."""
         by_id = {sl.work_id: sl for sl in self.verify_slices + self.prefill_slices}
         return [by_id[work_id] for work_id in self.selected_work_ids]
 
@@ -603,10 +604,8 @@ def plan_iteration(
     excluded_proc_ids: Iterable[Any] = (),
     selection_policy: str = "legacy",
     candidate_value=None,
-    max_wait_s: float = 1.0,
+    max_wait_s: float | None = None,
     latency_priority: bool = True,
-    admit_kv=None,
-    backfill: bool = False,
 ) -> AdmissionPlan:
     """Build an admission plan without mutating queues or WorkItems.
 
@@ -646,6 +645,8 @@ def plan_iteration(
     selected_items = []
     visit_ids = []
     seal_reason = ""
+    verify_wait_rescue = False
+    progress_max_wait_s = 1.0 if max_wait_s is None else max_wait_s
 
     while used < token_budget and len(selected) < max_num_seqs:
         visit_steps = 1
@@ -666,8 +667,22 @@ def plan_iteration(
                     break
         else:
             category = FASTSD_VERIFY_WRR_ORDER[cursor]
-            item = take_for_visit(state, category, selected, accept_stats, now, reserved,
-                                  latency_priority)
+            item = None
+            if selection_policy == "legacy" and slots == 0 and max_wait_s is not None:
+                oldest_wait, oldest_verify = max(
+                    ((_wait_seconds(candidate.request, now), candidate)
+                     for bucket in state["verify"].values() for candidate in bucket
+                     if _eligible(candidate, selected, reserved)),
+                    key=lambda entry: entry[0], default=(0.0, None),
+                )
+                if oldest_wait >= max_wait_s:
+                    item = oldest_verify
+                    verify_wait_rescue = True
+                    # Use one slot without charging any queue's WRR visit.
+                    visit_steps = 0
+            if item is None:
+                item = take_for_visit(state, category, selected, accept_stats, now, reserved,
+                                      latency_priority)
         diag_wrr_item = item
         diag_values = []
         if selection_policy in {"fcfs", "progress"}:
@@ -678,7 +693,7 @@ def plan_iteration(
             else:
                 def progress_key(candidate):
                     wait = _wait_seconds(candidate.request, now)
-                    urgent = candidate.is_overdue_prefill or wait >= max_wait_s
+                    urgent = candidate.is_overdue_prefill or wait >= progress_max_wait_s
                     candidate_slice = _make_slice(candidate, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens)
                     value = (candidate_value(candidate, candidate_slice, verify + prefill) if candidate_value is not None
                              else _priority(candidate, accept_stats, now, latency_priority))
@@ -689,7 +704,7 @@ def plan_iteration(
         if DIAG.enabled and getattr(DIAG.context, "plan_kind", "") == "admission":
             DIAG.emit("scheduler_choice", plan_id=getattr(DIAG.context,"plan_id",None), policy=selection_policy, slot=slots, wrr_category=category, wrr_proposed=diag_wrr_item.work_id if diag_wrr_item else None, chosen=item.work_id if item else None, chosen_category=item.category if item else None, candidate_values=diag_values, used_tokens=used, token_budget=token_budget)
         if item is None:
-            seal_reason = seal_reason or "no_runnable_task"
+            seal_reason = "no_runnable_task"
             break
         sl = _make_slice(item, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens)
         if sl is None:
@@ -698,15 +713,6 @@ def plan_iteration(
                     f"work item {item.work_id} cannot fit a legal slice in full token_budget={token_budget}"
                 )
             seal_reason = "insufficient_remaining_budget"
-            if backfill:
-                reserved.add(item.work_id)
-                continue
-            break
-        if admit_kv is not None and not admit_kv(item, sl):
-            seal_reason = "kv_page_budget"
-            if backfill:
-                reserved.add(item.work_id)
-                continue
             break
         selected.add(item.work_id)
         selected_items.append(item)
@@ -735,11 +741,9 @@ def plan_iteration(
         sl = prefill[0]
         extra = min(token_budget - used, item.remaining_tokens - sl.draft_token_count)
         if extra > 0:
-            extended = replace(sl, draft_token_count=sl.draft_token_count + extra,
-                               forward_token_count=sl.forward_token_count + extra)
-            if admit_kv is None or admit_kv(item, extended):
-                prefill[0] = extended
-                used += extra
+            prefill[0] = replace(sl, draft_token_count=sl.draft_token_count + extra,
+                                 forward_token_count=sl.forward_token_count + extra)
+            used += extra
 
     total_steps = int(wrr_cursor) % cycle_length + steps
     next_cycle = int(current_cycle) + total_steps // cycle_length
@@ -758,6 +762,7 @@ def plan_iteration(
         start_cycle=int(current_cycle),
         plan_ms=(time.perf_counter() - plan_started) * 1000,
         seal_reason=seal_reason,
+        verify_wait_rescue=verify_wait_rescue,
     )
 
 

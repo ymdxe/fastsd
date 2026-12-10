@@ -2,9 +2,11 @@
 
 ``BYPASS`` keeps every cache on the GPU and none of the transfer machinery
 (tickets, CUDA events, pinned buffers, prefetch thread, planner lookahead) may
-run. ``ACTIVE`` tracks sessions whenever an explicit byte budget is
-configured. Offloading covers the space needed by upcoming allocations and
-preserves device memory for execution, using these states::
+run. The production lazy mode starts in ``SHADOW``: it observes pressure but
+does not create records or transfers until it enters ``ACTIVE``. ``ACTIVE``
+tracks sessions whenever an explicit byte budget is configured. Offloading
+starts when actual resident KV reaches the high watermark, or free GPU memory
+falls below 256 MiB, using these states::
 
     GPU_RESIDENT --evict--> EVICTION_PENDING --D2H done--> CPU_RESIDENT
           ^                                                     |
@@ -18,15 +20,16 @@ references beyond what callers register, so it is unit-testable on CPU.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import threading
 import time
 
 BYPASS = "bypass"
+SHADOW = "shadow"
 ACTIVE = "active"
 
-ACTIVATION_MODES = ("eager", "bypass")
+ACTIVATION_MODES = ("lazy", "eager", "bypass")
 
 GPU_RESIDENT = "gpu_resident"
 EVICTION_PENDING = "eviction_pending"
@@ -65,8 +68,7 @@ def resident_kv_bytes(cache, *, valid_bytes: int, bytes_per_token: int) -> int:
     arguments remain part of this helper's API for callers that share it with
     transfer accounting.
     """
-    if getattr(cache, 'blocks', None) is not None:
-        return len(cache.blocks) * cache.pool.block_tokens * bytes_per_token
+    del cache, bytes_per_token
     return max(0, int(valid_bytes))
 
 
@@ -86,6 +88,7 @@ class SessionRecord:
     last_used_time: float = 0.0
     draft_total_time: float = 0.0
     transport_rtt: float = 0.0
+    accept_prob: float = 1.0
     planned_tick: int = -1
     in_transfer: bool = False
     gpu_cache: object = None
@@ -111,10 +114,16 @@ class ResidencyManager:
     False, no records are tracked and callers must take their bypass path.
     """
 
-    def __init__(self, *, budget_bytes=0, headroom_bytes=0, clock=time.monotonic,
+    def __init__(self, *, budget_bytes=0, high_ratio=0.90, low_ratio=0.75,
+                 headroom_bytes=0, clock=time.monotonic,
                  victim_policy="cost_minus_idle_descending",
-                 activation_mode="eager"):
+                 activation_mode=None):
+        if not 0.0 <= float(low_ratio) < float(high_ratio) <= 1.0:
+            raise ValueError("residency ratios must satisfy 0 <= low < high <= 1")
         self.budget_bytes = max(0, int(budget_bytes))
+
+        self.high_ratio = float(high_ratio)
+        self.low_ratio = float(low_ratio)
         self.headroom_bytes = max(0, int(headroom_bytes))
         self.clock = clock
         self.victim_policy = str(victim_policy)
@@ -124,10 +133,26 @@ class ResidencyManager:
             )
         self.lock = threading.RLock()
         self.records: dict = {}
-        self.activation_mode = str(activation_mode).strip().lower()
-        if self.activation_mode not in ACTIVATION_MODES:
-            raise ValueError("activation_mode must be 'eager' or 'bypass'")
-        self.mode = ACTIVE if self.budget_bytes > 0 and self.activation_mode == "eager" else BYPASS
+        # Direct users of the manager historically received eager ACTIVE
+        # semantics.  The production engine passes its explicit environment
+        # default (lazy), while keeping this API default preserves the old
+        # unit-level contract and makes the activation policy explicit.
+        requested_mode = ("eager" if activation_mode is None else
+                          str(activation_mode).strip().lower())
+        if requested_mode not in ACTIVATION_MODES:
+            raise ValueError(
+                "activation_mode must be one of 'lazy', 'eager', or 'bypass'"
+            )
+        self.activation_mode = requested_mode
+        # Management is a property of the budget, not of the current pressure:
+        # eviction and prefetch are triggered independently (see engine).
+        if self.budget_bytes <= 0 or requested_mode == "bypass":
+            self.mode = BYPASS
+        elif requested_mode == "lazy":
+            self.mode = SHADOW
+        else:
+            self.mode = ACTIVE
+        self.high = False
         self.emergency_free_bytes = EMERGENCY_FREE_BYTES
         self.free_bytes = None
         self.emergency = False
@@ -147,16 +172,37 @@ class ResidencyManager:
             "emergency_eviction_rounds": 0,
             "emergency_evictions": 0,
             "emergency_blocked_rounds": 0,
+            "shadow_pressure_samples": 0,
         }
 
     # -- mode ------------------------------------------------------------
     @property
     def enabled(self) -> bool:
-        return self.active
+        """Whether residency is configured and may become ACTIVE.
+
+        ``enabled`` intentionally remains true in SHADOW so callers can
+        distinguish a configured lazy manager from a permanent BYPASS.  Code
+        that creates records, tickets, or transfers must use ``active``.
+        """
+
+        return self.budget_bytes > 0 and self.activation_mode != "bypass"
+
+    @property
+    def shadow(self) -> bool:
+        return self.mode == SHADOW
 
     @property
     def active(self) -> bool:
         return self.mode == ACTIVE
+
+    def activate(self) -> bool:
+        """Enter ACTIVE exactly once; resource setup is owned by the engine."""
+
+        with self.lock:
+            if not self.enabled or self.mode == BYPASS or self.mode == ACTIVE:
+                return False
+            self.mode = ACTIVE
+            return True
 
     def mark_started(self) -> bool:
         """One-time resource setup hook; returns True the first time."""
@@ -200,17 +246,19 @@ class ResidencyManager:
                 record.last_used_time = self.clock()
                 record.planned_tick = int(tick)
 
-    def note_request_cost(self, pid, *, draft_total_time=0.0, transport_rtt=0.0):
-        """Remember the latest round's draft and transport costs in seconds."""
-        values = (float(draft_total_time), float(transport_rtt))
+    def note_request_cost(self, pid, *, draft_total_time=0.0, transport_rtt=0.0,
+                          accept_prob=1.0):
+        """Remember the latest round's seconds and acceptance estimate."""
+        values = (float(draft_total_time), float(transport_rtt), float(accept_prob))
         if any(not math.isfinite(value) or value < 0 for value in values):
-            raise ValueError("offload timing must be finite and non-negative")
+            raise ValueError("offload timing and acceptance must be finite and non-negative")
         with self.lock:
             if not self.active:
                 return
             record = self.records.get(pid)
             if record is not None:
-                record.draft_total_time, record.transport_rtt = values
+                record.draft_total_time, record.transport_rtt, probability = values
+                record.accept_prob = max(probability, 1e-6)
 
     def note_mutated(self, pid, *, version=0, valid_len=0):
         with self.lock:
@@ -290,6 +338,12 @@ class ResidencyManager:
             return sum(r.gpu_nbytes for r in self.records.values()
                        if r.state in (GPU_RESIDENT, EVICTION_PENDING, RESTORE_PENDING))
 
+    def high_watermark_bytes(self) -> int:
+        return int(self.budget_bytes * self.high_ratio)
+
+    def low_watermark_bytes(self) -> int:
+        return int(self.budget_bytes * self.low_ratio)
+
     def update_pressure(self, used_bytes, *, guard_free_bytes=None) -> bool:
         """Sample budget and free memory; return whether eviction is needed."""
 
@@ -297,12 +351,16 @@ class ResidencyManager:
             if not self.active:
                 return False
             self.counters["pressure_samples"] += 1
+            used = int(used_bytes)
+            high = self.enabled and used >= self.high_watermark_bytes()
             if guard_free_bytes is not None and guard_free_bytes < self.headroom_bytes:
-                # Headroom is diagnostic; allocations use the device safety margin.
+                # The ordinary headroom setting is diagnostic. Only the
+                # separate 256 MiB emergency threshold bypasses high.
                 self.counters["pressure_guard_trips"] += 1
             self._record_free_bytes(guard_free_bytes)
             self.counters["emergency_pressure_samples"] += int(self.emergency)
-            return int(used_bytes) > self.budget_bytes or self.emergency
+            self.high = high
+            return high or self.emergency
 
     def _record_free_bytes(self, free_bytes):
         self.free_bytes = None if free_bytes is None else max(0, int(free_bytes))
@@ -311,14 +369,16 @@ class ResidencyManager:
 
     def needs_eviction(self) -> bool:
         with self.lock:
-            if not self.active:
-                return False
-            return self.used_bytes() > self.budget_bytes or self.emergency
+            return self.active and (self.used_bytes() >= self.high_watermark_bytes()
+                                     or self.emergency)
 
-    def deficit_bytes(self, extra_bytes=0, *, guard_free_bytes=None, physical_extra_bytes=None) -> int:
-        """Cover allocations that would exceed the KV budget or device safety margin.
+    def deficit_bytes(self, extra_bytes=0, *, guard_free_bytes=None) -> int:
+        """Trim at high, with a separate emergency free-memory override.
 
-        Physical usage already includes allocated H1 destinations.
+        Below high, only free memory < 256 MiB triggers eviction. In that case
+        reclaim the free-memory shortfall plus the upcoming restores, even
+        when KV usage is already below low. Restore estimates alone cannot
+        trigger eviction. A fresh executor sample supersedes the planner's.
         """
 
         with self.lock:
@@ -327,11 +387,14 @@ class ResidencyManager:
             used = self.used_bytes()
             if guard_free_bytes is not None:
                 self._record_free_bytes(guard_free_bytes)
+            if not self.enabled:
+                return 0
             extra = max(0, int(extra_bytes))
-            physical_extra = extra if physical_extra_bytes is None else max(0, int(physical_extra_bytes))
-            physical = (self.emergency_free_bytes + physical_extra - guard_free_bytes
-                        if guard_free_bytes is not None else 0)
-            return max(0, used + extra - self.budget_bytes, physical)
+            normal = (max(0, used + extra - self.low_watermark_bytes())
+                      if used >= self.high_watermark_bytes() else 0)
+            emergency = (self.emergency_free_bytes - self.free_bytes + extra
+                         if self.emergency else 0)
+            return max(normal, emergency)
 
     def pending_restore(self, pids):
         """Pids in ``pids`` whose cache is not currently on the GPU."""
@@ -348,30 +411,13 @@ class ResidencyManager:
         with self.lock:
             return sum(1 for r in self.records.values() if r.state == CPU_RESIDENT)
 
-    def predict_sessions(self, limit, *, now, next_forward_at, in_flight=(), exclude=()):
-        """Rank known sessions by when their next proposal might reach target."""
-        if limit <= 0:
-            return []
-        in_flight, exclude = set(in_flight), set(exclude)
-        with self.lock:
-            candidates = []
-            for record in self.records.values():
-                if (record.pid in exclude or record.state not in _DURABLE
-                        or record.last_used_tick < 0 or record.valid_len <= 0):
-                    continue
-                last_response = next_forward_at if record.pid in in_flight else record.last_used_time
-                expected_arrival = last_response + record.draft_total_time + record.transport_rtt
-                candidates.append((max(now, expected_arrival), -record.last_used_time, record.pid))
-        candidates.sort(key=lambda candidate: candidate[:2])
-        return [pid for _, _, pid in candidates[:limit]]
-
     # -- victims ---------------------------------------------------------
     def rank_victims(self, tick, *, exclude=()):
         """Rank unprotected GPU sessions according to the configured policy.
 
         The standard SD baseline uses plain LRU (oldest request first). FastSD
-        ranks by draft/transport cost minus idle time. Scheduling ticks
-        control protection and LRU recency.
+        keeps the cost-minus-idle policy, which uses draft/transport cost and
+        acceptance estimates. Scheduling ticks only control protection.
         """
         excluded = set(exclude)
         with self.lock:
@@ -387,7 +433,7 @@ class ResidencyManager:
                 candidates.sort(key=lambda r: (r.last_used_tick, r.last_used_time))
             else:
                 candidates.sort(key=lambda r: (
-                    r.draft_total_time + r.transport_rtt
+                    (r.draft_total_time + r.transport_rtt) / r.accept_prob
                     - (now - r.last_used_time)), reverse=True)
             return [record.pid for record in candidates]
 
@@ -412,10 +458,12 @@ class ResidencyManager:
             return {
                 "mode": self.mode,
                 "activation_mode": self.activation_mode,
-                "reclaim_policy": "budget",
                 "victim_policy": self.victim_policy,
                 "budget_bytes": self.budget_bytes,
+                "high_watermark_bytes": self.high_watermark_bytes(),
+                "low_watermark_bytes": self.low_watermark_bytes(),
                 "used_bytes": self.used_bytes(),
+                "high": self.high,
                 "emergency": self.emergency,
                 "emergency_free_bytes": self.emergency_free_bytes,
                 "last_free_bytes": self.free_bytes,

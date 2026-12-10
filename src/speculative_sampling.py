@@ -225,6 +225,12 @@ def seeded_sampling_device(device):
         return torch.device("cpu")
 
 
+def match_target_chain(draft, selection):
+    """Longest matching single-chain prefix and the first unconsumed target draw."""
+    accepted = next((i for i, token in enumerate(draft) if token != selection[i]), len(draft))
+    return accepted, selection[accepted]
+
+
 def rejection_sample(
     draft_tokens: torch.Tensor | Iterable[int],
     target_prob_rows: torch.Tensor,
@@ -293,10 +299,7 @@ def rejection_sample(
         residual = torch.clamp(target_prob_rows[index] - q_dense, min=0.0)
         residual_mass = residual.sum()
         if not torch.isfinite(residual_mass) or float(residual_mass.item()) <= 0.0:
-            # Equal distributions have no rejection mass. A numerical or
-            # deterministic boundary rejection still needs a target token.
-            token_out = sample_with_generator(target_prob_rows[index], generator=generator)
-            return index, token_out.reshape(1)
+            raise ValueError("rejection residual distribution has zero probability mass")
         residual = residual / residual_mass
         token_out = sample_with_generator(residual, generator=generator)
         return index, token_out.reshape(1)

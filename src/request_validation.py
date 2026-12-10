@@ -166,8 +166,8 @@ def canonicalize_request(
         # boundary; the current Edge/Cloud launchers always send the explicit
         # ``rejection`` default and therefore receive the stricter wire check.
         method = str(out.get("verify_method", "greedy")).lower()
-        if method not in {"greedy", "rejection"}:
-            raise ValueError("verify_method must be 'greedy' or 'rejection'")
+        if method not in {"greedy", "rejection", "target_match"}:
+            raise ValueError("verify_method must be 'greedy', 'rejection', or 'target_match'")
         out["verify_method"] = method
         if "sampling_seed" in out and out["sampling_seed"] is not None:
             out["sampling_seed"] = _integer(out["sampling_seed"], "sampling_seed")

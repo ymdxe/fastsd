@@ -4,7 +4,7 @@ import time
 
 
 class SessionLifecycle:
-    def __init__(self, *, cleanup, cancel, protected, busy, reply, idle_timeout=0.0,
+    def __init__(self, *, cleanup, cancel, protected, busy, reply, idle_timeout=300.0,
                  clock=time.monotonic):
         self.cleanup = cleanup
         self.cancel = cancel

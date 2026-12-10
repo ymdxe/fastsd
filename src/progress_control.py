@@ -191,14 +191,6 @@ class GammaController:
         return output
 
 
-def specedge_draft_depth(cap, *, draft_s, verify_s, rtt_s):
-    """Balance draft depth × draft step time + RTT against target verify time."""
-    if not all(math.isfinite(value) for value in (draft_s, verify_s, rtt_s)) or draft_s <= 0 or verify_s <= 0:
-        return cap
-    available = max(0.0, verify_s - max(0.0, rtt_s))
-    return max(1, round(min(cap, available / draft_s)))
-
-
 class AheadController:
     def __init__(self, cooldown_rounds=4):
         self.observations = deque(maxlen=32)

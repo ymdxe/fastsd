@@ -8,8 +8,7 @@ import torch
 from .runtime import accelerator_runtime, device_type
 
 PACKED_BACKENDS = ('flash_attn_varlen', 'npu_fused_varlen')
-PAGED_BACKENDS = ('flash_attn_paged', 'npu_fused_paged')
-BACKENDS = ('sdpa_per_sequence', *PACKED_BACKENDS, *PAGED_BACKENDS)
+BACKENDS = ('sdpa_per_sequence', *PACKED_BACKENDS)
 _flash_kernel = None
 _npu_kernel = None
 _NPU_MASK_SIZE = 2048
@@ -27,19 +26,19 @@ def require_attention_backend(name, *, device=None, dtype=None):
     validate_attention_backend(name)
     if name == 'sdpa_per_sequence':
         return {'target_attention_backend': name, 'flash_attn_version': None}
-    if name in {'npu_fused_varlen', 'npu_fused_paged'}:
+    if name == 'npu_fused_varlen':
         if device is not None and device_type(device) != 'npu':
-            raise ValueError(f'{name} requires an Ascend NPU')
+            raise ValueError('npu_fused_varlen requires an Ascend NPU')
         if dtype is not None and dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(f'{name} requires FP16 or BF16 tensors')
+            raise ValueError('npu_fused_varlen requires FP16 or BF16 tensors')
         module = importlib.import_module('torch_npu')
         _npu_kernel = getattr(module, 'npu_fused_infer_attention_score', None)
         if not callable(_npu_kernel):
-            raise RuntimeError(f'{name} requires torch_npu.npu_fused_infer_attention_score')
+            raise RuntimeError('npu_fused_varlen requires torch_npu.npu_fused_infer_attention_score')
         return {'target_attention_backend': name, 'torch_npu_version': getattr(module, '__version__', None),
                 'target_attention_op': 'npu_fused_infer_attention_score'}
     if device is not None and device_type(device) != "cuda":
-        raise ValueError(f'{name} requires CUDA')
+        raise ValueError('flash_attn_varlen requires CUDA')
     module = importlib.import_module('flash_attn')
     if module.__version__ != '2.8.3':
         raise RuntimeError('Expected flash-attn 2.8.3, found ' + module.__version__)
@@ -48,11 +47,11 @@ def require_attention_backend(name, *, device=None, dtype=None):
     if device is not None:
         device = torch.device(device)
         if device.type != 'cuda':
-            raise ValueError(f'{name} requires CUDA')
+            raise ValueError('flash_attn_varlen requires CUDA')
         if torch.cuda.get_device_capability(device)[0] < 8:
-            raise ValueError(f'{name} requires an Ampere-or-newer device')
+            raise ValueError('flash_attn_varlen requires an Ampere-or-newer device')
     if dtype is not None and dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(f'{name} requires FP16 or BF16 tensors')
+        raise ValueError('flash_attn_varlen requires FP16 or BF16 tensors')
     return {'target_attention_backend': name, 'flash_attn_version': module.__version__}
 
 
@@ -247,82 +246,3 @@ def probe_npu_fused_attention(*, device, dtype, query_heads, kv_heads, head_dim)
     expected = torch.tensor([2.5, 3.0, 99.0]).view(3, 1).expand(3, query_heads * head_dim)
     torch.testing.assert_close(output.float().cpu(), expected, rtol=0, atol=1e-2,
                                msg=lambda detail: f'NPU fused TND attention failed the cached causal preflight\n{detail}')
-
-
-class PagedAttentionWorkspace:
-    """Write projected KV by slot and invoke the native block-table kernel."""
-
-    def __init__(self, backend):
-        self.backend = backend
-        self.stats = {'attention_calls': 0, 'packed_query_tokens': 0, 'packed_kv_tokens': 0,
-                      'kv_pack_bytes': 0, 'workspace_allocations': 0}
-        self.mask = None
-
-    def prepare(self, batch, device):
-        self.batch = batch
-        self.slots, self.table = batch.metadata(device)
-        if self.backend == 'npu_fused_paged':
-            if self.mask is None:
-                self.mask = torch.ones((_NPU_MASK_SIZE, _NPU_MASK_SIZE), dtype=torch.bool,
-                                       device=device).triu_(1)
-                self.stats['workspace_allocations'] += 1
-        else:
-            self.cu_q = torch.tensor((0, *batch.ends_q), device=device, dtype=torch.int32)
-            self.cu_k = torch.tensor((0, *accumulate(batch.key_lengths)), device=device, dtype=torch.int32)
-
-    def attend(self, q, k, v, cache_index, *, scale, timer):
-        query = q.squeeze(0).transpose(0, 1).contiguous()
-        key, value = self.batch.pool.layers[cache_index]
-        with timer.measure('kv_pack', device=q.device):
-            key.flatten(0, 1).index_copy_(0, self.slots, k.squeeze(0).transpose(0, 1).contiguous())
-            value.flatten(0, 1).index_copy_(0, self.slots, v.contiguous())
-        with timer.measure('attention', device=q.device):
-            if self.backend == 'npu_fused_paged':
-                output, _ = _npu_kernel(
-                    query, key.flatten(2), value.flatten(2), input_layout='TND',
-                    num_heads=query.shape[1], num_key_value_heads=key.shape[2], scale=scale,
-                    block_table=self.table, block_size=key.shape[1], atten_mask=self.mask,
-                    actual_seq_lengths=self.batch.ends_q, actual_seq_lengths_kv=self.batch.key_lengths,
-                    sparse_mode=3, pre_tokens=2147483647, next_tokens=0,
-                )
-            else:
-                output = _flash_kernel(
-                    query, key, value, self.cu_q, self.cu_k, max(self.batch.query_lengths),
-                    max(self.batch.key_lengths), block_table=self.table, dropout_p=0.0,
-                    softmax_scale=scale, causal=True,
-                )
-        self.stats['attention_calls'] += 1
-        self.stats['packed_query_tokens'] += self.batch.ends_q[-1]
-        self.stats['packed_kv_tokens'] += sum(self.batch.key_lengths)
-        return output.reshape(query.shape[0], -1)
-
-    def record_consumed(self):
-        # Per-batch metadata is allocated on the consuming stream and does
-        # not alias the persistent KV pool.
-        self.batch = None
-
-    def snapshot(self):
-        return {**self.stats, 'workspace_bytes': self.mask.numel() if self.mask is not None else 0}
-
-
-@torch.no_grad()
-def probe_paged_attention(backend, *, device, dtype, query_heads, kv_heads, head_dim):
-    """Check page crossing, GQA and causal alignment before allowing traffic."""
-    from .paged_kv import PagedBatch, PagedKVPool
-
-    block_size = 128 if backend == 'npu_fused_paged' else 256
-    pool = PagedKVPool(layers=1, devices=(device,), heads=kv_heads, head_dim=head_dim,
-                       dtype=dtype, budget_bytes=6 * block_size * kv_heads * head_dim * dtype.itemsize,
-                       block_tokens=block_size)
-    first, second = pool.create(block_size - 1), pool.create(0)
-    key, value = pool.layers[0]
-    key.zero_()
-    value[first.blocks[0], :block_size - 1].fill_(1)
-    workspace = PagedAttentionWorkspace(backend)
-    workspace.prepare(PagedBatch((first, second), [(0, 2, block_size - 1), (2, 3, 0)]), device)
-    q = torch.zeros((1, query_heads, 3, head_dim), device=device, dtype=dtype)
-    k = torch.zeros((1, kv_heads, 3, head_dim), device=device, dtype=dtype)
-    v = torch.tensor([1., 7., 99.], device=device, dtype=dtype).view(3, 1, 1).expand(3, kv_heads, head_dim)
-    output = workspace.attend(q, k, v, 0, scale=head_dim ** -0.5, timer=PhaseTimer(False))
-    expected = torch.tensor([1., 1. + 6. / (block_size + 1), 99.]).view(3, 1).expand_as(output)
-    torch.testing.assert_close(output.float().cpu(), expected, rtol=0, atol=1e-2)

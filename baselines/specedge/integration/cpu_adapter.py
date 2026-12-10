@@ -26,11 +26,10 @@ class CPUCompatibleSpecEdgeEngine:
 
     supports_cuda_graphs = False
     adapter_name = "specedge_cpu_adapted"
-    device_type = "cpu"
 
     def __init__(self, model: Any, max_len: int, max_n_beams: int) -> None:
-        if model.device.type != self.device_type:
-            raise ValueError(f"{type(self).__name__} requires a {self.device_type} model")
+        if str(model.device).split(":", 1)[0] != "cpu":
+            raise ValueError("CPUCompatibleSpecEdgeEngine requires a CPU model")
         self._logger = log.get_logger()
         self.max_len = int(max_len)
         self._max_n_beams = int(max_n_beams)
@@ -156,7 +155,6 @@ class CPUCompatibleSpecExecClient(SpecExecClient):
     """Official tree/proactive client with CPU-safe timing only."""
 
     adapter_name = "specedge_cpu_adapted"
-    device_type = "cpu"
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill: bool = False):
         with cpu_timing_adapter():
