@@ -1340,9 +1340,9 @@ class EdgeRunner(Decoding):
                     bounded_probabilities=True,
                 )
                 cache.vocab_size = self.args.vocab_size
+                gamma = self.args.gamma
                 if verify_method == "target_match":
                     from src.speculative_sampling import match_target_chain
-                    gamma = self.args.gamma
                     width = prefix.shape[1]
                     draft = cache.generate(prefix, gamma, sample_next=False)
                     payload = draft[0, width-1:].tolist()
@@ -1353,11 +1353,11 @@ class EdgeRunner(Decoding):
                     accepted = width + accepted_count
                 else:
                     if verify_method == "rejection":
-                        draft, draft_rows = cache.generate_with_probs(prefix, 1)
+                        draft, draft_rows = cache.generate_with_probs(prefix, gamma)
                         sparse_ids, sparse_probs = sparse_block_from_dense(draft_rows, draft_top_k)
                         draft_prob_block = encode_sparse_block(sparse_ids, sparse_probs)
                     else:
-                        draft = cache.generate(prefix, 1)
+                        draft = cache.generate(prefix, gamma)
                         draft_prob_block = None
                     response, _ = client.verify(
                         session_id=session_id,
@@ -1366,7 +1366,7 @@ class EdgeRunner(Decoding):
                         prefix_len=prefix.shape[1],
                         lag=0.0,
                         current_time=time.time(),
-                        gamma=1,
+                        gamma=gamma,
                         tail_only=False,
                         has_bridge_token=False,
                         verify_method=verify_method,
@@ -2973,7 +2973,7 @@ class EdgeRunner(Decoding):
                 with open(self._metrics_path(proc_id), "a") as f:
                     f.write(json.dumps(per_task, ensure_ascii=True) + "\n")
             except Exception as exc:
-                if os.environ.get("FORMAL_REQUEST_ISOLATION") and isinstance(exc, (requests.Timeout, requests.ConnectionError, ClockUncertaintyError)):
+                if os.environ.get("FORMAL_REQUEST_ISOLATION") and isinstance(exc, (TimeoutError, requests.Timeout, requests.ConnectionError, ClockUncertaintyError)):
                     # A timed-out request fails once; the independent logical draft must keep serving its assigned queue.
                     workload.log(f"failed_requests_proc{proc_id}", {"task_id": sample["sample_id"], "status": "failed",
                         "end_epoch": time.time(), "error": repr(exc), "error_type": type(exc).__name__, "session_id": session_id})
