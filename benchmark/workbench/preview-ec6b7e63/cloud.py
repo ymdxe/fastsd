@@ -179,7 +179,9 @@ def one(c):
         write(d/'cpu-counts.json',FINISH)
         response = HTTP.post(LOCAL+'/exit',timeout=55)
         response.raise_for_status()
-        wait(lambda:any(row['event']=='worker_exit' for row in events(d/'worker_lifecycle.jsonl')),90)
+        # The AR worker serially drains already-admitted requests after the measured cutoff.
+        exit_timeout = 1200 if c['method'] == 'target_only' else 90
+        wait(lambda:any(row['event']=='worker_exit' for row in events(d/'worker_lifecycle.jsonl')),exit_timeout)
         if dual and load(d/'target-tp-rank1.json')['status'] != 'complete':
             raise RuntimeError('TP rank 1 did not complete shutdown')
         stop(processes.pop())
