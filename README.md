@@ -105,7 +105,7 @@ FastSD 调度由 `src/fastsd_scheduler.py` 制定计划，`src/engine.py` 执行
 2. **计算优先级。** 综合本地草拟耗时、上传与下载耗时、历史接受率和等待时间选择请求；尚未满足执行条件的 Prefill 不会被选入计划。
 3. **分配执行预算。** `plan_iteration()` 使用 short:mid:long 为 `6:3:1` 的轮转顺序，并结合可用请求、优先级和等待情况选择任务。`token_budget` 限制本轮处理的 token 总量，`batch_size` 限制选入的逻辑任务数。
 4. **切分任务。** Prefill 可以按 chunk 执行；较长的 Verify 也可以跨多个调度轮次推进。逻辑请求由 `WorkItem` 记录进度，单次执行片段由 `ExecutionSlice` 描述。
-5. **执行计划。** 同一计划内先执行 Verify 批次，再执行 Prefill 批次。成功后提交进度；没有完成的任务保留在后续计划中。
+5. **执行计划。** 同一计划内，不同会话的 Prefill 和 Verify 片段共享一次 Target 前向计算。每个会话单独更新 KV Cache 和请求进度，未完成的片段继续参加下一轮调度。
 6. **完成逻辑请求。** Verify 遇到拒绝，或所有候选验证完成后，才向边缘端返回本轮结果。内部片段全部接受但逻辑轮次尚未结束时，不在片段之间插入额外 token。
 
 `server_sched_mode=vanilla` 和 `pipeline` 使用严格先到先服务的执行路径，不经过 FastSD 的多队列计划与预加载调度。边缘端的主动草拟、pipeline 协议与云端调度模式是分别配置的。

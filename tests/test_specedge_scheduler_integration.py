@@ -278,6 +278,74 @@ class TargetIntegration(unittest.TestCase):
             self.assertEqual(metrics['kv_residency']['victim_policy'], 'lru')
             self.assertEqual(metrics['query_tokens'], sum(map(len, prompts)) + sum(depths))
             self.assertEqual([metrics[k] for k in ['prefetch_candidates','lookahead_build_count','prefetch_bytes','cache_sessions']], [0]*4)
+    def test_fastsd_mixes_prompt_chunks_and_verify_in_one_forward(self):
+        torch.manual_seed(42)
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=48,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)).eval()
+        prompt_a, prompt_b = [2, 3], [5, 0, 4, 6, 7, 8]
+        def greedy(prompt, count):
+            ids = list(prompt)
+            with torch.no_grad():
+                for _ in range(count):
+                    ids.append(int(model(torch.tensor([ids])).logits[0, -1].argmax()))
+            return ids[len(prompt):]
+
+        a, b = greedy(prompt_a, 4), greedy(prompt_b, 2)
+        for mode in ("padded", "varlen"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["test", "--exp_name", temp,
+                    "--server_sched_mode", "fastsd", "--target_device", "cpu", "--kv_batch_mode", mode,
+                    "--scheduler_policy", "fifo", "--prefetch_session_lookahead", "--kv_residency_budget_mb", "1",
+                    "--batch_size", "2", "--token_budget", "5", "--min_prefill_chunk_tokens", "1",
+                    "--prefill_chunk_quantum", "3", "--no-enable_latency_priority"]))
+                args = parse_arguments()
+                args.vocab_size, args.eos_token_ids = 32, []
+                worker = CloudTargetWorker(args)
+                stack.enter_context(patch.object(worker, "_load_target_model_for_service", return_value=model))
+                stack.enter_context(patch.object(worker, "_maybe_start_energy_service", return_value=None))
+                # Record the real decoder input for each forward, including physical padding.
+                shapes = []
+                stack.enter_context(model.model.layers[0].self_attn.q_proj.register_forward_pre_hook(
+                    lambda module, inputs: shapes.append(tuple(inputs[0].shape[:-1]))))
+                inbox = None
+
+                def put(pid, key, kind, tokens, prefix_len, **kwargs):
+                    inbox.put(dict(proc_id=pid, response_key=key, task_type=kind, draft_output=tokens,
+                                   prefix_len=prefix_len, **kwargs))
+
+                def publish(relay):
+                    nonlocal inbox
+                    inbox = relay.queue
+                    put(1, "start", "prefill", prompt_a, len(prompt_a))
+
+                replies = {}
+                def reply(key, payload):
+                    replies[key] = payload
+                    if key == "start":
+                        put(2, "prompt", "prefill", prompt_b, len(prompt_b))
+                        put(1, "accept", "verify", prompt_a + a[:2], len(prompt_a), gamma=2)
+                    elif key == "accept":
+                        put(1, "reject", "verify", [a[2], (a[3] + 1) % 32], len(prompt_a) + 3,
+                            gamma=1, tail_only=True, has_bridge_token=True)
+                    elif key == "prompt":
+                        put(2, "check", "verify", b[:1], len(prompt_b), gamma=1, tail_only=True)
+                    elif key == "check":
+                        inbox.put(None)
+
+                class Routes:
+                    def __getitem__(self, key):
+                        return SimpleNamespace(put=lambda payload: reply(key, payload))
+
+                stack.enter_context(patch.object(engine.IngressRelay, "start", publish))
+                stack.enter_context(patch.object(engine.IngressRelay, "close"))
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
+                self.assertTrue(worker.last_generation_metrics["fastsd_scheduler"]["prefetch_session_lookahead"])
+                self.assertEqual(shapes, [(2,), (5,), (5,), (1,)] if mode == "varlen"
+                                 else [(1, 2), (2, 3), (2, 3), (1, 1)])
+                self.assertEqual(replies["prompt"]["status"], "prefill_ok")
+                for key, expected in (("accept", (4, a[2])), ("reject", (5, a[3])), ("check", (7, b[1]))):
+                    self.assertEqual((replies[key]["accepted"], replies[key]["final_token"]), expected)
+
     def test_existing_schedulers(self):
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
             num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()

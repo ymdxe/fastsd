@@ -185,15 +185,15 @@ FastSD、AR、标准 SD 和 SpecEdge 识别到 EOS 后直接释放该会话的 K
 
 | 方法 | 下一批如何选 | KV 如何回收 |
 |---|---|---|
-| `fastsd` | Prefill 和 Verify 独立组批。Robin 从 KV 就绪的 Verify 请求中按 `batch_size` 和 token budget 补位。H1 优先预测已排队的 Verify 请求，再用空余名额预测已有 KV 的会话 | 按预算缺口回收，按 `(draft_total_time + transport_rtt) - idle_time` 从高到低选 victim |
+| `fastsd` | Robin 在同一批中接纳新 Prefill、KV 就绪的 Prefill 续块和 Verify。H1 优先为预测批准备 KV，再用空余名额预测已有 KV 的会话 | 按预算缺口回收，按 `(draft_total_time + transport_rtt) - idle_time` 从高到低选 victim |
 | `fastsd_frozen_batch` | Robin 选出预测批，开算时按原成员和顺序执行。失效成员移除，整批失效时重新选批 | 同上 |
 | `fastsd_kv_budget` | Robin 按开算时的 ready 队列组批。H1 根据已提交的请求预测下一批 | 同上 |
 
 默认 `fastsd` 的会话预测适用于单进程 H1 路径，含 Ascend TP。预测名额上限为 `batch_size`，按最近一轮的 draft 和传输耗时估计新 proposal 到达时间。会话额外预取使用现有 KV 预算内的剩余空间。实际组批需要空间时，优先回收本批用不到的预取副本。可在 `target_events.csv` 中通过 `session_lookahead_prediction` 和 `session_lookahead_prefetch` 查看预测及实际提交。
 
-默认 `fastsd` 的 Prefill 和 Verify 各自使用完整的 `batch_size` 和 token budget。两个阶段都能执行时交替提交，每次 forward 只执行一个阶段。Prefill 沿用原有分块和按需恢复。Verify 接纳显存常驻 KV、版本匹配且 H2D 已完成的 KV。冷 KV 请求留在 Verify 队列中，预取完成后唤醒调度器。没有就绪的 Verify KV 且预取无法提交时，空闲 target 用单请求按需恢复来继续推进。`plan_built` 记录 `planned_task_type`、`device_ready_only` 与 `cpu_kv_deferred`，target 调度指标记录空闲恢复批次数 `device_ready_idle_demand_plans`。
+默认 `fastsd` 的 Prefill 和 Verify 共享 `batch_size` 和 token budget，一次 forward 执行当轮选中的全部片段。新 Prefill 可直接入批。启用会话预测时，Prefill 续块和 Verify 可使用显存常驻的 KV，或版本匹配且 H2D 已完成的预取副本。冷 KV 请求继续排队，预取完成后唤醒调度器。整批没有就绪请求且预取无法推进时，空闲 target 为一个请求按需恢复 KV。`plan_built` 记录 `selected_prefill_count`、`selected_verify_count`、`device_ready_only` 与 `cpu_kv_deferred`，调度指标 `device_ready_idle_demand_plans` 记录按需恢复的批次数。
 
-启用 KV residency 后，target 在 forward 前按即将使用的空间回收 KV。整批 H1 预取同时估算预测批和在途批的空间，包括 KV 增长。默认 `fastsd` 只将 Verify 纳入 H1 预测批，在途 Prefill 的 KV 需求仍计入预算。出现缺口时，保护两批使用的 KV，按各自的 victim 策略腾出所需空间，再提交整批预取。若来源不可用、空间不足或提交失败，`prefetch_budget_check` 记录原因，forward 时按需恢复。EOS 后在会话的执行保留解除时直接丢弃 KV。
+启用 KV residency 后，target 在 forward 前按即将使用的空间回收 KV。整批 H1 预取同时估算预测批和在途批的空间，包括 Prefill 和 Verify 的 KV 增长。出现缺口时，保护两批使用的 KV，按各自的 victim 策略腾出所需空间，再提交整批预取。若来源不可用、空间不足或提交失败，`prefetch_budget_check` 记录原因，forward 时按需恢复。EOS 后在会话的执行保留解除时直接丢弃 KV。
 
 ```bash
 RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
@@ -217,7 +217,7 @@ RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_metho
 
 ## FastSD 批后卸载对照实验
 
-`fastsd_prefetch_driven` 使用现有 FastSD 的 draft 协议。target 执行当前批时用原 FastSD 的 Robin 和优先级规则预测、锁定下一批，对其中来源稳定的 CPU KV 提交 H1 预取。执行时沿用锁定的成员和顺序，跳过因后续队列变化而重新选批的步骤。已取消或状态失效的 slices 会被移除，仍有效的 slices 按原顺序执行。首批或预测批全部失效时走普通 FastSD 选批。已提交的预取在该批第一阶段前等待完成。受预算限制、来源仍被当前批使用或预取失败的行在各自阶段按需恢复。每个 forward 在 KV 回滚和版本更新后提交整批 D2H，搬运事件完成后释放设备副本。运行需要正 KV 预算和正 H1 预取预算。
+`fastsd_prefetch_driven` 使用现有 FastSD 的 draft 协议。target 执行当前批时用原 FastSD 的 Robin 和优先级规则预测、锁定下一批，对其中来源稳定的 CPU KV 提交 H1 预取。执行时沿用锁定的成员和顺序，跳过因后续队列变化而重新选批的步骤。已取消或状态失效的 slices 会被移除，仍有效的 slices 按原顺序执行。首批或预测批全部失效时走普通 FastSD 选批。执行器在整批 forward 前等待已提交的预取，并按需恢复其余行的 KV。每个 forward 在 KV 回滚和版本更新后提交整批 D2H，搬运事件完成后释放设备副本。运行需要正 KV 预算和正 H1 预取预算。
 
 下面两轮使用同一份 HumanEval 到达计划、相同 seed 和采样区间。先加 `--plan` 可检查两轮配置。
 

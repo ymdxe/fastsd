@@ -436,7 +436,7 @@ class AdmissionPlan:
 
     @property
     def ordered_slices(self):
-        """Slices in successful WRR visit order, before execution phase grouping."""
+        """Execution rows in admission order."""
         by_id = {sl.work_id: sl for sl in self.verify_slices + self.prefill_slices}
         return [by_id[work_id] for work_id in self.selected_work_ids]
 

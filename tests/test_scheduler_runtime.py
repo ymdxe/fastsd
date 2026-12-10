@@ -609,74 +609,18 @@ class PrefetchRetryTests(unittest.TestCase):
 
 
 class ExecutorLifecycleTests(unittest.TestCase):
-    def test_snapshot_cancels_prefill_after_verify(self):
-        from types import SimpleNamespace
-
+    def test_snapshot_cutoff_cancels_before_batch_launch(self):
         cutoff = threading.Event()
         forwarded = []
         runner = make_forward_job_runner(
-            lambda batch: forwarded.extend(batch) or {"verify": "result"},
+            lambda batch: forwarded.append(batch) or {},
             stop_requested=cutoff.is_set,
         )
-        job = SimpleNamespace(verify_batch=["verify"], prefill_batch=["prefill"])
-        phases = runner(job)
-        verify = next(phases)
-        self.assertEqual(verify.verify_responses, {"verify": "result"})
-        self.assertFalse(verify.final)
+        job = types.SimpleNamespace(batch=["verify", "prefill"])
+        self.assertFalse(runner(job).cancelled)
         cutoff.set()
-        cancelled, = list(phases)
-        self.assertTrue(cancelled.final)
-        self.assertEqual(cancelled.phase, "cancelled")
-        self.assertEqual(forwarded, ["verify"])
-        already_cancelled, = list(runner(job))
-        self.assertEqual(already_cancelled.phase, "cancelled")
-        self.assertEqual(forwarded, ["verify"])
-
-    def test_stop_unblocks_unconsumed_phase_ack_without_advancing(self):
-        advanced = threading.Event()
-
-        def run_job(job):
-            yield ExecutionOutcome(job=job, phase="verify", final=False)
-            advanced.set()
-            yield ExecutionOutcome(job=job)
-
-        executor = SinglePlanExecutor(run_job)
-        executor.start()
-        try:
-            executor.submit(object())
-            stage = executor.wait_result(2.0)
-            self.assertIsNotNone(stage)
-            self.assertFalse(stage.final)
-            executor.stop()
-            executor.join(1.0)
-            self.assertFalse(executor._thread.is_alive())
-            self.assertFalse(advanced.is_set())
-        finally:
-            stage.ack.set()
-            executor.stop()
-            executor.join(1.0)
-
-    def test_abort_also_prevents_the_next_phase(self):
-        advanced = threading.Event()
-
-        def run_job(job):
-            yield ExecutionOutcome(job=job, phase="verify", final=False)
-            advanced.set()
-            yield ExecutionOutcome(job=job)
-
-        executor = SinglePlanExecutor(run_job)
-        executor.start()
-        try:
-            executor.submit(object())
-            stage = executor.wait_result(2.0)
-            executor.abort()
-            executor.join(1.0)
-            self.assertFalse(executor._thread.is_alive())
-            self.assertFalse(advanced.is_set())
-        finally:
-            stage.ack.set()
-            executor.stop()
-            executor.join(1.0)
+        self.assertTrue(runner(job).cancelled)
+        self.assertEqual(forwarded, [["verify", "prefill"]])
 
     def test_join_waits_for_non_interruptible_work_past_legacy_timeout(self):
         forward_started = threading.Event()
@@ -687,7 +631,7 @@ class ExecutorLifecycleTests(unittest.TestCase):
         def run_job(job):
             forward_started.set()
             forward_release.wait(10.0)
-            yield ExecutionOutcome(job=job)
+            return ExecutionOutcome(job=job)
 
         class Cache:
             def get_seq_length(self):
@@ -783,7 +727,7 @@ class _RuntimeHarness:
         self.quantum = 8
         self.ingress_limit = 64
         self.category_for = lambda item: item.category
-        self.fail_phase = None
+        self.fail_apply = False
         self.poll_error = None
         self.fail_forward = False
         self.first_submit_qsize = None
@@ -796,7 +740,7 @@ class _RuntimeHarness:
         self.prefill_gate.set()
         self.prefill_started = threading.Event()
         self.events = []
-        # Use the production phase protocol, not a test re-implementation.
+        # Use the production batch runner, not a test re-implementation.
         self.executor = SinglePlanExecutor(
             make_forward_job_runner(self._run_batch)
         )
@@ -969,12 +913,10 @@ class _RuntimeHarness:
         job = types.SimpleNamespace(
             plan=plan,
             item_by_id=item_by_id,
-            verify_batch=entries(plan.verify_slices),
-            prefill_batch=entries(plan.prefill_slices),
+            batch=entries(plan.ordered_slices),
             reserved_pids=pids,
             completed=set(),
             progress={},
-            verify_applied=False,
         )
         self.in_flight["plan"] = plan
         self.executor.submit(job)
@@ -986,15 +928,18 @@ class _RuntimeHarness:
         pids = [entry.proc_id for entry in batch]
         self.residency.activate(pids)
         try:
-            task_type = batch[0].task_type
-            if self.fail_forward and task_type == "verify":
+            kinds = {entry.task_type for entry in batch}
+            kind = next(iter(kinds)) if len(kinds) == 1 else "mixed"
+            if self.fail_forward and "verify" in kinds:
                 raise RuntimeError("forward failed")
-            self.events.append((task_type + "_start", tuple(pids)))
-            if task_type == "verify":
+            self.events.append((kind + "_start", tuple(pids)))
+            if "verify" in kinds:
                 self.verify_started.set()
-                self.verify_gate.wait(5.0)
-            else:
+            if "prefill" in kinds:
                 self.prefill_started.set()
+            if "verify" in kinds:
+                self.verify_gate.wait(5.0)
+            if "prefill" in kinds:
                 self.prefill_gate.wait(5.0)
             responses = {}
             for entry in batch:
@@ -1004,14 +949,12 @@ class _RuntimeHarness:
                     }
                 else:
                     responses[entry.proc_id] = {"status": "prefill_ok"}
-            self.events.append((task_type + "_end", tuple(pids)))
+            self.events.append((kind + "_end", tuple(pids)))
             return responses
         finally:
             self.residency.deactivate(pids)
 
     def _apply_verify(self, job, responses):
-        if job.verify_applied:
-            return
         plan = job.plan
         for sl in plan.verify_slices:
             item = job.item_by_id[sl.work_id]
@@ -1026,7 +969,6 @@ class _RuntimeHarness:
                 payload = dict(response)
                 payload["accepted"] = item.base_prefix_len + item.accepted_so_far
                 self._response_queue(item.proc_id).put(payload)
-        job.verify_applied = True
 
     def _apply_prefill(self, job, responses):
         for sl in job.plan.prefill_slices:
@@ -1056,19 +998,15 @@ class _RuntimeHarness:
         plan = job.plan
         committed = False
         try:
-            if self.fail_phase is not None and outcome.phase == self.fail_phase:
+            if self.fail_apply:
                 raise RuntimeError("apply failed")
             if outcome.error is not None:
                 from src.fastsd_scheduler import abort_admission_plan
 
                 abort_admission_plan(plan)
                 raise outcome.error
-            if outcome.phase == "verify":
-                self._apply_verify(job, outcome.verify_responses)
-                return
-            if not job.verify_applied and outcome.verify_responses:
-                self._apply_verify(job, outcome.verify_responses)
-            self._apply_prefill(job, outcome.prefill_responses)
+            self._apply_verify(job, outcome.responses)
+            self._apply_prefill(job, outcome.responses)
             commit_admission_progress(
                 plan,
                 self.queues,
@@ -1094,13 +1032,10 @@ class _RuntimeHarness:
                 from src.fastsd_scheduler import abort_admission_plan
 
                 abort_admission_plan(plan)
-            self.in_flight["plan"] = None
-            self.residency.release(job.reserved_pids)
             raise
         finally:
-            if outcome.final:
-                self.in_flight["plan"] = None
-                self.residency.release(job.reserved_pids)
+            self.in_flight["plan"] = None
+            self.residency.release(job.reserved_pids)
 
     def start(self):
         self.executor.start()
@@ -1299,9 +1234,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for index in range(20):
             self.assertEqual(harness.responses[f"p{index}"].qsize(), 1)
 
-    def test_apply_error_aborts_without_starting_prefill(self):
+    def test_apply_error_releases_mixed_batch(self):
         harness = _RuntimeHarness(token_budget=32, max_num_seqs=2)
-        harness.fail_phase = "verify"
+        harness.fail_apply = True
         harness.requests.put(
             {"proc_id": "V", "task_type": "verify", "gamma": 4, "prefix_len": 8}
         )
@@ -1316,8 +1251,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
             harness.executor.stop()
             harness.executor.join(2.0)
             self.assertFalse(harness.executor._thread.is_alive())
-            self.assertNotIn(("prefill_start", ("P",)), harness.events)
-            self.assertFalse(harness.prefill_started.is_set())
+            self.assertEqual(harness.events, [("mixed_start", ("V", "P")), ("mixed_end", ("V", "P"))])
+            self.assertFalse(harness.residency.protected_snapshot())
         finally:
             harness.executor.stop()
             harness.executor.join(2.0)
@@ -1341,7 +1276,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             harness.prefetch.stop()
             harness.prefetch.join(2.0)
 
-    def test_ingress_error_while_a_phase_is_pending_does_not_advance(self):
+    def test_ingress_error_while_batch_is_pending_does_not_submit_more_work(self):
         harness = _RuntimeHarness(token_budget=32, max_num_seqs=2)
         harness.verify_gate.clear()
         harness.start()
@@ -1367,7 +1302,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             self.assertIsInstance(harness.runtime_error, RuntimeError)
             self.assertFalse(harness.thread.is_alive())
             self.assertFalse(harness.executor._thread.is_alive())
-            self.assertFalse(harness.prefill_started.is_set())
+            self.assertEqual(sum(name.endswith("_start") for name, _ in harness.events), 1)
         finally:
             harness.verify_gate.set()
             harness.executor.stop()
@@ -1479,29 +1414,23 @@ class RuntimeIntegrationTests(unittest.TestCase):
             harness.verify_gate.set()
             harness.close()
 
-    def test_verify_response_is_returned_before_prefill_forward_finishes(self):
+    def test_mixed_plan_returns_both_responses_from_one_forward(self):
         harness = _RuntimeHarness(token_budget=32, max_num_seqs=2)
         harness.prefill_gate.clear()
+        for req in (
+            {"proc_id": "V", "task_type": "verify", "gamma": 4, "prefix_len": 8},
+            {"proc_id": "P", "task_type": "prefill", "total_tokens": 8, "prefix_len": 0},
+        ):
+            harness.requests.put(req)
         harness.start()
         try:
-            harness.requests.put(
-                {"proc_id": "V", "task_type": "verify", "gamma": 4, "prefix_len": 8}
-            )
-            harness.requests.put(
-                {
-                    "proc_id": "P",
-                    "task_type": "prefill",
-                    "total_tokens": 8,
-                    "prefix_len": 0,
-                }
-            )
             self.assertTrue(harness.prefill_started.wait(2.0))
-            # The Verify response is already available while Prefill is still
-            # blocked inside the forward.
-            payload = harness.responses["V"].get_nowait()
-            self.assertEqual(payload["accepted"], 12)
-            self.assertIn(("prefill_start", ("P",)), harness.events)
-            self.assertNotIn(("prefill_end", ("P",)), harness.events)
+            self.assertTrue(harness.verify_started.is_set())
+            self.assertEqual(harness.events, [("mixed_start", ("V", "P"))])
+            harness.prefill_gate.set()
+            self.assertEqual(harness._response_queue("V").get(timeout=2)["accepted"], 12)
+            self.assertEqual(harness._response_queue("P").get(timeout=2)["status"], "prefill_ok")
+            self.assertEqual(harness.events[-1], ("mixed_end", ("V", "P")))
         finally:
             harness.prefill_gate.set()
             harness.close()

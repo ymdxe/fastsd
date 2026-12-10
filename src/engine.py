@@ -104,7 +104,6 @@ PREFETCH_BEFORE_SUBMIT = os.environ.get("KV_PREFETCH_BEFORE_SUBMIT", "0").lower(
 from .scheduler_runtime import (
     CacheResidency,
     IngressRelay,
-    ExecutionOutcome,
     KVPrefetchWorker,
     PrefetchCoordinator,
     SchedulerQueues,
@@ -126,12 +125,10 @@ class _ExecutionJob:
 
     plan: AdmissionPlan
     item_by_id: dict
-    verify_batch: list
-    prefill_batch: list
+    batch: list
     reserved_pids: set
     completed: set = field(default_factory=set)
     progress: dict = field(default_factory=dict)
-    verify_applied: bool = False
     cache_tickets: dict = field(default_factory=dict)
     ready_at: float = field(default_factory=time.monotonic)
 
@@ -1641,9 +1638,7 @@ class Decoding(ABC):
             "prefetch_demand_miss": 0,
             "prefetch_wasted": 0,
             "prefetch_fallback_to_demand": 0,
-            # Verify-only readiness counters.  Prefetch intents are built from
-            # verify plans, so these counters share one denominator.  Prefill
-            # restore claims are reported separately below.
+            # Track readiness and demand restores per task type in mixed plans.
             "prefetch_verify_ready_hit": 0,
             "prefetch_verify_pending_hit": 0,
             "prefetch_verify_demand_miss": 0,
@@ -1767,7 +1762,7 @@ class Decoding(ABC):
         )
         if prefetch_driven and not residency_manager.active:
             raise ValueError("prefetch_driven requires a positive residency budget and KV offloading")
-        plan_sequence = {"tick": 0, "verify_tick": 0}
+        plan_sequence = {"tick": 0}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
         fastsd_prefetch = (sched_mode == "fastsd" or prefetch_driven) and prefetch_requested
         scheduler_metrics["kv_prefetch_requested"] = prefetch_requested
@@ -2514,9 +2509,13 @@ class Decoding(ABC):
             return extra
 
         # --------------------- 批量处理（Prefill / Verify） ----------------
+        def batch_kind(kinds):
+            kinds = set(kinds)
+            return next(iter(kinds)) if len(kinds) == 1 else "mixed"
+
         def forward_shape(batch):
             return (
-                batch[0]["task_type"], len(batch),
+                batch_kind(req["task_type"] for req in batch), len(batch),
                 tuple(int(cost_features(req)[1]) for req in batch),
                 tuple(int(req.get("_cached_context", 0)) for req in batch),
                 str(target_model.dtype),
@@ -2600,7 +2599,7 @@ class Decoding(ABC):
                 if residency_manager.active:
                     transfers.begin_execution(shape=forward_shape(batch))
                 with target_runtime.stream(compute_stream) if compute_stream is not None else nullcontext():
-                    result = _handle_request_batch_inner(batch, True, requested_kv_batch_mode, proc_ids)
+                    result = _handle_request_batch_inner(batch, proc_ids)
                     gpu_ms = sum(forward_measurements)
                     for req in batch:
                         io_stall = IOStall()
@@ -2642,7 +2641,7 @@ class Decoding(ABC):
                     if specedge_inbox is None and not standard_sd:
                         rows = [cost_features(req) for req in batch]
                         with batch_cost_lock:
-                            batch_cost.observe(batch[0]["task_type"], rows,
+                            batch_cost.observe(batch_kind(req["task_type"] for req in batch), rows,
                                 gpu_ms / 1000 if compute_stream is not None else time.perf_counter() - started)
                 if not return_responses:
                     for req in batch:
@@ -2684,204 +2683,65 @@ class Decoding(ABC):
                     transfers.end_execution(compute_stream=compute_stream)
                 residency.deactivate(proc_ids)
 
-        def _handle_request_batch_inner(
-            batch, return_responses, kv_batch_mode, proc_ids
-        ):
-            response_keys = {
-                req["proc_id"]: req.get("response_key", req["proc_id"])
-                for req in batch
-            }
+        def _handle_request_batch_inner(batch, proc_ids):
             collected_responses = {}
+            prefill_rows = [req["task_type"] == "prefill" for req in batch]
+            fresh = [prefill and not req.get("_prefill_continuation", False)
+                     for req, prefill in zip(batch, prefill_rows)]
+            with cache_lock:
+                preloaded_gpu_pids.difference_update(proc_ids)
+                for pid, reset in zip(proc_ids, fresh):
+                    if reset:
+                        kv_cache_manager.reset(pid)
+                        transfers.release_cache(owner=pid)
 
-            def deliver(pid, payload):
-                if return_responses:
-                    collected_responses[pid] = payload
-                else:
-                    response_queues[response_keys.get(pid, pid)].put(payload)
-            prefix_len = [req["prefix_len"] for req in batch]
+            residuals = []
+            for req, prefill, reset in zip(batch, prefill_rows, fresh):
+                cached_len = 0 if reset else int(acquire_cache(req).get_seq_length())
+                tokens = req["draft_output"]
+                if prefill:
+                    tokens = tokens[:, cached_len:req["prefix_len"]]
+                elif not req.get("tail_only", False):
+                    tokens = tokens[:, cached_len:]
+                residuals.append(tokens.to(target_model.device))
 
-            if batch[0]["task_type"] == "prefill":
-                seqs = [req["draft_output"].to(target_model.device) for req in batch]
-                input_lens = [x.shape[1] for x in seqs]
-                continuation = [bool(req.get("_prefill_continuation", False)) for req in batch]
-                # New prompts reset only the first chunk. Continuation chunks
-                # append to the persistent cache instead of rebuilding it.
-                with cache_lock:
-                    for pid in proc_ids:
-                        preloaded_gpu_pids.discard(pid)
-                        if pid not in [req["proc_id"] for req, cont in zip(batch, continuation) if cont]:
-                            kv_cache_manager.reset(pid)
-                            transfers.release_cache(owner=pid)
-
-                for req, cont in zip(batch, continuation):
-                    if cont:
-                        acquire_cache(req)
-                if kv_batch_mode == "varlen":
-                    residuals = []
-                    for pid, cont, x in zip(proc_ids, continuation, seqs):
-                        if cont:
-                            cached_len = kv_cache_manager._past_key_values[pid].get_seq_length()
-                            residuals.append(x[:, cached_len:])
-                        else:
-                            residuals.append(x)
-                    timed_forward(varlen_generate,
-                        kv_cache_manager,
-                        target_model,
-                        residuals,
-                        proc_ids,
-                        tokenizer.pad_token_id,
-                        is_prefill=True,
-                        sample_next=False,
-                    )
-                else:
-                    # ---- original padded path (kept verbatim) ----
-                    # 按最大长度 pad
-                    max_T = max(x.shape[1] for x in seqs)
-                    padded = []
-                    for x in seqs:
-                        pad_len = max_T - x.shape[1]
-                        if pad_len:
-                            pad = torch.full((1, pad_len), tokenizer.pad_token_id, device=x.device, dtype=x.dtype)
-                            padded.append(torch.cat([x, pad], dim=1))
-                        else:
-                            padded.append(x)
-                    x_batch = torch.cat(padded, dim=0)  # (B, max_T)
-
-                    if any(continuation):
-                        # A continuation batch may contain fresh and existing
-                        # rows; forward_new_tokens routes them to the correct
-                        # primitive while preserving per-row lengths.
-                        timed_forward(kv_cache_manager.forward_new_tokens,
-                            x_batch,
-                            proc_ids=proc_ids,
-                            pad_token_id=tokenizer.pad_token_id,
-                            input_lens=input_lens,
-                            reset_pids=[pid for pid, cont in zip(proc_ids, continuation) if not cont],
-                            sample_next=False,
-                        )
-                    else:
-                        timed_forward(kv_cache_manager.generate,
-                            x_batch,
-                            1,
-                            proc_ids=proc_ids,
-                            pad_token_id=tokenizer.pad_token_id,
-                            is_prefill=True,
-                            input_lens=input_lens,
-                            sample_next=False,
-                        )
-
-                self.color_print(f"process prefill tasks from: {proc_ids}", 3)
-            else:  # verify 批量
-                seqs = [req["draft_output"].to(target_model.device) for req in batch]
-                debug_enabled = getattr(self.args, "debug_verify_tokens", False)
-                debug_tail = 16
-
-                with cache_lock:
-                    preloaded_gpu_pids.difference_update(proc_ids)
-                for req in batch:
-                    acquire_cache(req)
-
-                verify_compute_start = time.perf_counter()
-                gpu_start = gpu_end = None
-                if is_accelerator(target_model.device):
-                    gpu_start, gpu_end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
-                    gpu_start.record()
-                if kv_batch_mode == "varlen":
-                    # Padding-free path: tail_only rows pass the received tail
-                    # as residual; full-prefix rows pass only the uncached part.
-                    residuals = []
-                    for req, x in zip(batch, seqs):
-                        pid = req["proc_id"]
-                        cached_len = kv_cache_manager._past_key_values[pid].get_seq_length()
-                        if req.get("tail_only", False):
-                            residuals.append(x)
-                        else:
-                            residuals.append(x[:, cached_len:])
-                    _ = timed_forward(varlen_generate,
-                        kv_cache_manager,
-                        target_model,
-                        residuals,
-                        proc_ids,
-                        tokenizer.pad_token_id,
-                        is_prefill=False,
-                        sample_next=False,
-                    )
-                else:
-                    # ---- original padded path (kept verbatim) ----
-                    x_batch = []
-                    verify_input_lens = []
-                    for req, x in zip(batch, seqs):
-                        # tail_only 模式下，edge 仅发送 [final_token + gamma_draft] 或 [gamma_draft]。
-                        # 这里补一个虚拟前缀长度，让 kvcache 内部按 cached_len 正确截取 residual。
-                        if req.get("tail_only", False):
-                            pid = req["proc_id"]
-                            cached_len = kv_cache_manager._past_key_values[pid].get_seq_length()
-                            pad = torch.full(
-                                (1, cached_len),
-                                tokenizer.pad_token_id,
-                                dtype=x.dtype,
-                                device=x.device,
-                            )
-                            x_batch.append(torch.cat((pad, x), dim=1))
-                            verify_input_lens.append(cached_len + x.shape[1])
-                        else:
-                            x_batch.append(x)
-                            verify_input_lens.append(x.shape[1])
-                    # The KV primitive accepts one dense tensor.  Padding is
-                    # right-sided and excluded through ``verify_input_lens``;
-                    # admission accounting still counts only real new tokens.
-                    max_verify_T = max(x.shape[1] for x in x_batch)
-                    padded_verify = []
-                    for x in x_batch:
-                        pad_len = max_verify_T - x.shape[1]
-                        if pad_len:
-                            pad = torch.full(
-                                (1, pad_len),
-                                tokenizer.pad_token_id,
-                                dtype=x.dtype,
-                                device=x.device,
-                            )
-                            padded_verify.append(torch.cat((x, pad), dim=1))
-                        else:
-                            padded_verify.append(x)
-                    x_batch = torch.cat(padded_verify, dim=0)
-                    _ = timed_forward(kv_cache_manager.generate,
-                        x_batch,
-                        1,
-                        proc_ids=proc_ids,
-                        pad_token_id=tokenizer.pad_token_id,
-                        is_prefill=False,
-                        input_lens=verify_input_lens,
-                        sample_next=False,
-                    )
-                verify_elapsed = time.perf_counter() - verify_compute_start
-                verify_gpu_ms = None
-                if gpu_end is not None:
-                    gpu_end.record()
-                    gpu_end.synchronize()
-                    verify_gpu_ms = gpu_start.elapsed_time(gpu_end)
-                    verify_elapsed = time.perf_counter() - verify_compute_start
+            verify_start = time.perf_counter()
+            gpu_start = gpu_end = None
+            if not all(prefill_rows) and is_accelerator(target_model.device):
+                gpu_start, gpu_end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
+                gpu_start.record()
+            if requested_kv_batch_mode == "varlen":
+                timed_forward(varlen_generate, kv_cache_manager, target_model, residuals, proc_ids,
+                              tokenizer.pad_token_id, is_prefill=prefill_rows, sample_next=False)
+            else:
+                timed_forward(kv_cache_manager.forward_residuals, residuals, proc_ids,
+                              tokenizer.pad_token_id, prefill_rows, sample_next=False)
+            verify_gpu_ms = None
+            if gpu_end is not None:
+                gpu_end.record()
+                gpu_end.synchronize()
+                verify_gpu_ms = gpu_start.elapsed_time(gpu_end)
+            verify_elapsed = time.perf_counter() - verify_start
 
             # ---------- 逐样本接受 / 采样 ---------------------------------
-            probs_full = [kv_cache_manager._prob_history[pid] for pid in proc_ids]  # (1, *, V) each
-            for idx, req in enumerate(batch):
+            for req, residual in zip(batch, residuals):
                 pid = req["proc_id"]
                 prefix_len = req["prefix_len"]
-                probs = probs_full[idx]  # (1, L, V)
-                x = req["draft_output"].to(target_model.device)
+                if req["task_type"] == "prefill":
+                    # prefill 仅初始化 cache，回滚到 prefix 长度供下一轮 verify 使用
+                    kv_cache_manager.rollback(pid, prefix_len)
+                    committed_prefix_tokens[pid] = req["draft_output"][0, :prefix_len].tolist()
+                    collected_responses[pid] = {"status": "prefill_ok" if req.get("_prefill_final", True) else "prefill_partial"}
+                    continue
+
+                probs = kv_cache_manager._prob_history[pid]
                 tail_only = req.get("tail_only", False) or req.get("_chunked_internal", False)
+                x = residual if tail_only else req["draft_output"].to(target_model.device)
                 has_bridge_token = req.get("has_bridge_token", False)
                 req_gamma = min(
                     int(getattr(self.args, "max_tokens", 400) or 400),
                     max(1, _safe_int(req.get("gamma", self.args.gamma), default=self.args.gamma)),
                 )
-
-                if req["task_type"] == "prefill":
-                    # prefill 仅初始化 cache，回滚到 prefix 长度供下一轮 verify 使用
-                    kv_cache_manager.rollback(pid, prefix_len)
-                    committed_prefix_tokens[pid] = req["draft_output"][0, :prefix_len].tolist()
-                    deliver(pid, {"status": "prefill_ok" if req.get("_prefill_final", True) else "prefill_partial"})
-                    continue
 
                 # Verify either with the legacy strict-match rule or with the
                 # exact sparse rejection sampler.  ``target_rows`` contains
@@ -3016,10 +2876,10 @@ class Decoding(ABC):
                             response_payload.update(accepted=prefix_len + offset,
                                                     final_token=token, stop_reason="eos")
                             break
-                deliver(pid, response_payload)
+                collected_responses[pid] = response_payload
 
             finish_cache_phase(batch)
-            return collected_responses if return_responses else None
+            return collected_responses
 
         def accept_stats_snapshot():
             with accept_stats_lock:
@@ -3183,11 +3043,11 @@ class Decoding(ABC):
         default_profile = AcceptanceProfile()
 
         def candidate_value(item, sl, selected, items):
-            rows = [cost_features(items[s.work_id], s) for s in selected
-                    if s.task_type == item.task_type]
+            rows = [cost_features(items[s.work_id], s) for s in selected]
+            kind = batch_kind([item.task_type, *(s.task_type for s in selected)])
             features = cost_features(item, sl)
             with batch_cost_lock:
-                diag_raw_marginal = batch_cost.estimate(item.task_type, rows + [features]) - batch_cost.estimate(item.task_type, rows)
+                diag_raw_marginal = batch_cost.estimate(kind, rows + [features]) - batch_cost.estimate(kind, rows)
                 marginal = max(1e-6, diag_raw_marginal)
             if diag_raw_marginal <= 0 and DIAG.enabled and getattr(DIAG.context,"plan_kind","") == "admission":
                 DIAG.emit("nonpositive_cost_increment", plan_id=getattr(DIAG.context,"plan_id",None), work_id=item.work_id, raw_seconds=diag_raw_marginal)
@@ -3229,16 +3089,8 @@ class Decoding(ABC):
                 queues = getattr(projected_plan, "_prediction_queues", None)
                 if queues is None:
                     queues = task_queues.snapshot()
-                    job = in_flight["job"]
-                else:
-                    job = None
                 if projected_plan is not None:
-                    applied_ids = (tuple(sl.work_id for sl in job.plan.verify_slices)
-                                   if job is not None and job.verify_applied else ())
-                    queues = project_after_plan(
-                        queues, projected_plan, progress=None if job is None else job.progress,
-                        completed_work_ids=() if job is None else job.completed, applied_work_ids=applied_ids,
-                    )
+                    queues = project_after_plan(queues, projected_plan)
                     cycle = projected_plan.next_cycle
                     projected_items = {item.work_id: item for categories in queues.values()
                                        for items in categories.values() for item in items}
@@ -3274,6 +3126,8 @@ class Decoding(ABC):
                 return h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
 
         def device_ready(item):
+            if item.task_type == "prefill" and item.cursor == 0:
+                return True
             with cache_lock:
                 state = residency_manager.state_of(item.proc_id)
                 if state == GPU_RESIDENT:
@@ -3283,7 +3137,7 @@ class Decoding(ABC):
 
         def build_plan(reserved_work_ids=(), cycle=None, cursor=None, projected_plan=None,
                        diagnostic_kind=None, excluded_proc_ids=(), planning_time=None, *,
-                       task_type=None, device_ready_only=False, max_num_seqs=None):
+                       device_ready_only=False, max_num_seqs=None):
             started = time.perf_counter()
             planning_time = time.monotonic() if planning_time is None else planning_time
             lookahead = diagnostic_kind in {"lookahead", "lookahead_prefetch_driven"}
@@ -3319,8 +3173,6 @@ class Decoding(ABC):
             sort_done = time.perf_counter()
             projected_queues = getattr(projected_plan, "_prediction_queues", None)
             queues = projected_queues if projected_queues is not None else task_queues.snapshot()
-            if task_type is not None:
-                queues = {task_type: queues[task_type]}
             thresholds = dict(length_classifier.thresholds)
             frozen_category = lambda item: _length_category(
                 item.remaining_tokens, *thresholds[item.task_type])
@@ -3353,15 +3205,9 @@ class Decoding(ABC):
             if getattr(self.args, "target_attention_backend", "sdpa_per_sequence").endswith("_paged"):
                 kwargs["admit_kv"] = paged_admission()
             if lookahead or projected_plan is not None:
-                job = in_flight["job"] if projected_queues is None else None
-                applied_ids = (() if job is None or not job.verify_applied else
-                               tuple(sl.work_id for sl in job.plan.verify_slices))
                 plan = predict_next_plan(
                     queues, projected_plan, category_for=frozen_category,
-                    planning_time=planning_time,
-                    known_phase_results=None if job is None else dict(job.progress),
-                    completed_work_ids=() if job is None else set(job.completed),
-                    applied_work_ids=applied_ids, **kwargs)
+                    planning_time=planning_time, **kwargs)
             else:
                 plan = plan_iteration(queues, now=planning_time, **kwargs)
             metric = "lookahead_ms" if DIAG.context.plan_kind.startswith("lookahead") else "plan_ms"
@@ -3389,7 +3235,7 @@ class Decoding(ABC):
                           boundary_ms=(boundary_done - started) * 1000,
                           queue_sort_ms=(sort_done - boundary_done) * 1000, queue_count=len(items),
                           selected=plan.selected_work_ids, used_tokens=plan.used_tokens, pending_ready_count=ready_count,
-                          planned_task_type=task_type, device_ready_only=device_ready_only,
+                          device_ready_only=device_ready_only,
                           cpu_kv_deferred=len(cold_ready),
                           budget_left=plan.remaining_tokens, selected_count=len(plan.selected_work_ids),
                           selected_verify_count=len(plan.verify_slices), selected_prefill_count=len(plan.prefill_slices),
@@ -3431,9 +3277,7 @@ class Decoding(ABC):
                 return False
             slices = plan.ordered_slices
             current_pids = set(job.reserved_pids) if job is not None else set()
-            current_rows = ()
-            if job is not None:
-                current_rows = job.prefill_batch if job.verify_applied else job.verify_batch + job.prefill_batch
+            current_rows = job.batch if job is not None else ()
             protected = current_pids | {sl.proc_id for sl in slices}
             allow_reclaim_wait = not session_lookahead or job is None
             started = time.perf_counter()
@@ -3610,7 +3454,6 @@ class Decoding(ABC):
                 task_queues.version,
                 accept_stats_version[0],
                 plan_sequence["tick"],
-                bool(job and job.verify_applied),
             )
             if signature == last_prediction["signature"]:
                 return
@@ -3631,7 +3474,7 @@ class Decoding(ABC):
             predicted_plans = []
             projected = in_flight["plan"]
             step_gap = float(estimate) if estimate is not None else 0.0
-            prediction_tick = plan_sequence["verify_tick" if session_lookahead else "tick"]
+            prediction_tick = plan_sequence["tick"]
             lookahead_rounds = 1 if use_h1_prefetch else PREFETCH_LOOKAHEAD_ROUNDS
             for step in range(1, lookahead_rounds + 1):
                 if fifo_planner:
@@ -3641,7 +3484,6 @@ class Decoding(ABC):
                         projected_plan=projected,
                         diagnostic_kind="lookahead_prefetch_driven" if frozen else "lookahead",
                         planning_time=planning_time + step_gap * (step - 1),
-                        task_type="verify" if session_lookahead else None,
                     )
                 scheduler_metrics["lookahead_build_count"] += 1
                 predicted_plans.append(lookahead)
@@ -3765,7 +3607,7 @@ class Decoding(ABC):
             scheduler_metrics["prefetch_prediction_versions"] = scheduler_metrics.get("prefetch_prediction_versions", 0) + 1
 
         def build_device_ready_plan():
-            plan = build_plan(task_type="verify", device_ready_only=True)
+            plan = build_plan(device_ready_only=True)
             if plan.selected_work_ids or not plan._cold_ready_pids:
                 return plan
 
@@ -3779,22 +3621,7 @@ class Decoding(ABC):
             # the forecast does not fit. Never do this alongside ready rows.
             scheduler_metrics["device_ready_idle_demand_plans"] = (
                 scheduler_metrics.get("device_ready_idle_demand_plans", 0) + 1)
-            return build_plan(task_type="verify", max_num_seqs=1)
-
-        def build_separate_phase_plan(*, draining=False):
-            # Give the other phase first pick at the next dispatch.
-            # Each forward gets its own sequence, token and KV-page budget.
-            phases = (("prefill", "verify") if scheduler_state.get("last_phase") == "verify"
-                      else ("verify", "prefill"))
-            plan = None
-            for phase in phases:
-                if not task_queues.has_live_task(phase):
-                    continue
-                plan = (build_device_ready_plan() if phase == "verify" and not draining
-                        else build_plan(task_type=phase))
-                if plan.selected_work_ids:
-                    return plan
-            return plan
+            return build_plan(max_num_seqs=1)
 
         def predict_prefetch_driven_batch():
             job = in_flight["job"]
@@ -3876,26 +3703,14 @@ class Decoding(ABC):
 
 
             item_by_id = {item.work_id: item for item in plan._selected_items}
-            verify_batch = [
-                _slice_request(item_by_id[sl.work_id], sl) for sl in plan.verify_slices
-            ]
-            prefill_batch = [
-                _slice_request(item_by_id[sl.work_id], sl) for sl in plan.prefill_slices
-            ]
+            batch = [_slice_request(item_by_id[sl.work_id], sl) for sl in plan.ordered_slices]
             if getattr(plan, "_device_ready_plan", False):
-                for req in verify_batch:
+                for req in batch:
                     req["_device_ready_plan"] = True
-            reserved_pids = {sl.proc_id for sl in plan.verify_slices} | {
-                sl.proc_id for sl in plan.prefill_slices
-            }
-            # Compare the lookahead prediction with the plan that actually
-            # got admitted.  This is separate from KV readiness: a correct
-            # prediction can still miss if the transfer arrives too late.
-            # In the separate-phase path, Prefill doesn't consume a forecast.
-            compare_prediction = not session_lookahead or bool(verify_batch)
+            reserved_pids = {req["proc_id"] for req in batch}
             actual_verify_pids = {sl.proc_id for sl in plan.verify_slices}
             predicted_pids = set(prediction_compare_state.get("pids") or ())
-            if compare_prediction and predicted_pids:
+            if predicted_pids:
                 prediction_hits = predicted_pids & actual_verify_pids
                 prediction_misses = actual_verify_pids - predicted_pids
                 prediction_wasted = predicted_pids - actual_verify_pids
@@ -3907,8 +3722,8 @@ class Decoding(ABC):
                 scheduler_metrics["prefetch_prediction_wasted"] += len(prediction_wasted)
                 prediction_compare_state["pids"] = set()
 
-            current_tick = plan_sequence["verify_tick" if session_lookahead else "tick"]
-            snapshots = list(prediction_snapshots.items()) if compare_prediction else ()
+            current_tick = plan_sequence["tick"]
+            snapshots = list(prediction_snapshots.items())
             for source_tick, horizon_plans in snapshots:
                 delta = current_tick - source_tick + 1
                 if delta < 1:
@@ -3930,7 +3745,7 @@ class Decoding(ABC):
                 bucket["misses"] += len(actual_verify_pids - horizon_pids)
                 bucket["wasted"] += len(horizon_pids - actual_verify_pids)
             ready_at = getattr(plan, "ready_at", time.monotonic())
-            DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in verify_batch+prefill_batch])
+            DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in batch])
             reserve_admission_plan(plan)
             dispatched_ns = time.monotonic_ns()
             for item in item_by_id.values():
@@ -3946,7 +3761,7 @@ class Decoding(ABC):
                 transfers.admit()
                 with cache_lock:
                     residency.reserve(reserved_pids)
-                    for req in verify_batch + prefill_batch:
+                    for req in batch:
                         pid = req["proc_id"]
                         req["_plan_ready_at"] = ready_at
                         req["_prediction_horizon"] = prediction_horizon_by_pid.get(pid)
@@ -3995,11 +3810,10 @@ class Decoding(ABC):
                                     bucket[state_name] += 1
                                 tickets[pid] = req["_cache_ticket"] = ticket
             else:
-                for req in verify_batch + prefill_batch:
+                for req in batch:
                     req["_plan_ready_at"] = ready_at
             job = _ExecutionJob(
-                plan=plan, item_by_id=item_by_id, verify_batch=verify_batch,
-                prefill_batch=prefill_batch, reserved_pids=reserved_pids,
+                plan=plan, item_by_id=item_by_id, batch=batch, reserved_pids=reserved_pids,
                 cache_tickets=tickets, ready_at=ready_at)
             in_flight["plan"] = plan
             in_flight["job"] = job
@@ -4008,10 +3822,6 @@ class Decoding(ABC):
                 if PREFETCH_BEFORE_SUBMIT and not use_h1_prefetch:
                     refresh_prefetch()
                 executor.submit(job)
-                if session_lookahead:
-                    scheduler_state["last_phase"] = "verify" if verify_batch else "prefill"
-                    if verify_batch:
-                        plan_sequence["verify_tick"] += 1
                 scheduler_metrics["actual_plans"] += 1
             except BaseException:
                 in_flight["plan"] = None
@@ -4024,9 +3834,7 @@ class Decoding(ABC):
                 abort_admission_plan(plan)
                 raise
 
-        # The Verify->Prefill phase protocol and the no_grad/energy wrapper
-        # live in scheduler_runtime so tests exercise the production executor.
-        def run_target_phase(batch):
+        def run_target_batch(batch):
             result = handle_request_batch(batch, return_responses=True)
             if prefetch_driven and compute_stream is not None:
                 continuing = [pid for pid, response in result.items() if response.get("stop_reason") != "eos"]
@@ -4036,7 +3844,7 @@ class Decoding(ABC):
 
         run_job = make_forward_job_runner(
             make_forward_batch_runner(
-                run_target_phase,
+                run_target_batch,
                 on_batch_start=(
                     energy_service.enter_active if energy_service is not None else None
                 ),
@@ -4048,7 +3856,7 @@ class Decoding(ABC):
         )
 
         def run_prefetch_driven_job(job):
-            # Fence all successful H1 candidates before the first phase. The
+            # Fence all successful H1 candidates before the forward. The
             # normal restore path covers any rows with no candidate.
             if h1_prefetch is not None and not snapshot_stop_requested():
                 for sl in job.plan.ordered_slices:
@@ -4060,7 +3868,7 @@ class Decoding(ABC):
                         scheduler_metrics["prefetch_driven_wait_ms"] += (time.monotonic() - wait_started) * 1000
                         if DIAG.kv_io_traced:
                             DIAG.kv_io_host_wait(wait_epoch_ns, "h2d", "prefetch_ready")
-            yield from run_job(job)
+            return run_job(job)
 
         def _retire_finished(job, completed):
             finished = set(completed)
@@ -4104,13 +3912,11 @@ class Decoding(ABC):
             scheduler_metrics["gamma_rounds"] = gamma_control.rounds
             return response
 
-        def _apply_verify_phase(job, verify_responses):
+        def _apply_verify(job, verify_responses):
             """Commit Verify progress and return responses to callers."""
 
-            if job.verify_applied:
-                return
             plan = job.plan
-            for sl, sliced_req in zip(plan.verify_slices, job.verify_batch):
+            for sl in plan.verify_slices:
                 item = job.item_by_id[sl.work_id]
                 if getattr(item, "cancel_pending", False):
                     item.finished = True
@@ -4125,10 +3931,9 @@ class Decoding(ABC):
                 for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                     setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(response.get(metric, 0.0)))
                 accumulate_io_stall(item, response)
-                physical_prefix = int(sliced_req["prefix_len"])
                 accepted = int(response["accepted"])
-                accepted_chunk = max(0, accepted - physical_prefix)
                 current_prefix = item.base_prefix_len + item.accepted_so_far
+                accepted_chunk = max(0, accepted - current_prefix)
                 item.cursor += accepted_chunk
                 item.accepted_so_far += accepted_chunk
                 job.progress[item.work_id] = accepted_chunk
@@ -4154,17 +3959,16 @@ class Decoding(ABC):
                     if item.proc_id in committed_prefix_tokens:
                         committed_prefix_tokens[item.proc_id] = committed_prefix_tokens[item.proc_id][:current_prefix + accepted_chunk]
                     scheduler_metrics["partial_verify"] += 1
-            job.verify_applied = True
 
-        def _apply_prefill_phase(job, prefill_responses):
+        def _apply_prefill(job, prefill_responses):
             plan = job.plan
             for sl in plan.prefill_slices:
                 item = job.item_by_id[sl.work_id]
                 item.cursor = sl.offset + sl.draft_token_count
-                phase_response = prefill_responses.get(item.proc_id, {})
+                response = prefill_responses[item.proc_id]
                 for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
-                    setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(phase_response.get(metric, 0.0)))
-                accumulate_io_stall(item, phase_response)
+                    setattr(item, metric + "_total", getattr(item, metric + "_total", 0.0) + float(response.get(metric, 0.0)))
+                accumulate_io_stall(item, response)
                 scheduler_metrics["timing_ready_prefill_forwards"] += 1
                 if getattr(item, "cancel_pending", False):
                     # The cancel arrived after admission; the forward is not
@@ -4176,9 +3980,6 @@ class Decoding(ABC):
                 if item.cursor >= item.total_tokens:
                     item.finished = True
                     job.completed.add(item.work_id)
-                    response = prefill_responses.get(item.proc_id)
-                    if response is None:
-                        raise RuntimeError(f"missing prefill response for {item.work_id}")
                     for metric in ("forward_gpu_ms", "batch_start_delay_ms"):
                         response[metric] = getattr(item, metric + "_total", 0.0)
                     response.update(item.io_stall.fields())
@@ -4191,35 +3992,21 @@ class Decoding(ABC):
                 job.progress[sl.work_id] = sl.draft_token_count
 
         def apply_outcome(outcome):
-            """Control-owner body: apply one phase exactly once.
-
-            A Verify-only intermediate phase keeps the plan in flight; the
-            final phase commits progress, advances WR state and retires
-            terminated WorkItems.
-            """
-
+            """Apply every row, then commit the admitted plan once."""
             job = outcome.job
             plan = job.plan
             committed = False
             try:
                 if outcome.error is not None:
-                    abort_admission_plan(plan)
                     raise outcome.error
 
-                if outcome.phase == "cancelled":
+                if outcome.cancelled:
                     abort_admission_plan(plan)
                     _retire_finished(job, job.completed)
                     return
 
-                if outcome.phase == "verify":
-                    # Verify always runs before Prefill, even when one plan
-                    # admits both types.  Each WorkItem appears at most once.
-                    _apply_verify_phase(job, outcome.verify_responses)
-                    return
-
-                if not job.verify_applied and outcome.verify_responses:
-                    _apply_verify_phase(job, outcome.verify_responses)
-                _apply_prefill_phase(job, outcome.prefill_responses)
+                _apply_verify(job, outcome.responses)
+                _apply_prefill(job, outcome.responses)
                 if fifo_planner:
                     commit_admission_plan(plan, completed_work_ids=job.completed, progress=job.progress)
                 else:
@@ -4243,22 +4030,17 @@ class Decoding(ABC):
             except BaseException:
                 if not committed:
                     abort_admission_plan(plan)
-                # An intermediate-stage failure still ends this plan.
+                raise
+            finally:
+                if committed:
+                    observe_forward_duration(time.monotonic() - job.ready_at)
                 in_flight["plan"] = None
                 in_flight["job"] = None
                 residency.release(job.reserved_pids)
-                raise
-            finally:
-                if outcome.final or outcome.error is not None:
-                    if outcome.final and outcome.error is None and outcome.phase != "cancelled":
-                        observe_forward_duration(time.monotonic() - job.ready_at)
-                    in_flight["plan"] = None
-                    in_flight["job"] = None
-                    residency.release(job.reserved_pids)
-                    if residency_manager.active:
-                        transfers.release_admission()
-                        for ticket in job.cache_tickets.values():
-                            transfers.retire(ticket)
+                if residency_manager.active:
+                    transfers.release_admission()
+                    for ticket in job.cache_tickets.values():
+                        transfers.retire(ticket)
 
         # ---------------------- 主循环 -------------------------------
 
@@ -4666,7 +4448,7 @@ class Decoding(ABC):
             else:
                 admission_planner = (build_standard_sd_plan if fifo_planner else
                                      build_prefetch_driven_plan if freeze_prefetch_batch else
-                                     build_separate_phase_plan if session_lookahead else build_plan)
+                                     build_device_ready_plan if session_lookahead else build_plan)
                 prefetch_callback = refresh_prefetch
             # The KV prefetch thread is started lazily by the residency
             # manager, on the first BYPASS -> ACTIVE transition.
@@ -4683,7 +4465,7 @@ class Decoding(ABC):
                 wake_event=wake_event,
                 maintenance=maintain_scheduler,
                 build_shutdown_plan=(lambda: None if snapshot_stop_requested() else
-                                     build_separate_phase_plan(draining=True))
+                                     build_plan())
                 if session_lookahead else None,
             )
             runtime.run()

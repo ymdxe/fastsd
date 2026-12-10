@@ -26,6 +26,7 @@ selected with ``--kv_batch_mode padded``.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache
@@ -113,7 +114,7 @@ def _varlen_generate(
     residuals,      # list[Tensor]: each (1, r_i) on the model device
     proc_ids,       # list[Any] aligned with residuals
     pad_token_id,   # signature parity with KVCacheModel_batching.generate; unused
-    is_prefill: bool = False,
+    is_prefill: bool | Sequence[bool] = False,
     input_lens=None,  # signature parity; unused (no padding in this path)
     sample_next: bool = True,
     return_results: bool = True,
@@ -343,16 +344,24 @@ def _varlen_generate(
     # BF16/FP16; this is the representation used by rejection residual math.
     # Prefill needs only the final boundary distribution for each sequence.
     # Avoid materializing total_prompt_tokens x vocabulary FP32 logits.
-    boundary_only = is_prefill and kv_manager.bounded_probabilities
-    head_input = hidden_states[[e - 1 for _, e, _ in seq_ranges]] if boundary_only else hidden_states
+    prefill_rows = [is_prefill] * len(proc_ids) if isinstance(is_prefill, bool) else is_prefill
+    head_ranges = [(e - 1 if prefill and kv_manager.bounded_probabilities else s, e)
+                   for (s, e, _), prefill in zip(seq_ranges, prefill_rows, strict=True)]
+    head_lengths = [end - start for start, end in head_ranges]
+    head_input = hidden_states
+    if sum(head_lengths) < hidden_states.shape[0]:
+        positions = [pos for start, end in head_ranges for pos in range(start, end)]
+        head_input = hidden_states[positions]
     logits = model.lm_head(head_input)
-    greedy_ar = boundary_only and not sample_next and getattr(kv_manager, 'greedy_ar', False)
+    greedy_ar = (kv_manager.bounded_probabilities and all(prefill_rows) and not sample_next
+                 and getattr(kv_manager, 'greedy_ar', False))
     if return_results:
         logits = logits[:, :vocab_size]
         if greedy_ar:
             next_tokens = logits.argmax(dim=-1)
         else:
             logits = logits.float()
+            logits_by_row = logits.split(head_lengths)
     else:
         # Peer ranks participate in the LM head collective and retain KV only.
         del logits
@@ -377,12 +386,9 @@ def _varlen_generate(
         if greedy_ar:
             new_x.append(torch.cat([flat_parts[i], next_tokens[i:i + 1]], dim=0))
             continue
-        logits_i = (logits[i:i + 1] if boundary_only else logits[s:e]).unsqueeze(0)  # (1, Lq, V)
-        # norm_logits normalizes every row independently, including greedy.
-        logits_i = norm_logits(logits_i[0], temperature, top_k, top_p).unsqueeze(0)
-
-        row_start = cached_len + seq_len - 1 if boundary_only else cached_len
-        kv_manager.store_probabilities(pid, logits_i, row_start, prefill=is_prefill)
+        logits_i = norm_logits(logits_by_row[i], temperature, top_k, top_p).unsqueeze(0)
+        row_start = cached_len + seq_len - head_lengths[i]
+        kv_manager.store_probabilities(pid, logits_i, row_start, prefill=prefill_rows[i])
 
         sampled = (
             sample(logits_i[0, -1:, :])
