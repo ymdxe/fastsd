@@ -12,6 +12,7 @@ import re
 import statistics
 import sys
 import tempfile
+from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -40,7 +41,7 @@ WINDOW_TREND_FIELDS = (
 
 
 def read_csv(path):
-    if not path.is_file():
+    if path is None or not Path(path).is_file():
         return []
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
@@ -69,7 +70,7 @@ def csv_write(path, rows, *, fields=()):
 
 
 def json_file(path):
-    return json.loads(path.read_text()) if path.is_file() else {}
+    return json.loads(path.read_text()) if path is not None and Path(path).is_file() else {}
 
 
 def collect_worker_gammas(directory, spec):
@@ -86,7 +87,7 @@ def collect_worker_gammas(directory, spec):
 
 
 def json_lines(path):
-    if not path.is_file():
+    if path is None or not Path(path).is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
@@ -101,6 +102,19 @@ def number(value):
 
 def values(rows, key):
     return [value for row in rows if (value := number(row.get(key))) is not None]
+
+
+def specedge_completion_stats(rows):
+    """Aggregate edge diagnostics over the same completed-request cohort."""
+    observed = [row for row in rows if row.get("specedge_implementation") == "standard_sd_single_chain"]
+    depths = Counter()
+    for row in observed:
+        depths.update(json.loads(row["verify_gamma_histogram"]))
+    return {
+        "specedge_completion_verify_gamma_histogram": dict(depths) if observed else None,
+        **{f"specedge_completion_{key}": int(sum(values(observed, key))) if observed else None
+           for key in ("ahead_generated_tokens", "ahead_reused_tokens", "ahead_discarded_tokens")},
+    }
 
 
 def window_latencies(samples):
@@ -667,9 +681,14 @@ def collect_window(directory, spec, workload):
 
     target = directory / "target"
     scheduler = json_file(target / "scheduler_metrics.json").get("fastsd_scheduler", {})
+    kv_residency = scheduler.get("kv_residency") or {}
+    # "draining" is written after the final KV counters and before the optional
+    # complete marker. A controller SIGTERM during that narrow window must not
+    # turn valid eviction/restore counters into None. A non-empty KV counter
+    # block is itself proof that the final scheduler snapshot was published.
+    scheduler_metrics_ok = bool(kv_residency) or scheduler.get("metrics_status") in {"complete", "draining"}
     is_vllm = spec.get("method") == "ar" and scheduler.get("telemetry_source") == "vllm_prometheus"
     vllm_metrics_complete = is_vllm and collect_vllm_metrics(directory, run_keys, in_window)
-    kv_residency = scheduler.get("kv_residency") or {}
     trace = target / "final_trace"
     events = []
     corrupt_trace = False
@@ -744,7 +763,8 @@ def collect_window(directory, spec, workload):
                "n_cancelled": sum(row["status"] == "cancelled" for row in records),
                "last_scheduled_arrival_s": max(values(workload, "scheduled_arrival_s"), default=None),
                "OOM": oom,
-               "target_metrics_complete": scheduler.get("metrics_status") == "complete" and (trace_complete or vllm_metrics_complete),
+               "target_metrics_complete": scheduler_metrics_ok or vllm_metrics_complete,
+               "target_trace_complete": trace_complete,
                "target_runtime": scheduler.get("target_runtime"),
                "target_attention_backend": scheduler.get("target_attention_backend"),
                "target_compile": scheduler.get("target_compile"),
@@ -756,9 +776,9 @@ def collect_window(directory, spec, workload):
                "target_forward_count": len(forwards) if trace_complete else None,
                "target_peak_batch_size": max(values(forwards, "batch_size"), default=None),
                "target_peak_batch_tokens": max(values(forwards, "batch_tokens"), default=None),
-               "target_kv_evictions": sum(values(kv, "evictions")) if trace_complete else None,
-               "target_kv_restores": sum(values(kv, "restores")) if trace_complete else None,
-               "target_kv_eos_releases": sum(values(kv, "releases")) if trace_complete else None,
+               "target_kv_evictions": int(kv_residency.get("residency_evictions", 0)) if scheduler_metrics_ok else None,
+               "target_kv_restores": int(kv_residency.get("residency_restores", 0)) if scheduler_metrics_ok else None,
+               "target_kv_eos_releases": int(scheduler.get("kv_eos_releases", 0)) if scheduler_metrics_ok else None,
                "target_kv_reclaim_policy": kv_residency.get("reclaim_policy"),
                "target_kv_victim_policy": kv_residency.get("victim_policy"),
                "target_peak_gpu_kv_bytes": peak_gpu_kv_bytes,
@@ -786,6 +806,8 @@ def collect_window(directory, spec, workload):
                        vllm_kv_offloading_gib=scheduler.get("vllm_kv_offloading_gib"))
     if central:
         summary.update(n_claimed=len(claims), n_unclaimed=len(workload) - len(claims))
+    if spec.get("specedge_implementation") == "standard_sd_single_chain":
+        summary.update(specedge_completion_stats(observed_ok))
     completion_samples = {metric: values(observed_ok, metric) for metric in METRICS}
     output_tokens = sum(int(tokens) for tokens in values(observed_ok, "generated_tokens"))
     completion_seconds = (actual_end - window_start if window_start is not None and actual_end > window_start
@@ -828,6 +850,24 @@ def collect_window(directory, spec, workload):
     summary.update(throughput_tok_per_j=ratio(throughput_tokens, energy_j) if throughput_tokens is not None else None,
                    goodput_tok_per_j=ratio(goodput_tokens, energy_j) if goodput_tokens is not None else None)
     waits, summary["io_stall_s"] = collect_io_stall(events, trace_status, trace_complete, t0, actual_end)
+    if summary["io_stall_s"] is None:
+        # The controller can terminate the target before final_trace closes.
+        # Fall back to the edge-side per-request exposed-stall counters; this is
+        # additive, not a wall-clock union, so label the source explicitly.
+        stalled_ms = 0.0
+        seen = False
+        for record in records:
+            try:
+                payload = json.loads(record.get("raw_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            value = number(payload.get("io_stall_ms_total"))
+            if value is not None:
+                stalled_ms += value
+                seen = True
+        if seen:
+            summary["io_stall_s"] = stalled_ms / 1000.0
+            summary["io_stall_source"] = "edge_request_sum"
     summary.update(collect_window_diagnostics(directory, spec, run_keys, records, starts, events,
                                               trace_complete, energy_start, energy_stop,
                                               specedge_batches=specedge_batches))
@@ -1083,6 +1123,8 @@ def collect(directory, spec, workload):
         summary.update(target_service="mindie", client_workers=spec["drafts"],
                        gamma=None, token_budget=None, verify_method=None, draft=None, draft_dtype=None, draft_top_k=None,
                        batch_size=(spec.get("mindie", {}).get("deployment") or {}).get("maxBatchSize"))
+    if spec.get("specedge_implementation") == "standard_sd_single_chain":
+        summary.update(specedge_completion_stats(completed))
     if specedge:
         summary.update(draft_structure=scheduler.get("draft_structure"), target_verify_method=scheduler.get("verify_method"),
                        target_runtime=scheduler.get("target_runtime"),
@@ -1324,6 +1366,8 @@ def main():
     parser.add_argument("--workload", type=Path)
     args = parser.parse_args()
     if args.command == "collect":
+        if args.spec is None:
+            parser.error("collect requires --spec")
         spec = json_file(args.spec)
         for key in WINDOW_DEFAULTS:
             if override := os.environ.get(f"FASTSD_REPORT_{key.upper()}"):

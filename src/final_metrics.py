@@ -78,7 +78,8 @@ REQUEST_FIELDS = (
     "generated_tokens", "input_token_count", "ttft_ms", "arrival_ttft_ms", "ttft_basis", "tpot_ms", "e2e_ms",
     "scheduled_arrival_s", "actual_arrival_s", "arrival_lag_ms", "queue_wait_ms",
     "processing_start_epoch_s", "completion_epoch_s", "accepted_tokens",
-    "draft_proposed_tokens", "error_type", "error", "stop_reason", "raw_json",
+    "draft_proposed_tokens", "specedge_implementation", "verify_gamma_histogram", "ahead_generated_tokens",
+    "ahead_reused_tokens", "ahead_discarded_tokens", "error_type", "error", "stop_reason", "raw_json",
 )
 
 
@@ -97,6 +98,8 @@ def record_worker_gamma(directory, worker, depth):
 def record_request(directory, worker, record):
     row = {**record, "run_id": os.environ.get("FASTSD_FINAL_RUN_ID"),
            "node": os.environ.get("FASTSD_FINAL_NODE"), "raw_json": json.dumps(record)}
+    if "verify_gamma_histogram" in record:
+        row["verify_gamma_histogram"] = json.dumps(record["verify_gamma_histogram"], sort_keys=True)
     path = Path(directory) / f"requests-{worker}.csv"
     with path.open("a", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, REQUEST_FIELDS, extrasaction="ignore")

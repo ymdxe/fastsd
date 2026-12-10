@@ -126,9 +126,11 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
-elif [[ "$CASE" == specedge ]]; then
-  EXTRA=(--server_sched_mode specedge --no-kv_prefetch)
-  EXTRA+=(--enable_pipeline --overlap_prefill_first_draft)
+elif [[ "$CASE" == specedge || "$CASE" == specedge-single-chain ]]; then
+  EXTRA=(--profile custom --server_sched_mode standard_sd
+         --specedge_max_context "${SPECEDGE_MAX_CONTEXT:-2048}"
+         --enable_pipeline --enable_proactive_draft --no-enable_latency_priority
+         --no-overlap_prefill_first_draft --no-kv_prefetch)
 elif [[ "$CASE" == fastsd* ]]; then
   EXTRA=(--server_sched_mode fastsd)
   if [[ "$CASE" == *nopipeline* ]]; then

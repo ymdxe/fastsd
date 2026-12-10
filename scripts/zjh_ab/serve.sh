@@ -139,13 +139,6 @@ if [[ "$CASE" == vllm-ar ]]; then
 fi
 
 TARGET_LAUNCH=("$NODE2_PY")
-if [[ "$CASE" == specedge-single-chain ]]; then
-  export TARGET_MODEL_NODE2 DRAFT_MODEL DATASET TARGET_BACKEND TARGET_DTYPE BATCH_SIZE GAMMA
-  export MAX_TOKENS SEED TEMPERATURE TOP_K TOP_P DRAFT_TOP_K VERIFY_METHOD KV_RESIDENCY_BUDGET_MB
-  start_power_monitor
-  "${SPECEDGE_PYTHON:-$NODE2_PY}" baselines/specedge/integration/campaign.py target "$EXP_DIR"
-  exit
-fi
 if [[ "${TARGET_BACKEND:-cuda}" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   if [[ "$FASTSD_TARGET_DEVICE" != cuda:0 ]]; then
     echo 'CUDA TP requires FASTSD_TARGET_DEVICE=cuda:0 after device remapping' >&2
@@ -229,7 +222,7 @@ case "$CASE" in
       --no-kv_prefetch --kv_prefetch_mode overlap \
       "${BASELINE_RESIDENCY[@]}"
     ;;
-  sd-cpu)
+  sd-cpu|specedge|specedge-single-chain)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     start_power_monitor
@@ -238,17 +231,6 @@ case "$CASE" in
       --profile vanilla --server_sched_mode standard_sd \
       --no-enable_pipeline --no-overlap_prefill_first_draft \
       --no-enable_proactive_draft --no-enable_latency_priority \
-      --no-kv_prefetch --kv_prefetch_mode overlap \
-      "${BASELINE_RESIDENCY[@]}"
-    ;;
-  specedge)
-    export FASTSD_TARGET_MODE=speculative
-    COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
-    start_power_monitor
-    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
-      --profile custom --server_sched_mode specedge --scheduler_policy legacy \
-      --enable_pipeline --overlap_prefill_first_draft \
-      --enable_proactive_draft \
       --no-kv_prefetch --kv_prefetch_mode overlap \
       "${BASELINE_RESIDENCY[@]}"
     ;;

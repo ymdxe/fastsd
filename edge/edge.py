@@ -2057,8 +2057,11 @@ class EdgeRunner(Decoding):
     ):
         from src.common_metrics import IOStall
         from src import final_metrics
+        from src.progress_control import specedge_draft_depth
 
         final_run = online_work is None and final_metrics.enabled()
+        specedge_context = getattr(self.args, "specedge_max_context", None)
+        specedge = specedge_context is not None
         worker_gamma = int(self.args.gamma)
         if online_work is None:
             worker_gamma = worker_gammas(worker_gamma, self.args.num_drafts)[proc_id]
@@ -2221,6 +2224,9 @@ class EdgeRunner(Decoding):
                 prefix = input_ids.clone()
                 max_new_tokens = request.max_tokens if request is not None else self.args.max_tokens
                 max_len = input_ids.shape[1] + max_new_tokens
+                if specedge and (input_ids.shape[1] < 2 or max_len + worker_gamma > specedge_context):
+                    raise ValueError(f"prompt={input_ids.shape[1]}, gamma={worker_gamma}, max_tokens={max_new_tokens} "
+                                     f"must fit SPECEDGE_MAX_CONTEXT={specedge_context}")
                 first_token_time = None
                 first_token_epoch = None
                 token_recorder = (final_metrics.TokenRecorder(self.args.exp_name, proc_id, sample, arrival_origin,
@@ -2229,6 +2235,7 @@ class EdgeRunner(Decoding):
                 defer_token_record = token_recorder is not None and self.args.stop_policy == "dataset"
                 pipeline_enabled = bool(getattr(self.args, "enable_pipeline", True))
                 proactive_enabled = bool(getattr(self.args, "enable_proactive_draft", True))
+                ahead_cap = worker_gamma + 1 if specedge else int(getattr(self.args, "ahead_max_tokens", 4))
                 overlap_prefill_first_draft = bool(timing_protocol or getattr(self.args, "overlap_prefill_first_draft", False))
                 final_token = None
                 reused_pending_tokens: List[int] = []
@@ -2278,10 +2285,14 @@ class EdgeRunner(Decoding):
                             if key in first_round_timings
                         }
                     else:
+                        if specedge:
+                            draft_call = lambda: _timed_local_draft_generate(approx_model_cache, prefix, current_gamma)
+                        else:
+                            draft_call = lambda: approx_model_cache.generate(prefix, current_gamma)
                         first_round_x, prefill_resp, first_round_timings = _run_first_draft_with_prefill(
                             verify_executor,
                             prefill_call,
-                            lambda: approx_model_cache.generate(prefix, current_gamma),
+                            draft_call,
                             overlap=overlap_prefill_first_draft,
                             timeout=float(getattr(self.args, "request_timeout", 0.0)),
                         )
@@ -2323,6 +2334,8 @@ class EdgeRunner(Decoding):
                 ahead_generated_tokens = ahead_reused_tokens = 0
                 ahead_forward_s = response_consumption_delay_s = 0.0
                 ahead_forward_per_token_s = 0.0
+                draft_step_s = 0.0
+                effective_depths = {}
                 previous_verify_wait_s = 0.0
                 reuse_hit_rounds = 0
                 reuse_miss_rounds = 0
@@ -2355,6 +2368,8 @@ class EdgeRunner(Decoding):
                     approx_model_cache.retain_probabilities(prefix_len - 1)
                     round_start = time.monotonic()
                     req_gamma = min(current_gamma, max_len - prefix_len)
+                    if specedge:
+                        effective_depths[req_gamma] = effective_depths.get(req_gamma, 0) + 1
                     local_decode_per_token_s = None
                     fresh_decode_tokens = 0
                     reuse_count = 0
@@ -2528,7 +2543,7 @@ class EdgeRunner(Decoding):
                     overlap_tokens: List[int] = []
                     overlap_prob_rows: List[torch.Tensor] = []
                     overlap_prefix = x
-                    max_overlap_tokens = max(0, min(int(getattr(self.args, "ahead_max_tokens", 4)), max_len - x.shape[1]))
+                    max_overlap_tokens = max(0, min(ahead_cap, max_len - x.shape[1]))
                     ahead_started = time.monotonic()
                     wait_start = time.monotonic()
                     wait_draft_steps = 0
@@ -2546,16 +2561,19 @@ class EdgeRunner(Decoding):
                         # meaningful wait-window decision on the next round.
                         if ahead_forward_per_token_s <= 0 and local_decode_per_token_s:
                             ahead_forward_per_token_s = float(local_decode_per_token_s)
-                        ahead_control.begin_round(cap=max_overlap_tokens,
-                            expected_wait_s=previous_verify_wait_s, draft_s=ahead_forward_per_token_s)
-                        while not verify_future.done() and ahead_control.allow(
-                            steps=len(overlap_tokens), cap=max_overlap_tokens,
-                            elapsed_s=time.monotonic() - ahead_started,
-                            expected_wait_s=previous_verify_wait_s,
-                            draft_s=ahead_forward_per_token_s,
-                        ):
+                        if not specedge:
+                            ahead_control.begin_round(cap=max_overlap_tokens,
+                                expected_wait_s=previous_verify_wait_s, draft_s=ahead_forward_per_token_s)
+                        while not verify_future.done() and len(overlap_tokens) < max_overlap_tokens:
+                            if not specedge and not ahead_control.allow(
+                                steps=len(overlap_tokens), cap=max_overlap_tokens,
+                                elapsed_s=time.monotonic() - ahead_started,
+                                expected_wait_s=previous_verify_wait_s,
+                                draft_s=ahead_forward_per_token_s,
+                            ):
+                                break
                             step_started = time.monotonic()
-                            DIAG.emit("ahead_step_start", task_id=task_id, prefix_len=prefix_len, step=len(overlap_tokens), round=rounds, controller_state=ahead_control.state)
+                            DIAG.emit("ahead_step_start", task_id=task_id, prefix_len=prefix_len, step=len(overlap_tokens), round=rounds, controller_state="specedge" if specedge else ahead_control.state)
                             if verify_method == "rejection":
                                 overlap_prefix, overlap_rows = approx_model_cache.generate_with_probs(
                                     overlap_prefix, 1
@@ -2638,7 +2656,13 @@ class EdgeRunner(Decoding):
                     accepted_total += max(0, accepted_cnt)
                     drafted_total += max(1, req_gamma)
                     final_token = int(verify_resp["final_token"])
-                    if "suggested_gamma" in verify_resp:
+                    if specedge:
+                        if local_decode_per_token_s:
+                            draft_step_s = local_decode_per_token_s
+                        current_gamma = specedge_draft_depth(worker_gamma, draft_s=draft_step_s,
+                            verify_s=(verify_resp.get("verify_gpu_ms") or verify_ms) / 1000.0,
+                            rtt_s=last_transport_rtt)
+                    elif "suggested_gamma" in verify_resp:
                         current_gamma = int(verify_resp["suggested_gamma"])
                     if getattr(self.args, "debug_pipeline", False):
                         self.color_print(
@@ -2678,7 +2702,8 @@ class EdgeRunner(Decoding):
 
                     if proactive_enabled and accepted_cnt == req_gamma and overlap_tokens:
                         if overlap_tokens[0] == final_token:
-                            reuse_limit = min(current_gamma, max(0, max_len - prefix.shape[1]))
+                            reuse_limit = min(worker_gamma if specedge else current_gamma,
+                                              max(0, max_len - prefix.shape[1]))
                             reused_pending_tokens = overlap_tokens[1 : 1 + reuse_limit]
                             if verify_method == "rejection":
                                 reused_pending_prob_rows = [
@@ -2719,6 +2744,10 @@ class EdgeRunner(Decoding):
                             )
 
                     if reused_pending_tokens and not hit_eos and prefix.shape[1] < max_len:
+                        if specedge:
+                            # The calibrated depth budgets fresh draft forwards. Aligned
+                            # candidates extend the next proposal up to the worker cap.
+                            current_gamma = min(worker_gamma, current_gamma + len(reused_pending_tokens))
                         # The last generated token has no KV yet. Keep exactly the
                         # prefix used for next round, including confirmed ahead KV.
                         keep = min(approx_model_cache._past_key_values.get_seq_length(),
@@ -2729,7 +2758,7 @@ class EdgeRunner(Decoding):
                         reused_pending_tokens = []
                         reused_pending_prob_rows = []
 
-                    if overlap_tokens:
+                    if overlap_tokens and not specedge:
                         pending_ahead_observation = (len(overlap_tokens), ahead_forward_per_token_s, response_delay)
 
                     if hit_eos:
@@ -2860,6 +2889,8 @@ class EdgeRunner(Decoding):
                     "draft_support_tail_mass": 0.0 if verify_method == "rejection" else None,
                     "enable_pipeline": pipeline_enabled,
                     "enable_proactive_draft": proactive_enabled,
+                    **({"specedge_implementation": "standard_sd_single_chain",
+                        "verify_gamma_histogram": effective_depths} if specedge else {}),
                     "enable_latency_priority": timing_protocol,
                     "generated_tokens": generated_tokens,
                     "input_token_count": int(input_ids.shape[1]),
@@ -2955,7 +2986,7 @@ class EdgeRunner(Decoding):
                     "response_ready_to_consumed_ms": response_consumption_delay_s * 1000.0,
                     "draft_forward_tokens": approx_model_cache.forward_tokens,
                     "draft_forward_cpu_ms": approx_model_cache.forward_cpu_s * 1000.0,
-                    "ahead_max_tokens": int(getattr(self.args, "ahead_max_tokens", 4)),
+                    "ahead_max_tokens": ahead_cap,
                     "reuse_hit_rounds": int(reuse_hit_rounds),
                     "reuse_miss_rounds": int(reuse_miss_rounds),
                     "reuse_skip_not_full_accept_rounds": int(reuse_miss_not_full_accept_rounds),
@@ -2979,7 +3010,9 @@ class EdgeRunner(Decoding):
                         "TCP/IP, and SSH encapsulation"
                     ),
                 }
-                if self.args.server_sched_mode == "specedge":
+                if specedge:
+                    per_task.update(method="specedge", draft_structure="single_chain")
+                elif self.args.server_sched_mode == "specedge":
                     per_task.update(
                         method="specedge_sched",
                         baseline_scope="server_scheduler_only",

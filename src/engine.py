@@ -1133,6 +1133,7 @@ class Decoding(ABC):
         if paged_pool is not None:
             metrics.update(kv_block_tokens=paged_pool.block_tokens, kv_pool_bytes=kv_budget_bytes,
                            kv_budget_effective_bytes=kv_budget_bytes, target_attention_preflight_passed=True)
+        metrics["kv_residency"] = residency.stats()
         self.persist_target_metrics("running")
         ready_callback = getattr(self, "_service_ready_callback", None)
         window_round = os.environ.get("FASTSD_WINDOW_ROUND") == "1"
@@ -1269,6 +1270,7 @@ class Decoding(ABC):
 
         active = deque()
         closing = False
+        last_metrics_persist = time.monotonic()
         try:
             if ready_callback is not None:
                 ready_callback()
@@ -1445,6 +1447,10 @@ class Decoding(ABC):
                     else:
                         used_bytes = sum(int(value.get_seq_length()) for value in cache._past_key_values.values()) * kv_bytes_per_token
                     metrics["max_gpu_resident_kv_bytes"] = max(metrics.get("max_gpu_resident_kv_bytes", 0), used_bytes)
+                    metrics["kv_residency"] = residency.stats()
+                    if time.monotonic() - last_metrics_persist >= 2.0:
+                        self.persist_target_metrics("running")
+                        last_metrics_persist = time.monotonic()
                 first_token_ns = time.monotonic_ns()
                 completed = []
                 for (state, residual), token in zip(batch, tokens, strict=True):

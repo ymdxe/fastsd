@@ -8,9 +8,10 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -56,6 +57,72 @@ class LauncherIntegration(unittest.TestCase):
 
 
 class TargetIntegration(unittest.TestCase):
+    def test_single_chain_edge_reuses_probability_rows_only_after_complete_alignment(self):
+        from edge.edge import EdgeRunner
+        from src.speculative_sampling import decode_sparse_block
+
+        for accepted, bonus, expected_reuse in ((4, 7, True), (4, 8, False), (3, 7, False)):
+            with self.subTest(accepted=accepted, bonus=bonus), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode', 'standard_sd',
+                    '--specedge_max_context', '32', '--gamma', '4', '--max_tokens', '9', '--draft_top_k', '1',
+                    '--dataset', 'humaneval', '--verify_method', 'rejection', '--exp_name', temp, '--edge_threads', '1']))
+                stack.enter_context(patch.dict(os.environ, {'FASTSD_FINAL_METRICS': '0', 'FASTSD_WORKER_GAMMAS': ''}))
+                args = parse_arguments()
+                args.edge_use_cpu = True
+                args.vocab_size = 32
+                args.server_url = 'http://localhost:8003'
+                args.request_timeout = 10
+                model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+                    num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+                drafted_ahead = threading.Event()
+                forwards = []
+
+                def draft_logits(_layer, _inputs, logits):
+                    logits = torch.zeros_like(logits)
+                    logits[..., 7] = 20
+                    forwards.append(1)
+                    if len(forwards) == 8:
+                        drafted_ahead.set()
+                    return logits
+
+                model.lm_head.register_forward_hook(draft_logits)
+                client = Mock()
+                client.health.return_value = {'status': 'ok'}
+                client.prefill.return_value = {'status': 'prefill_ok'}
+                client.snapshot_transport_stats.return_value = dict.fromkeys(
+                    ('request_bytes', 'response_bytes', 'rpc_count', 'retry_count', 'replayed_count'), 0)
+
+                def verify(**request):
+                    gamma = request['gamma']
+                    ids, _ = decode_sparse_block(request['draft_prob_block'], vocab_size=32)
+                    self.assertEqual(ids.reshape(-1).tolist(), [7] * gamma)
+                    if not request['has_bridge_token']:
+                        self.assertTrue(drafted_ahead.wait(5), 'the edge must draft before Verify returns')
+                        return dict(accepted=request['prefix_len'] + accepted, final_token=bonus,
+                                    verify_ms=10000, cloud_total_ms=20), .02
+                    self.assertEqual(request['draft_output'], [bonus] + [7] * gamma)
+                    return dict(accepted=request['prefix_len'], final_token=31, stop_reason='eos'), .02
+
+                client.verify.side_effect = verify
+                stack.enter_context(patch('edge.edge.EdgeClient', return_value=client))
+                stack.enter_context(patch('edge.edge.configure_torch_threads'))
+                runner = object.__new__(EdgeRunner)
+                runner.args = args
+                runner._load_draft_model = lambda *_: model
+                runner._load_worker_samples = lambda _: [{}]
+                runner._assigned_samples = lambda *_: [(0, {})]
+                runner._scheduled_offsets = lambda *_: None
+                runner._sample_prompt = lambda *_: ('prompt', 'test-task')
+                runner.color_print = lambda *_: None
+                tokenizer = SimpleNamespace(eos_token_id=31, encode=lambda *_a, **_kw: torch.tensor([[1, 2]]),
+                                            decode=lambda *_a, **_kw: 'completion')
+                runner.run_draft_process_http(tokenizer, 0)
+                self.assertEqual(client.verify.call_count, 2)
+                row = json.loads(Path(runner._metrics_path(0)).read_text())
+                self.assertEqual(row['ahead_reused_tokens'] > 0, expected_reuse)
+                self.assertEqual(row['output_token_ids'], [7] * accepted + [bonus, 31])
+                self.assertEqual(row['specedge_implementation'], 'standard_sd_single_chain')
+
     def test_frozen_batch_rejects_a_stale_h1_worker_before_ready(self):
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
             num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()

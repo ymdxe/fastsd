@@ -25,9 +25,7 @@ Suite and workload|
 suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, standard_sd_only, final
 method|FINAL_METHOD|final suite: ar, fastsd, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_prefetch_driven, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
 mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: use existing SSH tunnels and --port-base)
-specedge-python|SPECEDGE_PYTHON|official SpecEdge target runtime (default: target Python)
 specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
-specedge-kv-block-tokens|SPECEDGE_KV_BLOCK_TOKENS|SpecEdge on-demand KV page size in tokens (default: 16)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
 run-tag|RUN_TAG|unique campaign name
 dataset|DATASET|humaneval, or gsm8k/mgsm/mt_bench with --suite final
@@ -696,10 +694,10 @@ case "$RUNALL_SUITE" in
       standard_sd) ROUNDS=('standard_sd sd-cpu disabled') ;;
       specedge)
         [[ "${SPECEDGE_MAX_CONTEXT:-2048}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_MAX_CONTEXT must be a positive integer'
-        [[ "${SPECEDGE_KV_BLOCK_TOKENS:-16}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_KV_BLOCK_TOKENS must be a positive integer'
         (( TARGET_GAMMA + MAX_TOKENS + 2 <= ${SPECEDGE_MAX_CONTEXT:-2048} )) || cli_error 'SpecEdge context must fit gamma, output budget, and a prompt'
         (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'SpecEdge requires a positive KV budget'
-        ROUNDS=('specedge specedge-single-chain lru') ;;
+        (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'SpecEdge token budget must fit maximum gamma plus a bridge token'
+        ROUNDS=('specedge specedge disabled') ;;
       lru) ROUNDS=('lru fastsd-noprefetch-lru disabled') ;;
       lru_prefetch) ROUNDS=('lru_prefetch fastsd-lru h1') ;;
       no_offload) ROUNDS=('no_offload fastsd h1'); RUN_KV_BUDGET_MB=0 ;;
@@ -788,13 +786,15 @@ print_run_plan() {
       ar) printf 'target_runtime=vllm target_mode=ar vllm_python=%q\n' "${VLLM_PYTHON:-$GPU_PY}" ;;
       no_prefetch) printf 'batch_planner=robin kv_restore_mode=demand_only\n' ;;
       no_robin) printf 'batch_planner=standard_sd_fifo kv_restore_mode=h1\n' ;;
-      specedge) printf 'target_runtime=specedge-single-chain specedge_max_context=%s specedge_kv_block_tokens=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}" "${SPECEDGE_KV_BLOCK_TOKENS:-16}" ;;
+      specedge)
+        printf 'target_runtime=cloud_service batch_planner=standard_sd_fifo kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain specedge_max_context=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}"
+        printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;
       *)
         printf 'target_attention_backend=%s\n' "$TARGET_ATTENTION_BACKEND"
         printf 'target_compile=%s\n' "$TARGET_COMPILE" ;;
     esac
   fi
-  if [[ "$TARGET_BACKEND" == cuda && "${FINAL_METHOD:-}" != specedge ]] && (( TARGET_TP_SIZE > 1 )); then
+  if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
     printf 'target_launcher=torchrun --nproc_per_node=%s --master_addr=127.0.0.1 --master_port=%s' \
       "$TARGET_TP_SIZE" "$TP_MASTER_PORT"
     if [[ "$TP_MASTER_PORT" == 0 ]]; then
@@ -902,7 +902,7 @@ if (( MINDIE )); then
   : # The deployed service owns its model, TP and attention configuration.
 elif [[ "${FINAL_METHOD:-}" =~ ^(fastsd_prefetch_driven|fastsd_kv_budget(_lru)?)$ && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   target_launch_error="$FINAL_METHOD supports Ascend TP and single-device CUDA"
-elif [[ "$TARGET_ATTENTION_BACKEND" == flash_attn_paged && "${FINAL_METHOD:-}" != specedge ]] && (( TARGET_TP_SIZE > 1 )); then
+elif [[ "$TARGET_ATTENTION_BACKEND" == flash_attn_paged && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   target_launch_error='flash_attn_paged uses a single CUDA process. Use flash_attn_varlen for CUDA process TP.'
 elif (( TARGET_TP_SIZE > 1 )); then
   if [[ "$TARGET_BACKEND" == npu ]] && (( TARGET_TP_SIZE != 2 )); then
@@ -1082,7 +1082,7 @@ sync_host() {
     "$ROOT/scripts/zjh_ab/" "$host:$dest/scripts/zjh_ab/"
   rsync -az -e "$transport" --ignore-existing "$ROOT/scripts/zjh_ab/params.env" "$host:$dest/scripts/zjh_ab/"
   rsync -az -e "$transport" "$ROOT/scripts/monitor_gpu_power.py" "$host:$dest/scripts/monitor_gpu_power.py"
-  if (( NPU_CONTROLLER )) || [[ "${FINAL_METHOD:-}" == specedge ]]; then
+  if (( NPU_CONTROLLER )) && [[ "${FINAL_METHOD:-}" != specedge ]]; then
     remote_command "$host" mkdir -p "$dest/baselines/specedge/integration"
     rsync -az -e "$transport" --exclude='__pycache__/' --exclude='*.pyc' --exclude='test_*.py' \
       "$ROOT/baselines/specedge/integration/" "$host:$dest/baselines/specedge/integration/"
@@ -1399,10 +1399,7 @@ start_target() {
     TARGET_MODEL_NODE2="$target_model" TARGET_BACKEND="$TARGET_BACKEND" FASTSD_TARGET_DEVICE="$target_device" "${visibility[@]}" \
     TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" TARGET_COMPILE="$TARGET_COMPILE" \
     AR_PREFILL_CHUNK_TOKENS="$AR_PREFILL_CHUNK_TOKENS" \
-    DATASET="$DATASET" SPECEDGE_PYTHON="${SPECEDGE_PYTHON:-}" \
-    SPECEDGE_CAMPAIGN_CLIENTS="$TOTAL_DRAFTS" SPECEDGE_CAMPAIGN_WORKLOAD="$RUN_TAG" \
-    SPECEDGE_MAX_CONTEXT="${SPECEDGE_MAX_CONTEXT:-2048}" \
-    SPECEDGE_KV_BLOCK_TOKENS="${SPECEDGE_KV_BLOCK_TOKENS:-16}" \
+    DATASET="$DATASET" \
     MT_BENCH_TURNS=1 \
     SESSION_IDLE_TIMEOUT="${SESSION_IDLE_TIMEOUT:-0}" \
     EXP_ROOT="$GPU_EXP_ROOT" RUN_NAME="$run" \
@@ -1475,27 +1472,6 @@ start_edge() {
     device_env=(EDGE_DRAFT_BACKEND=npu EDGE_NPU_DEVICES="$N4_DRAFT_DEVICES" PYTHON_BIN="$py"
                 FASTSD_WORKER_DEVICES="$N4_WORKER_DEVICES")
   fi
-  if [[ "$case_name" == specedge-single-chain ]]; then
-    local client_offset=0
-    case "$node" in
-      node2) client_offset=$N1_DRAFTS ;;
-      node3) client_offset=$((N1_DRAFTS + N2_DRAFTS)) ;;
-      node4) client_offset=$((N1_DRAFTS + N2_DRAFTS + N3_DRAFTS)) ;;
-    esac
-    launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
-      SPECEDGE_CAMPAIGN_CLIENTS="$TOTAL_DRAFTS" SPECEDGE_CAMPAIGN_WORKLOAD="$RUN_TAG" SPECEDGE_CLIENT_OFFSET="$client_offset" \
-      SPECEDGE_MAX_CONTEXT="${SPECEDGE_MAX_CONTEXT:-2048}" VERIFY_METHOD="$VERIFY_METHOD" DRAFT_TOP_K="$DRAFT_TOP_K" \
-      KV_RESIDENCY_BUDGET_MB="$RUN_KV_BUDGET_MB" \
-      TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" \
-      DATASET="$DATASET" DATA_PATH="$data" DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" MT_BENCH_TURNS=1 \
-      INSTANCES="$num_drafts" EDGE_THREADS="$EDGE_THREADS" TARGET_URL="$url" SEED="$SEED" \
-      BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" MAX_TOKENS="$MAX_TOKENS" TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" \
-      FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
-      FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE="$node" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
-      "${window_env[@]}" "${device_env[@]}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
-      "$py" baselines/specedge/integration/campaign.py edge "$exp/$run/edge"
-    return
-  fi
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
@@ -1503,6 +1479,7 @@ start_edge() {
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \
+    SPECEDGE_MAX_CONTEXT="${SPECEDGE_MAX_CONTEXT:-2048}" \
     TIMING_MAX_CLOCK_UNCERTAINTY_MS="${TIMING_MAX_CLOCK_UNCERTAINTY_MS:-100}" \
     MEASURE_ENERGY=0 POWER_MONITOR=0 \
     ARRIVAL_DISTRIBUTION="$ARRIVAL_DISTRIBUTION" ARRIVAL_RATE="$arrival_rate" ARRIVAL_SEED="$seed" \
@@ -1694,11 +1671,9 @@ stop_round() {
   fi
   if [[ -n "${TARGET_STATE:-}" ]] && remote_command "$GPU_HOST" "$GPU_PY" "$GPU_REPO/scripts/zjh_ab/managed_job.py" owns-port "$TARGET_STATE" "$PORT"; then
     local exit_reply deadline=$((SECONDS + STOP_TIMEOUT))
-    if [[ "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]]; then
     exit_reply=$(ssh_gpu "curl --noproxy '*' -sf -m 5 -X POST http://127.0.0.1:${PORT}/exit") || exit_reply=""
     if [[ -z "$exit_reply" || "${exit_reply// /}" == *'"status":"worker_exited"'* ]]; then
       deadline=$SECONDS
-    fi
     while (( SECONDS < deadline )); do
       remote_command "$GPU_HOST" "$GPU_PY" -c \
         'import json
@@ -1894,10 +1869,9 @@ collect_round() {
     collect_once "NPU target artifacts for $run" timeout "$COLLECT_TIMEOUT" rsync -az -e "$NPU_RSYNC_SSH" \
       --include='/scheduler_metrics.json' --include='/idempotency_metrics.json' \
       --include='/worker_lifecycle.jsonl' --include='/target.log' --include='/gpu_samples.csv' \
-      --include='/specedge_*.csv' --include='/specedge*.json' --include='/specedge_config.yaml' --exclude='*' \
+      --exclude='*' \
       "$GPU_HOST:$target_path/" "$dest/target/" || failed=1
     for artifact in scheduler_metrics.json idempotency_metrics.json; do
-      [[ "$artifact" != idempotency_metrics.json || "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]] || continue
       if [[ ! -s "$dest/target/$artifact" ]]; then
         log "WARN: missing NPU $artifact for $run at $GPU_HOST:$target_path/$artifact"
         failed=1
@@ -1905,7 +1879,6 @@ collect_round() {
     done
   else
     for artifact in scheduler_metrics.json idempotency_metrics.json; do
-      [[ "$artifact" != idempotency_metrics.json || "$RUNALL_SUITE" != final || "${FINAL_METHOD:-}" != specedge ]] || continue
       collect_once "$artifact for $run" copy_from_target "$target_path/$artifact" "$dest/target/" || failed=1
     done
     copy_from_target "$target_path/worker_lifecycle.jsonl" "$dest/target/" || true
@@ -2035,62 +2008,48 @@ run_round() {
     done
   else
     start_target "$run" "$gamma" "$budget" "$case_name" "$rate" "$idle" "$online" "$residency_budget" || return 1
-    if [[ "$case_name" == specedge-single-chain ]]; then
-      # The gRPC listener is bound only after the inference worker loads the model.
-      local deadline=$((SECONDS + READY_TIMEOUT)) target_status
-      until remote_command "$GPU_HOST" "$GPU_PY" "$GPU_REPO/scripts/zjh_ab/managed_job.py" \
-        owns-port "$TARGET_STATE" "$PORT"; do
-        target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") || return 1
-        if [[ "$target_status" != running ]] || (( SECONDS >= deadline )); then
-          log "SpecEdge target failed readiness: $target_status"
-          return 1
-        fi
-        sleep 2
-      done
-    else
-      local startup_timeout="$TUNNEL_TIMEOUT" target_status
-      local deadline=$((SECONDS + startup_timeout))
-      until curl --noproxy '*' -sf -m 3 "$health_url/health" >/dev/null &&
-            {
-              { (( ! NPU_CONTROLLER || ! N1_DRAFTS )) || remote_command "$N1_HOST" curl --noproxy '*' -sf -m 3 "$n1_url/health" >/dev/null; } &&
-              { (( NPU_CONTROLLER && ! N2_DRAFTS )) || remote_command "$N2_HOST" curl --noproxy '*' -sf -m 3 "$n2_url/health" >/dev/null; } &&
-              { (( NPU_CONTROLLER && ! N3_DRAFTS )) || remote_command "$N3_HOST" curl --noproxy '*' -sf -m 3 "$n3_url/health" >/dev/null; } &&
-              { (( ! N4_DRAFTS )) || remote_command "$N4_HOST" curl --noproxy '*' -sf -m 3 "$n4_url/health" >/dev/null; }
-            }; do
-        if (( SECONDS >= deadline )); then
-          log "target HTTP or tunnel readiness failed within ${startup_timeout}s"
-          if (( NPU_CONTROLLER )); then
-            for logfile in "$GPU_EXP_ROOT/logs/$run".*.reverse.log; do
-              [[ ! -f "$logfile" ]] || tail -n 30 "$logfile"
-            done
-          else
-            tail -n 60 "$N1_EXP_ROOT/logs/${run}.tunnel.log" || true
-          fi
-          return 1
-        fi
-        if target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") && [[ "$target_status" != running ]]; then
-          log "target exited before readiness: $target_status"
-          return 1
-        fi
-        sleep 2
-      done
-      deadline=$((SECONDS + READY_TIMEOUT))
-      local health_payload worker_status
-      while :; do
-        if ! health_payload=$(curl --noproxy '*' -sf -m 3 "$health_url/health"); then
-          worker_status=unknown
+    local startup_timeout="$TUNNEL_TIMEOUT" target_status
+    local deadline=$((SECONDS + startup_timeout))
+    until curl --noproxy '*' -sf -m 3 "$health_url/health" >/dev/null &&
+          {
+            { (( ! NPU_CONTROLLER || ! N1_DRAFTS )) || remote_command "$N1_HOST" curl --noproxy '*' -sf -m 3 "$n1_url/health" >/dev/null; } &&
+            { (( NPU_CONTROLLER && ! N2_DRAFTS )) || remote_command "$N2_HOST" curl --noproxy '*' -sf -m 3 "$n2_url/health" >/dev/null; } &&
+            { (( NPU_CONTROLLER && ! N3_DRAFTS )) || remote_command "$N3_HOST" curl --noproxy '*' -sf -m 3 "$n3_url/health" >/dev/null; } &&
+            { (( ! N4_DRAFTS )) || remote_command "$N4_HOST" curl --noproxy '*' -sf -m 3 "$n4_url/health" >/dev/null; }
+          }; do
+      if (( SECONDS >= deadline )); then
+        log "target HTTP or tunnel readiness failed within ${startup_timeout}s"
+        if (( NPU_CONTROLLER )); then
+          for logfile in "$GPU_EXP_ROOT/logs/$run".*.reverse.log; do
+            [[ ! -f "$logfile" ]] || tail -n 30 "$logfile"
+          done
         else
-          worker_status=$("$LOCAL_PY" -c 'import json,sys; print(json.load(sys.stdin).get("status", "unknown"))' \
-            <<< "$health_payload") || worker_status=unknown
+          tail -n 60 "$N1_EXP_ROOT/logs/${run}.tunnel.log" || true
         fi
-        [[ "$worker_status" != ok ]] || break
-        if [[ "$worker_status" == failed || "$worker_status" == draining ]] || (( SECONDS >= deadline )); then
-          log "target worker failed readiness: $worker_status"
-          return 1
-        fi
-        sleep 2
-      done
-    fi
+        return 1
+      fi
+      if target_status=$(job_status "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE") && [[ "$target_status" != running ]]; then
+        log "target exited before readiness: $target_status"
+        return 1
+      fi
+      sleep 2
+    done
+    deadline=$((SECONDS + READY_TIMEOUT))
+    local health_payload worker_status
+    while :; do
+      if ! health_payload=$(curl --noproxy '*' -sf -m 3 "$health_url/health"); then
+        worker_status=unknown
+      else
+        worker_status=$("$LOCAL_PY" -c 'import json,sys; print(json.load(sys.stdin).get("status", "unknown"))' \
+          <<< "$health_payload") || worker_status=unknown
+      fi
+      [[ "$worker_status" != ok ]] || break
+      if [[ "$worker_status" == failed || "$worker_status" == draining ]] || (( SECONDS >= deadline )); then
+        log "target worker failed readiness: $worker_status"
+        return 1
+      fi
+      sleep 2
+    done
   fi
   ROUND_FAILURE_REASON=edge_launch_failed
   (( ! N2_DRAFTS )) || start_edge "$N2_HOST" "$N2_PY" "$N2_REPO" "$N2_EXP_ROOT" "$N2_DRAFT_MODEL" "$N2_DATA_PATH" "$n2_url" "$N2_ARRIVAL_SEED" "$N2_DRAFTS" "$N2_REQUESTS" "$run" "$N2_GAMMA" "$budget" "$case_name" "$N2_ARRIVAL_RATE" node2 || return 1

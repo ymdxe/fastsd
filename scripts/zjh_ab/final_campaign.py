@@ -20,7 +20,6 @@ from scripts.zjh_ab.final_report import (
     json_file, json_lines, read_csv, read_lock,
 )
 from scripts.zjh_ab.final_workload import placement_counts, placement_inputs, read_dataset, replicate
-from baselines.specedge.integration.settings import validate_context_fit
 from src.final_metrics import SNAPSHOT_LOOKBACK_DEFAULT_S, TTFT_BASIS, WINDOW_DEFAULTS, validate_window
 from src.experiment_devices import parse_node4_draft_layout
 from src.experiment_gamma import resolve_gamma
@@ -195,16 +194,16 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 max_context = config.get("specedge_max_context", 2048)
                 if type(max_context) is not int or not 1 <= max_context <= 999_999_999:
                     raise ValueError("specedge_max_context must be a positive integer of at most 9 digits")
-                block_tokens = config.get("specedge_kv_block_tokens", 16)
-                if type(block_tokens) is not int or not 1 <= block_tokens <= 999_999_999:
-                    raise ValueError("specedge_kv_block_tokens must be a positive integer of at most 9 digits")
                 if settings["kv_budget_mib"] <= 0:
                     raise ValueError("SpecEdge requires a positive KV budget")
-                validate_context_fit(max_context, settings["max_tokens"], target_gamma)
+                if max_context < settings["max_tokens"] + target_gamma + 2:
+                    raise ValueError("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
+                if token_budget <= target_gamma:
+                    raise ValueError("SpecEdge token budget must fit maximum gamma plus a bridge token")
                 settings.update(target_verify_method=settings["verify_method"], draft_structure="single_chain",
-                                specedge_max_context=max_context, specedge_kv_layout="paged",
-                                specedge_kv_block_tokens=block_tokens,
-                                specedge_revision="1edcaf02ffc41a7b57726450c5357ed216a3b9bc")
+                                specedge_implementation="standard_sd_single_chain", specedge_max_context=max_context,
+                                target_runtime="cloud_service", batch_planner="standard_sd_fifo",
+                                kv_restore_mode="demand_only", gamma_policy_role="worker_upper_bound")
             if model["dataset"] == "mt_bench" or "mt_bench" in placement_settings.get("dataset_sources", {}):
                 settings["mt_bench_turn_policy"] = "first_turn_only"
             if method in {"fastsd", "fastsd_central_queue"}:
@@ -294,8 +293,7 @@ def launcher_environment(config, row, report, spec_path, tag):
     if row["method"] == "ar":
         env["AR_PREFILL_CHUNK_TOKENS"] = str(row["ar_prefill_chunk_tokens"])
     if row["method"] == "specedge":
-        env.update(SPECEDGE_MAX_CONTEXT=str(row["specedge_max_context"]),
-                   SPECEDGE_KV_BLOCK_TOKENS=str(row["specedge_kv_block_tokens"]))
+        env["SPECEDGE_MAX_CONTEXT"] = str(row["specedge_max_context"])
     # A campaign can use different target hosts or devices for each model.
     model_env = model.get("launcher_env", {})
     if row.get("runall_controller") == "npu" and row["method"] != "mindie":
@@ -484,7 +482,6 @@ def main():
     parser.add_argument("--token-budget", type=int, help="forward tokens per batch (default 4096)")
     parser.add_argument("--ar-prefill-chunk-tokens", type=int, help="max prompt tokens per AR per iteration (default 128)")
     parser.add_argument("--specedge-max-context", type=int, help="SpecEdge context limit in tokens (default 2048)")
-    parser.add_argument("--specedge-kv-block-tokens", type=int, help="SpecEdge KV page size in tokens (default 16)")
     parser.add_argument("--gamma", type=int, help="fallback draft depth, supports 4, 6, 8, 12, 16 (default 8; main uses CPU profiles)")
     parser.add_argument("--gamma-policy", type=json.loads, help="JSON policy overriding node-local worker depths")
     parser.add_argument("--dataset-placement", type=Path, help="JSON file assigning datasets by node and local worker")
@@ -507,7 +504,7 @@ def main():
             workload.pop("dataset_placement", None)
     if args.gamma_policy is not None:
         config["gamma_policy"] = args.gamma_policy
-    for key in ("ar_prefill_chunk_tokens", "specedge_max_context", "specedge_kv_block_tokens"):
+    for key in ("ar_prefill_chunk_tokens", "specedge_max_context"):
         cli = getattr(args, key)
         if cli is not None:
             config[key] = cli

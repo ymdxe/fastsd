@@ -165,15 +165,17 @@ AR 沿用自研 target 的 greedy 采样。`window_summary.csv` 记录多请求 
 
 SpecEdge edge 就绪失败时，轮目录的 `measurement_gate.log` 记录 `node`、`edge_status`、ready/expected 和缺失 worker ID。对应的 `raw/node*/edge.log` 可查单个 client 的退出码与启动异常。
 
-SpecEdge 复用固定版本的官方 gRPC 验证器和 draft 树结构，四方法入口配置为单链，beam 和分支宽度均为 1，并关闭 proactive drafting。target 启动时 KV 分配为零，按实际输入分配 KV 页，超出预算时按 LRU 将有效前缀移到 CPU。`--specedge-kv-block-tokens` 控制每页 token 数，默认 16。注意力沿用官方 SDPA，每层将该批的有效 KV 前缀拷入临时张量。RPC 传输实际提案，target 按当前批次的最大实际提案宽度填充。`specedge_batches.csv` 分别记录 prefill 和 verify forward、执行张量 token 数与有效 token 数，以及 KV 占用。
+`four_methods` 的 `specedge` 使用基于标准 SD 的单链复现。Edge 发送 Verify 后继续沿候选序列生成。只有当前提案全部接受且 target 追加 token 与续写首 token 一致时，才复用后续候选、draft KV 和对应概率行。标准 SD 的 FIFO planner 持续从就绪队列取多个请求组批，Prefill 和 Verify 各执行自己的 forward。依据 SpecEdge 论文 §4.2–4.3，自适应深度由 `(target 验证耗时 - RTT) / 单步 draft 耗时` 估计。每个 worker 配置的 gamma 是初始深度和实际上限，复用候选可在这个上限内延长下一轮提案。
 
-M4 的 DeepSeek-Coder-6.7B-Instruct 和 1.3B-Instruct 均声明 `model_type=llama`，共用官方 SpecEdge Llama forward。两端的配置沿用 `max_position_embeddings=16384`、`rope_theta=100000` 和线性 RoPE 倍率 `4.0`。HumanEval 直接编码原始代码 prompt，使用 tokenizer 默认的特殊 token 处理，EOS 为 `<|EOT|>`（32021），生成上限为 400 token。`--specedge-max-context` 默认 2048，至少应覆盖最长 prompt 的 token 数、最大活跃 gamma 和生成上限之和。
+SpecEdge 与标准 SD 共用模型和 tokenizer 加载、数据集分配、采样验证、Ascend TP、KV 预算和 LRU 按需恢复。M4 使用同样的 DeepSeek-Coder target、draft 和 HumanEval workload。`--specedge-max-context` 默认 2048，要求实际 prompt、worker gamma 上限和生成上限之和不超过该值。分页和编译沿用 `--target-attention-backend` 和 `--target-compile`。
+
+实验记录用 `specedge_implementation=standard_sd_single_chain` 标识此版本。`requests.csv` 保存实际 Verify 深度直方图和 proactive 生成、复用及未作为下一轮候选使用的 token 数。`window_summary.csv` 聚合窗口内完成且成功的请求，token 快照、KV 传输与能耗继续使用四方法统一口径。
 
 FastSD 和标准 SD 可用 `--target-attention-backend npu_fused_paged` 启用共享的分页 KV 执行层，或在模型的 `launcher_env` 设置 `TARGET_ATTENTION_BACKEND=npu_fused_paged`。Ascend 每页 128 token，TP 各 shard 共享逻辑页号，显存预算按分配页数计算，H2D/D2H 只搬运有效前缀。FastSD 的预取使用 H1，标准 SD 继续用自己的批规划和按需 LRU。启动检查覆盖跨页续写和因果掩码。CUDA 单卡可选 `flash_attn_paged`，CUDA 多进程 TP 使用现有 varlen 后端。
 
 `--target-compile torchair` 可在 Ascend 编译 decoder MLP，CUDA 单卡可用 `inductor`。默认 `eager`。编译范围是 MLP，调度、分页 metadata、attention 和 collective 在 eager 路径执行。结果记录实际执行后端、编译配置和页池统计。分页和 TorchAir 仍需 910B3 实机验证。
 
-SpecEdge 的实验节点需要同一个固定的 `baselines/specedge/official` 子模块版本 `1edcaf02ffc41a7b57726450c5357ed216a3b9bc`。运行时使用各节点现有的 Torch、Transformers 和设备插件，gRPC 生成文件要求 `grpcio>=1.70` 和 `protobuf>=5.29`。目标进程可用 `--specedge-python` 指定独立解释器或环境脚本。SpecEdge 的 KV 传输 CSV 按 TP 两端的实际已提交前缀字节数记录 H2D/D2H。显存汇总单独记录生效的页预算、已分配页的峰值和启动时的预分配量。
+SpecEdge 使用各节点的标准 SD Python 环境、HTTP 服务和 worker 线程配置。
 
 FastSD、AR、标准 SD 和 SpecEdge 识别到 EOS 后直接释放该会话的 KV。达到生成上限时，AR 由 target 释放，推测方法由 edge 在保存完成记录后请求释放。数据集停止标记等由 edge 判定的结束条件走同一条释放路径。
 

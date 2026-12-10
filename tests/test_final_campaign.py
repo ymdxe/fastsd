@@ -335,7 +335,7 @@ class FinalCampaignTests(unittest.TestCase):
                        "--output", str(output), "--workload", "M4", "--draft-split", "1,1,1,1",
                        "--n4-draft-devices", "2",
                        "--n1-gamma", "4", "--n2-gamma", "6", "--n3-gamma", "12", "--n4-gamma", "16",
-                       "--specedge-max-context", "1536", "--specedge-kv-block-tokens", "32",
+                       "--specedge-max-context", "1536",
                        "--ar-prefill-chunk-tokens", "96"]
             plan = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
             rows = [json.loads(line) for line in plan.splitlines()]
@@ -346,11 +346,14 @@ class FinalCampaignTests(unittest.TestCase):
             ar, _, specedge, _ = rows
             self.assertEqual(specedge["draft_structure"], "single_chain")
             self.assertEqual(specedge["specedge_max_context"], 1536)
-            self.assertEqual((specedge["specedge_kv_layout"], specedge["specedge_kv_block_tokens"]), ("paged", 32))
+            self.assertEqual(specedge["specedge_implementation"], "standard_sd_single_chain")
+            self.assertEqual(specedge["kv_victim_policy"], "lru")
             for row, expected in ((ar, ("ar ar disabled", "target_runtime=cloud_service target_mode=ar "
                                              "ar_scheduler=decode_first_continuous_batching ar_prefill_chunk_tokens=96")),
-                                  (specedge, ("specedge specedge-single-chain lru",
-                                              "target_runtime=specedge-single-chain specedge_max_context=1536 specedge_kv_block_tokens=32"))):
+                                  (specedge, ("specedge specedge disabled",
+                                              "target_runtime=cloud_service batch_planner=standard_sd_fifo "
+                                              "kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain "
+                                              "specedge_max_context=1536"))):
                 with self.subTest(method=row["method"]):
                     launch_env = launcher_environment(self.config, row, output, output / "spec.json", "m4-test")
                     launch = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
@@ -366,7 +369,7 @@ class FinalCampaignTests(unittest.TestCase):
                     self.assertNotIn("target_launch_blocked=", launch)
 
             for option, value, message in (("--specedge-max-context", "417", "SPECEDGE_MAX_CONTEXT"),
-                                           ("--specedge-kv-block-tokens", "0", "specedge_kv_block_tokens"),
+                                           ("--token-budget", "16", "bridge token"),
                                            ("--kv-budget-mb", "0", "positive budget")):
                 invalid = subprocess.run(command + ["--method", "specedge", option, value], cwd=ROOT, env=env,
                                          text=True, capture_output=True, timeout=15)
