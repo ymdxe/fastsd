@@ -26,6 +26,21 @@ def sample(card, path):
             time.sleep(max(0, 1 - seconds))
 
 
+def utilization(card, path):
+    names = ("NPU Utilization", "Aicore Usage Rate", "Aivector Usage Rate", "Aicube Usage Rate")
+    with path.open("x", buffering=1) as out:
+        writer = csv.writer(out)
+        writer.writerow(("epoch_s", "npu_pct", "aicore_pct", "aivector_pct", "aicube_pct", "query_s"))
+        while True:
+            before, epoch = time.monotonic(), time.time()
+            raw = subprocess.check_output(["npu-smi", "info", "-t", "usages", "-i", card, "-c", "0"],
+                                          text=True, timeout=4)
+            elapsed = time.monotonic() - before
+            values = dict(re.findall(r"^\s*([^:\n]+?)\(%\)\s*:\s*(\d+(?:\.\d+)?)\s*$", raw, re.M))
+            writer.writerow([epoch + elapsed / 2, *(float(values[name]) for name in names), elapsed])
+            time.sleep(max(0, 1 - elapsed))
+
+
 def clock(url):
     from edge.edge import EdgeClient
     client = EdgeClient(url, timeout=5, clock_uncertainty_limit_ms=50)
@@ -106,6 +121,7 @@ def report(d):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'sample': sample(sys.argv[2], Path(sys.argv[3]))
+    elif sys.argv[1] == 'utilization': utilization(sys.argv[2], Path(sys.argv[3]))
     elif sys.argv[1] == 'clock': clock(sys.argv[2])
     elif sys.argv[1] == 'report': report(Path(sys.argv[2]))
     else: sys.exit('expected sample, clock or report')

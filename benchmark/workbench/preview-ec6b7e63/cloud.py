@@ -144,6 +144,7 @@ def one(c):
                 stop(p)
         for card in c['meter_cards']:
             processes.append(start([sys.executable,str(B/'npu_energy.py'),'sample',str(card),str(d/f'power-{card}.csv')],d/f'meter-{card}.log',env))
+            processes.append(start([sys.executable,str(B/'npu_energy.py'),'utilization',str(card),str(d/f'util-{card}.csv')],d/f'util-{card}.log',env))
         cmd = job['argv']
         write(d/'command.json',job)
         processes.append(start(cmd,d/'service.log',env))
@@ -180,7 +181,7 @@ def one(c):
         response = HTTP.post(LOCAL+'/exit',timeout=55)
         response.raise_for_status()
         # The AR worker serially drains already-admitted requests after the measured cutoff.
-        exit_timeout = 1200 if c['method'] == 'target_only' else 90
+        exit_timeout = max(1200, 5 * duration) if c['method'] == 'target_only' else 90
         wait(lambda:any(row['event']=='worker_exit' for row in events(d/'worker_lifecycle.jsonl')),exit_timeout)
         if dual and load(d/'target-tp-rank1.json')['status'] != 'complete':
             raise RuntimeError('TP rank 1 did not complete shutdown')

@@ -20,7 +20,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 from src.engine import Decoding
 from src.common_metrics import io_stall_fields
-from src.cloud_token_events import record_cloud_tokens
+from src.cloud_token_events import record_cloud_tokens, record_queue_event
 from src.util import parse_arguments
 from src.speculative_sampling import match_target_chain
 from src.request_validation import canonicalize_request
@@ -672,6 +672,8 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
             DIAG.emit("http_enqueue", **diag_req(request_dict))
             if request_dict.get("task_type") == "ar":
                 request_dict["_ar_enqueued_monotonic_ns"] = time.monotonic_ns()
+            if request_dict.get("task_type") in {"verify", "prefill", "ar"}:
+                record_queue_event("enqueue", [request_dict])
             request_queue.put(request_dict)
         except BaseException as exc:
             _drop_pending_locked(response_key, req_id)

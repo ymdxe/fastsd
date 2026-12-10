@@ -33,7 +33,7 @@ from .session_lifecycle import SessionLifecycle
 from .cache_transfer import CacheTransferManager
 from .cache_protocol import PrefetchTarget
 from .common_metrics import IO_STALL_NOT_APPLICABLE, IOStall
-from .cloud_token_events import record_cloud_tokens
+from .cloud_token_events import record_cloud_tokens, record_queue_event
 from .minimal_prefetch import CudaH1Copy, H1Prefetcher
 from .progress_control import AcceptanceProfile, BatchCostModel, GammaController, choose_gamma, draft_seconds_per_token
 from .util import seed_everything, norm_logits, sample, max_fn
@@ -1048,6 +1048,7 @@ class Decoding(ABC):
             request = request_queue.get()
             if request is None:
                 break
+            record_queue_event("start", [request])
             dequeued_ns = time.monotonic_ns()
             enqueued_ns = request.get("_ar_enqueued_monotonic_ns")
             queue_wait_ms = (dequeued_ns - enqueued_ns) / 1_000_000 if enqueued_ns is not None else None
@@ -1144,6 +1145,7 @@ class Decoding(ABC):
                     **IO_STALL_NOT_APPLICABLE,
                 })
             finally:
+                record_queue_event("end", [request])
                 if peer is not None:
                     peer.call('reset',[0])
                     ar_cache.reset(0)
@@ -2172,6 +2174,7 @@ class Decoding(ABC):
             scheduler_metrics["partial_prefill_forwards"] += sum(not r.get("_prefill_final", True) for r in batch)
 
         def handle_request_batch(batch: list[dict], return_responses: bool = False):
+            record_queue_event("start", batch)
             proc_ids = [req["proc_id"] for req in batch]
             DIAG.emit("batch_start", batch_id=time.monotonic_ns(), requests=[diag_req(r) for r in batch])
             if residency_manager.active:
@@ -2270,6 +2273,7 @@ class Decoding(ABC):
                 if residency_manager.active:
                     transfers.end_execution(compute_stream=compute_stream)
                 residency.deactivate(proc_ids)
+                record_queue_event("end", batch)
 
         def _handle_request_batch_inner(
             batch, return_responses, kv_batch_mode, proc_ids
