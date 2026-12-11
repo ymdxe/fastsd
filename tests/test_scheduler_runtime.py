@@ -125,8 +125,6 @@ class SchedulerQueueTests(unittest.TestCase):
                 queues.snapshot(),
                 token_budget=128,
                 max_num_seqs=1,
-                min_prefill_chunk_tokens=16,
-                prefill_chunk_quantum=128,
             )
             self.assertEqual(plan.selected_work_ids, ["P"])
             reserve_admission_plan(plan)
@@ -723,8 +721,6 @@ class _RuntimeHarness:
         self.moves = []
         self.token_budget = token_budget
         self.max_num_seqs = max_num_seqs
-        self.min_prefill = 8
-        self.quantum = 8
         self.ingress_limit = 64
         self.category_for = lambda item: item.category
         self.fail_apply = False
@@ -865,8 +861,6 @@ class _RuntimeHarness:
             current_cycle=self.state["current_cycle"] if cycle is None else cycle,
             wrr_cursor=self.state["wrr_cursor"] if cursor is None else cursor,
             max_num_seqs=self.max_num_seqs,
-            min_prefill_chunk_tokens=self.min_prefill,
-            prefill_chunk_quantum=self.quantum,
             accept_stats=self.accept_stats,
             now=time.monotonic(),
             reserved_work_ids=reserved_work_ids,
@@ -1332,8 +1326,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
     def test_repeated_partial_prefill_rebuckets_without_new_ingress(self):
         harness = _RuntimeHarness(token_budget=128, max_num_seqs=1)
-        harness.min_prefill = 16
-        harness.quantum = 128
         harness.category_for = lambda item: (
             "short"
             if item.remaining_tokens <= 128

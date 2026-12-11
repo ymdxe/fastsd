@@ -1416,7 +1416,8 @@ class Decoding(ABC):
         scheduler_metrics["kv_prefetch_implementation"] = prefetch_implementation
         if use_h1_prefetch:
             scheduler_metrics.update(prefetch_lookahead_rounds=1, prefetch_horizon_limit=1,
-                                     prefetch_h2_max_pids=0, prefetch_before_submit=False)
+                                     prefetch_h2_max_pids=0, prefetch_before_submit=False,
+                                     kv_prefetch_budget_mib=self.args.kv_prefetch_mb)
         cache_lock = residency.lock
         preloaded_gpu_pids = residency.resident
         # pids whose cache is currently owned by the executing batch (forward +
@@ -1623,7 +1624,7 @@ class Decoding(ABC):
             enabled=bool(getattr(self.args, "async_kv_transfer", True)),
             pinned_pool_bytes=int(getattr(self.args, "pinned_pool_mb", 128)) * 1024 ** 2,
             mode=getattr(self.args, "kv_prefetch_mode", "overlap"),
-            prefetch_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2,
+            prefetch_bytes=self.args.kv_prefetch_mb * 1024 ** 2,
             chunk_bytes=int(getattr(self.args, "kv_prefetch_chunk_kb", 4096)) * 1024,
             speculative_chunk_bytes=int(getattr(self.args, "kv_prefetch_speculative_chunk_kb", 4096)) * 1024,
             headroom_bytes=int(getattr(self.args, "kv_headroom_mb", 512)) * 1024 ** 2,
@@ -2551,7 +2552,7 @@ class Decoding(ABC):
             h1_prefetch = H1Prefetcher(
                 residency=residency, manager=residency_manager, get_cache=_cache_get,
                 driver=CudaH1Copy(target_model.device), metrics=scheduler_metrics,
-                max_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2 // kv_partitions,
+                max_bytes=self.args.kv_prefetch_mb * 1024 ** 2 // kv_partitions,
                 tick=lambda: plan_sequence["tick"], reclaim=request_prefetch_reclaim,
                 thread_setup=_bind_target_device, peer=peer)
             prefetch_worker = prefetch_coordinator = h1_prefetch
@@ -2720,8 +2721,6 @@ class Decoding(ABC):
                 current_cycle=scheduler_state["current_cycle"] if cycle is None else cycle,
                 wrr_cursor=scheduler_state["wrr_cursor"] if cursor is None else cursor,
                 max_num_seqs=int(self.args.batch_size),
-                min_prefill_chunk_tokens=int(self.args.min_prefill_chunk_tokens),
-                prefill_chunk_quantum=int(self.args.prefill_chunk_quantum),
                 accept_stats=accept_stats_snapshot(),
                 reserved_work_ids=reserved_work_ids,
                 excluded_proc_ids=excluded_proc_ids,

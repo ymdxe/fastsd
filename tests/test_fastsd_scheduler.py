@@ -217,7 +217,6 @@ class FastSDSchedulerTests(unittest.TestCase):
         plan = plan_iteration(
             {"prefill": {"short": [item], "mid": [], "long": []}, "verify": {"short": [], "mid": [], "long": []}},
             token_budget=8,
-            min_prefill_chunk_tokens=8,
         )
         self.assertEqual(plan.selected_work_ids, [])
 
@@ -275,15 +274,15 @@ class FastSDSchedulerTests(unittest.TestCase):
             missed_cycles=missed,
         )
 
-    def test_plan_uses_one_budget_for_verify_and_prefill_and_slices(self):
+    def test_plan_uses_one_budget_for_verify_and_whole_prefill(self):
         queues = {
             "verify": {"short": [self._item("v1", "verify", "short", 8)], "mid": [], "long": []},
-            "prefill": {"short": [self._item("p1", "prefill", "short", 100)], "mid": [], "long": []},
+            "prefill": {"short": [self._item("p1", "prefill", "short", 192)], "mid": [], "long": []},
         }
-        plan = plan_iteration(queues, token_budget=16, max_num_seqs=2, min_prefill_chunk_tokens=8, prefill_chunk_quantum=8)
-        self.assertLessEqual(plan.used_tokens, 16)
+        plan = plan_iteration(queues, token_budget=200, max_num_seqs=2)
+        self.assertEqual(plan.used_tokens, 200)
         self.assertEqual(plan.verify_slices[0].forward_token_count, 8)
-        self.assertEqual(plan.prefill_slices[0].draft_token_count, 8)
+        self.assertEqual(plan.prefill_slices[0].draft_token_count, 192)
         self.assertEqual(plan.selected_work_ids, ["v1", "p1"])
         self.assertEqual(queues["prefill"]["short"][0].cursor, 0)
 
@@ -293,7 +292,6 @@ class FastSDSchedulerTests(unittest.TestCase):
             {"verify": {"short": [item], "mid": [], "long": []}, "prefill": {"short": [], "mid": [], "long": []}},
             token_budget=4,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=4,
         )
         self.assertEqual(plan.used_tokens, 4)
         self.assertEqual(plan.verify_slices[0].draft_token_count, 3)
@@ -314,7 +312,6 @@ class FastSDSchedulerTests(unittest.TestCase):
             {"verify": {"short": [item], "mid": [], "long": []}, "prefill": {"short": [], "mid": [], "long": []}},
             token_budget=4,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=4,
         )
         self.assertEqual(plan.used_tokens, 4)
         self.assertEqual(plan.verify_slices[0].draft_token_count, 3)
@@ -326,17 +323,23 @@ class FastSDSchedulerTests(unittest.TestCase):
             {"verify": {"short": [item], "mid": [], "long": []}, "prefill": {"short": [], "mid": [], "long": []}},
             token_budget=3,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=3,
         )
         self.assertEqual(plan.used_tokens, 3)
         self.assertEqual(plan.verify_slices[0].draft_token_count, 3)
 
     def test_dry_run_and_reservation_commit_lifecycle(self):
         item = self._item("p1", "prefill", "short", 20)
-        queues = {"prefill": {"short": [item], "mid": [], "long": []}, "verify": {"short": [], "mid": [], "long": []}}
+        verify = self._item("v1", "verify", "short", 2)
+        queues = {"prefill": {"short": [item]}, "verify": {"short": [verify]}}
         before = (item.cursor, item.state)
-        plan = plan_iteration(queues, token_budget=8, max_num_seqs=1, min_prefill_chunk_tokens=8, prefill_chunk_quantum=8)
+        mixed_attempt = plan_iteration(queues, token_budget=8, max_num_seqs=2)
+        self.assertEqual(mixed_attempt.selected_work_ids, ["v1"])
+        self.assertEqual(mixed_attempt.used_tokens, 2)
+        commit_admission_plan(mixed_attempt)
         self.assertEqual((item.cursor, item.state), before)
+
+        plan = plan_iteration(queues, token_budget=8, max_num_seqs=2)
+        self.assertEqual(plan.prefill_slices[0].draft_token_count, 8)
         reserve_admission_plan(plan)
         self.assertEqual(item.state, "reserved")
         commit_admission_plan(plan)
@@ -354,7 +357,6 @@ class FastSDSchedulerTests(unittest.TestCase):
             queues,
             token_budget=4,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=4,
         )
         reserve_admission_plan(current)
         commit_admission_plan(current, completed_work_ids={"v1"})
@@ -365,7 +367,6 @@ class FastSDSchedulerTests(unittest.TestCase):
             current_cycle=current.next_cycle,
             wrr_cursor=current.next_wrr_cursor,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=4,
             reserved_work_ids=current.selected_work_ids,
         )
         self.assertEqual(current.verify_proc_ids, ["v1"])
@@ -373,15 +374,17 @@ class FastSDSchedulerTests(unittest.TestCase):
 
     def test_overdue_prefill_overrides_verify_within_category(self):
         verify = self._item("v1", "verify", "short", 4)
-        prefill = self._item("p1", "prefill", "short", 20, missed=2)
+        verify.request["current_time"] = 1.0
+        prefill = self._item("p1", "prefill", "short", 200, missed=2)
         plan = plan_iteration(
             {"verify": {"short": [verify], "mid": [], "long": []}, "prefill": {"short": [prefill], "mid": [], "long": []}},
-            token_budget=8,
+            token_budget=200,
             max_num_seqs=1,
-            min_prefill_chunk_tokens=8,
-            prefill_chunk_quantum=8,
+            max_wait_s=0.5,
+            now=2.0,
         )
         self.assertEqual(plan.prefill_slices[0].work_id, "p1")
+        self.assertEqual(plan.used_tokens, 200)
 
 
 if __name__ == "__main__":

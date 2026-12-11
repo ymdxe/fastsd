@@ -75,7 +75,7 @@ session-idle-timeout|SESSION_IDLE_TIMEOUT|target session idle timeout in seconds
 KV cache|
 kv-cache-budget|DIAG_KV_BUDGET_MB|MiB or G/GiB suffix (default 4GiB), 0 disables offload
 prefetch-implementation|KV_PREFETCH_IMPLEMENTATION|h1 (default) or legacy
-prefetch-mib|KV_PREFETCH_MB|prefetch budget in MiB
+prefetch-mib|KV_PREFETCH_MB|prefetch budget in MiB (default 1024 for H1 and 256 for legacy)
 prefetch-chunk-kib|KV_PREFETCH_CHUNK_KB|prefetch chunk size in KiB
 prefetch-rate|KV_PREFETCH_RATE_MB_S|prefetch rate in MiB/s (0 unlimited)
 prefetch-idle-rate|KV_PREFETCH_IDLE_RATE_MB_S|idle prefetch rate in MiB/s (0 unlimited)
@@ -592,6 +592,11 @@ case "$TARGET_BACKEND:$TARGET_COMPILE" in
 esac
 RUN_GAMMA="${DIAG_GAMMA:-8}"
 KV_PREFETCH_IMPLEMENTATION="${KV_PREFETCH_IMPLEMENTATION:-h1}"
+if [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]]; then
+  KV_PREFETCH_MB="${KV_PREFETCH_MB:-1024}"
+else
+  KV_PREFETCH_MB="${KV_PREFETCH_MB:-256}"
+fi
 for setting in RUN_GAMMA BATCH_SIZE MAX_TOKENS DRAFT_TOP_K; do
   [[ "${!setting}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error "$setting must be a positive integer"
 done
@@ -817,7 +822,7 @@ print_run_plan() {
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
-      "$KV_PREFETCH_IMPLEMENTATION" "${KV_PREFETCH_MB:-256}" "${KV_PREFETCH_CHUNK_KB:-4096}" \
+      "$KV_PREFETCH_IMPLEMENTATION" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
   fi
   printf 'warmup_requests=%s measure_energy=%s power_monitor=%s\n' "${WARMUP_REQUESTS:-0}" "$MEASURE_ENERGY" "$POWER_MONITOR"
@@ -1414,7 +1419,7 @@ start_target() {
     KV_PREFETCH_IMPLEMENTATION="${KV_PREFETCH_IMPLEMENTATION:-h1}" \
     KV_PREFETCH_LOOKAHEAD_ROUNDS="${KV_PREFETCH_LOOKAHEAD_ROUNDS:-1}" KV_PREFETCH_HORIZON_LIMIT="${KV_PREFETCH_HORIZON_LIMIT:-1}" \
     KV_PREFETCH_H2_MAX_PIDS="${KV_PREFETCH_H2_MAX_PIDS:-0}" \
-    KV_RESIDENCY_BUDGET_MB="$residency_budget" KV_PREFETCH_MB="${KV_PREFETCH_MB:-256}" \
+    KV_RESIDENCY_BUDGET_MB="$residency_budget" KV_PREFETCH_MB="$KV_PREFETCH_MB" \
     KV_PREFETCH_BEFORE_SUBMIT="${KV_PREFETCH_BEFORE_SUBMIT:-0}" \
     KV_PREFETCH_RATE_MB_S="$rate" KV_PREFETCH_IDLE_RATE_MB_S="$idle" \
     KV_PREFETCH_ONLINE_FRACTION="$online" KV_PREFETCH_CHUNK_KB="${KV_PREFETCH_CHUNK_KB:-4096}" \

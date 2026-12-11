@@ -255,11 +255,6 @@ class H1Prefetcher:
             size = self.driver.describe(snapshot.cache)
             if size <= 0:
                 return False
-            with self.lock:
-                within_budget = self.reserved_bytes + size <= self.max_bytes
-            if not within_budget:
-                self.metrics["prefetch_skipped_no_memory"] += 1
-                return False
             required = size + EMERGENCY_FREE_BYTES
             free = self.driver.free_bytes()  # one admission check, never per chunk
             if free < required:
@@ -272,6 +267,9 @@ class H1Prefetcher:
                 if (not matching_snapshot(snapshot, current)
                         or not self._eligible_locked(pid)):
                     self.metrics["prefetch_skipped_stale"] += 1
+                    return False
+                if self.reserved_bytes + size > self.max_bytes:
+                    self.metrics["prefetch_skipped_no_memory"] += 1
                     return False
                 self.reserved_bytes += size
                 self.metrics["prefetch_reserved_bytes_peak"] = max(
