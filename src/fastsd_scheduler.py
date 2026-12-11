@@ -450,7 +450,7 @@ class AdmissionPlan:
 
     @property
     def remaining_tokens(self) -> int:
-        return self.token_budget - self.used_tokens
+        return max(0, self.token_budget - self.used_tokens)
 
 
 
@@ -560,16 +560,17 @@ def _all_candidates(state, selected, reserved):
                     yield item
 
 
-def _make_slice(item: WorkItem, budget_left: int, token_budget: int) -> ExecutionSlice | None:
+def _make_slice(item: WorkItem, budget_left: int, *, empty_batch: bool) -> ExecutionSlice | None:
     # Admission charges the external Verify bridge exactly once.
     bridge = item.bridge_pending if item.task_type == "verify" else 0
     if item.task_type == "prefill":
-        # Use the whole remaining prompt if it fits an empty batch. A partly
-        # filled batch must defer it rather than introduce another KV boundary.
-        tokens = min(item.remaining_tokens, token_budget)
+        tokens = item.remaining_tokens
+        # An oversized prompt uses an entire batch without splitting.
+        if tokens > budget_left and not empty_batch:
+            return None
     else:
         tokens = min(item.remaining_tokens, budget_left - bridge)
-    if tokens <= 0 or tokens + bridge > budget_left:
+    if tokens <= 0:
         return None
     return ExecutionSlice(
         work_id=item.work_id,
@@ -636,6 +637,7 @@ def plan_iteration(
 
     while used < token_budget and len(selected) < max_num_seqs:
         budget_left = token_budget - used
+        empty_batch = not selected
         visit_steps = 1
         if selection_policy == "fifo":
             category = "global"
@@ -660,14 +662,14 @@ def plan_iteration(
         diag_values = []
         if selection_policy in {"fcfs", "progress"}:
             candidates = [x for x in _all_candidates(state, selected, reserved)
-                          if _make_slice(x, budget_left, token_budget) is not None]
+                          if _make_slice(x, budget_left, empty_batch=empty_batch) is not None]
             if selection_policy == "fcfs":
                 item = min(candidates, key=lambda x: x.request.get("server_enqueue_monotonic", 0), default=None)
             else:
                 def progress_key(candidate):
                     wait = _wait_seconds(candidate.request, now)
                     urgent = candidate.is_overdue_prefill or wait >= max_wait_s
-                    candidate_slice = _make_slice(candidate, budget_left, token_budget)
+                    candidate_slice = _make_slice(candidate, budget_left, empty_batch=empty_batch)
                     value = (candidate_value(candidate, candidate_slice, verify + prefill) if candidate_value is not None
                              else _priority(candidate, accept_stats, now, latency_priority))
                     if DIAG.enabled and getattr(DIAG.context, "plan_kind", "") == "admission":
@@ -679,9 +681,9 @@ def plan_iteration(
         if item is None:
             seal_reason = seal_reason or "no_runnable_task"
             break
-        sl = _make_slice(item, budget_left, token_budget)
+        sl = _make_slice(item, budget_left, empty_batch=empty_batch)
         if sl is None:
-            if not selected:
+            if empty_batch:
                 raise ValueError(
                     f"work item {item.work_id} cannot fit a legal slice in full token_budget={token_budget}"
                 )

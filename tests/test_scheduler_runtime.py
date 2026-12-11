@@ -105,38 +105,20 @@ class SchedulerQueueTests(unittest.TestCase):
         self.assertTrue(queues.has_live_items())
         self.assertTrue(queues.has_live_task("verify"))
 
-    def test_partial_prefill_commit_marks_dirty_and_rebuckets(self):
+    def test_whole_prefill_commit_marks_queue_dirty(self):
         metrics = runtime_metrics()
         queues = SchedulerQueues(metrics)
         item = make_item("P", "prefill", 600, category="long")
         queues.enqueue(item)
+        queues.sort({}, 0.0, lambda work: "long", lambda *args: 0.0)
 
-        def category_for(work):
-            if work.remaining_tokens <= 128:
-                return "short"
-            if work.remaining_tokens <= 512:
-                return "mid"
-            return "long"
-
-        queues.sort({}, 0.0, category_for, lambda *args: 0.0)
-        expected = [(472, "mid"), (344, "mid"), (216, "mid"), (88, "short")]
-        for remaining, expected_category in expected:
-            plan = plan_iteration(
-                queues.snapshot(),
-                token_budget=128,
-                max_num_seqs=1,
-            )
-            self.assertEqual(plan.selected_work_ids, ["P"])
-            reserve_admission_plan(plan)
-            commit_admission_progress(
-                plan, queues, commit_admission_plan
-            )
-            # A chunk changes remaining_tokens without enqueueing anything.
-            self.assertTrue(queues.dirty)
-            self.assertEqual(item.remaining_tokens, remaining)
-            queues.sort({}, 0.0, category_for, lambda *args: 0.0)
-            self.assertEqual(item.category, expected_category)
-            self.assertIn(item, queues.snapshot()["prefill"][expected_category])
+        plan = plan_iteration(queues.snapshot(), token_budget=128, max_num_seqs=1)
+        self.assertEqual(plan.selected_work_ids, ["P"])
+        reserve_admission_plan(plan)
+        commit_admission_progress(plan, queues, commit_admission_plan)
+        self.assertTrue(queues.dirty)
+        self.assertEqual(item.cursor, 600)
+        self.assertTrue(item.finished)
 
     def test_remove_work_ids_preserves_other_work_on_same_pid(self):
         item_a = make_item("a", "verify", 4)
@@ -1324,15 +1306,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
             harness.prefetch.stop()
             harness.prefetch.join(2.0)
 
-    def test_repeated_partial_prefill_rebuckets_without_new_ingress(self):
+    def test_oversized_prefill_finishes_in_one_forward(self):
         harness = _RuntimeHarness(token_budget=128, max_num_seqs=1)
-        harness.category_for = lambda item: (
-            "short"
-            if item.remaining_tokens <= 128
-            else "mid"
-            if item.remaining_tokens <= 512
-            else "long"
-        )
         harness.prefill_gate.clear()
         harness.start()
         try:
@@ -1348,14 +1323,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(harness.prefill_started.wait(2.0))
             item = harness.work_items["P"]
-            self.assertEqual(item.category, "long")
+            plan = harness.in_flight["plan"]
+            self.assertEqual(plan.prefill_slices[0].draft_token_count, 600)
             harness.prefill_gate.set()
-            # No further ingress: the chunk commit alone must re-bucket the
-            # WorkItem from long to mid (and eventually short).
-            self.assertTrue(
-                wait_until(lambda: item.category != "long", 2.0),
-                "chunked Prefill was not re-bucketed after a partial commit",
-            )
+            self.assertTrue(wait_until(lambda: item.finished, 2.0))
+            self.assertEqual(item.cursor, 600)
         finally:
             harness.prefill_gate.set()
             harness.close()

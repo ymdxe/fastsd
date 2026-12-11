@@ -339,12 +339,14 @@ class FastSDSchedulerTests(unittest.TestCase):
         self.assertEqual((item.cursor, item.state), before)
 
         plan = plan_iteration(queues, token_budget=8, max_num_seqs=2)
-        self.assertEqual(plan.prefill_slices[0].draft_token_count, 8)
+        self.assertEqual(plan.selected_work_ids, ["p1"])
+        self.assertEqual(plan.prefill_slices[0].draft_token_count, 20)
+        self.assertEqual(plan.used_tokens, 20)
         reserve_admission_plan(plan)
         self.assertEqual(item.state, "reserved")
         commit_admission_plan(plan)
-        self.assertEqual(item.cursor, 8)
-        self.assertEqual(item.state, "ready")
+        self.assertEqual(item.cursor, 20)
+        self.assertEqual(item.state, "finished")
 
     def test_plan_after_commit_selects_next_item_for_prefetch(self):
         first = self._item("v1", "verify", "short", 4)

@@ -326,6 +326,7 @@ class TargetIntegration(unittest.TestCase):
             return ids[len(prompt):]
 
         a, b = greedy(prompt_a, 4), greedy(prompt_b, 2)
+        long_prompt = prompt_b + prompt_a * 3
         for mode in ("padded", "varlen"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
                 stack.enter_context(patch.object(sys, "argv", ["test", "--exp_name", temp,
@@ -364,6 +365,8 @@ class TargetIntegration(unittest.TestCase):
                     elif key == "prompt":
                         put(2, "check", "verify", b[:1], len(prompt_b), gamma=1, tail_only=True)
                     elif key == "check":
+                        put(3, "long_prompt", "prefill", long_prompt, len(long_prompt))
+                    elif key == "long_prompt":
                         inbox.put(None)
 
                 class Routes:
@@ -374,9 +377,10 @@ class TargetIntegration(unittest.TestCase):
                 stack.enter_context(patch.object(engine.IngressRelay, "close"))
                 worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
                 self.assertTrue(worker.last_generation_metrics["fastsd_scheduler"]["prefetch_session_lookahead"])
-                self.assertEqual(shapes, [(2,), (152,), (3,)] if mode == "varlen"
-                                 else [(1, 2), (2, 150), (2, 2)])
+                self.assertEqual(shapes, [(2,), (152,), (3,), (len(long_prompt),)] if mode == "varlen"
+                                 else [(1, 2), (2, 150), (2, 2), (1, len(long_prompt))])
                 self.assertEqual(replies["prompt"]["status"], "prefill_ok")
+                self.assertEqual(replies["long_prompt"]["status"], "prefill_ok")
                 for key, expected in (("accept", (4, a[2])), ("reject", (5, a[3])), ("check", (151, b[1]))):
                     self.assertEqual((replies[key]["accepted"], replies[key]["final_token"]), expected)
 
