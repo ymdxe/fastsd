@@ -44,7 +44,7 @@ worker ID 从每个节点的 `0` 开始，区间包含两个端点。优先级�
 
 全量模式下，每个 draft 运行一遍完整数据集，每轮请求数为数据集样本数乘以 draft 数。各节点共享本地的完整 JSONL。最终实验为每个 draft 下发独立的到达计划，逐请求 CSV 保留原始样本 ID 和对应的 draft。`smoke` 阶段使用短负载。历史分片负载可用 `runall_five.sh --dataset-assignment shard` 或 campaign 配置的 `"dataset_assignment": "shard"` 运行。`four_methods` 使用下文的固定窗口负载。
 
-从历史分片负载切换到全量负载时，指定新的 `--output` 目录，并在该目录重新执行 `calibrate` 锁定 SLO。正式实验在全局 1.6 req/s 下，MGSM 的 256-draft 校准每轮计划 28,160 个请求，到达窗口约 4 小时 53 分钟，另计预热和末尾请求处理时间。
+从历史分片负载切换到全量负载时，指定新的 `--output` 目录，并在该目录重新执行 `calibrate` 锁定 SLO。正式实验在全局 1.6 req/s 下，ShareGPT 的 256-draft 校准每轮计划 28,160 个请求，到达窗口约 4 小时 53 分钟，另计预热和末尾请求处理时间。
 
 AR 轮次默认使用同一个 `--arrival` 和 `--arrival-scope`，可用 `--ar-arrival` 显式覆盖每节点速率。Target-only AR 连续批处理受 `--batch-size` 和 `--token-budget` 限制，长 prompt 分块 prefill。`scheduler_metrics.json` 记录实际批次峰值和多请求批次数。
 
@@ -53,7 +53,7 @@ AR 轮次默认使用同一个 `--arrival` 和 `--arrival-scope`，可用 `--ar-
 双卡 Target 复用 SpecEdge 的 Qwen3 投影切分，FastSD 原有 worker 负责执行 varlen attention、调度和 KV 管理。`serve.sh` 将物理编号映射为 `npu:0`、`npu:1`。主卡执行 Embedding 和 LM Head，每层通过设备间拷贝归并注意力和 MLP 分片的输出。KV 预算按两张卡合计，异步预取走 H1。代码会在启动时检查 peer copy 和事件依赖，并在 speculative worker 就绪前逐卡检查 fused attention 和 KV 传输。该路径尚未在 910B3 上实跑。
 
 ```bash
-bash scripts/zjh_ab/runall_five.sh --plan --suite final --dataset mgsm \
+bash scripts/zjh_ab/runall_five.sh --plan --suite final --dataset sharegpt \
   --target-backend npu --target-model /models/Qwen3-32B --draft-model /models/Qwen3-1.7B \
   --target-tp-size 2 --target-tp-gpus 0,1
 ```
@@ -62,7 +62,7 @@ bash scripts/zjh_ab/runall_five.sh --plan --suite final --dataset mgsm \
 
 ```bash
 TARGET_BACKEND=cuda TARGET_TP_SIZE=2 TARGET_TP_GPUS=2,3 \
-  bash scripts/zjh_ab/runall_five.sh --plan --suite final --dataset mgsm \
+  bash scripts/zjh_ab/runall_five.sh --plan --suite final --dataset sharegpt \
   --target-model /models/Qwen3-32B --draft-model /models/Qwen3-1.7B
 ```
 
@@ -79,9 +79,14 @@ python scripts/zjh_ab/check_cuda_tp.py --gpus 2,3 --output /tmp/fastsd-cuda-tp-c
 | 工作负载 | Target | Draft | 数据集 |
 | --- | --- | --- | --- |
 | M1 | Qwen3-8B | Qwen3-0.6B | GSM8K |
-| M2 | Qwen3-32B | Qwen3-1.7B | MGSM |
-| M3 | Llama-2-7B | TinyLlama-1.1B | MT-Bench 第一轮 |
+| M2 | Qwen3-32B | Qwen3-1.7B | ShareGPT |
+| M3 | Llama-2-7B | TinyLlama-1.1B | LongBench GovReport |
 | M4 | DeepSeek-Coder-6.7B | DeepSeek-Coder-1.3B | HumanEval |
+
+主实验直接加载两份固定的 JSONL。它们用于系统性能测量。
+
+- `data/sharegpt.jsonl` 有 110 条首轮用户输入。从 [ShareGPT V3](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/tree/192ab2185289094fc556ec8ce5ce1e8e587154ca) 的 `ShareGPT_V3_unfiltered_cleaned_split.json` 前 1,024 条记录中筛选首轮为 human/gpt 的会话，按 prompt 去重，输入在 Qwen3、Llama-2 和 TinyLlama 上均为 16–1,024 tokens，再用种子 1234 抽样。
+- `data/longbench.jsonl` 使用 [LongBench v1 的 GovReport test split](https://huggingface.co/datasets/zai-org/LongBench/tree/5e628be450b7e67fb7ae6e201bd6d8f7056f7672)。按源文件顺序用种子 1234 无放回抽取 80 条，保留原始 ID、参考摘要和源长度。沿用 `longbench` 配置键。输入使用[官方模板](https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/LongBench/config/dataset2prompt.json)，用省略标记连接等长的报告首尾，把 Llama-2、TinyLlama 和 Qwen3 的模板化输入限制在 1,624 tokens 内。80 条均有截断。该上限为默认 2,048 的 SpecEdge context 保留 400 个输出 token 和 gamma 的空间。完整报告的摘要质量评测应使用原始 test split。
 
 主实验采用仓库历史配置中的 CPU 节点映射。node2 是 Gold 6248R，8 instances、gamma 4。node1 是 Gold 5218R，8 instances、gamma 4。node3 是 Platinum 8360H，16 instances、gamma 8。每个单 CPU 条件会在启动前校验型号。主实验遍历数据集，其他正式阶段默认每轮 1,024 个请求，按固定顺序循环数据集并记录唯一到达 ID。默认三次独立重复使用递增种子，各方法的同编号重复共用种子。`--workload` 可重复指定，机制实验默认选 M2、M4。
 
@@ -139,6 +144,10 @@ FastSD、标准 SD 和消融轮次在 draft worker 开始初始化会话和准�
 
 `io_stall_s` 从发压 gate `t0` 累计到实际截断时刻，含发压预热。它取 target 侧 KV 搬运的同步提交、等待，以及主计算流受 KV 依赖阻塞的时间区间并集。同一时段只算一次，在途请求产生的等待也计入。`csv/io_stall_events.csv` 保留每段等待的起止时间和与测量区间的交集。trace 缺失或不完整时，`io_stall_s` 留空。
 
+`client_delivery_throughput_tok_s` 使用全测量窗内客户端收到的 token 数除以实际测量窗长度，包含截止时未完成请求已收到的 token，排除测量窗之前和收尾阶段的 token。`client_tokens_from_unfinished_requests` 单列这部分输出。`csv/client_nodes.csv` 按执行节点统计窗口内开始数、成功完成数、交付 token 数和长度分布。输入长度取已开始且观察到 token 数的请求。输出长度取窗口内活动请求截止时的累计交付长度。`csv/token_events.csv` 用 `client_delivery_included` 标记参与吞吐计算的 token 块。
+
+`csv/requests.csv` 记录计划到达、边缘开始和首末交付。用 `csv/request_progress.csv` 的 `sample_id` 关联每次 Prefill、Verify 和 AR 返回。自研 target 暴露云端入队时刻、入队到首次调度的等待、首次调度到结果就绪的服务时间以及客户端收到响应的时刻。跨主机的单程时间在有时钟校准时报告上界。第三方后端未返回的阶段保持空值。Verify 记录已观测轮次的 ahead 生成量、复用量、已丢弃量、累计 forward 时间和响应就绪到消费的延迟。在途请求尚待复用的 ahead token 不计作已丢弃。
+
 `gpu_energy_j` 和 `gpu_avg_power_w` 对 token 快照的同一回看区间积分，取 target 参与运行的全部加速卡。在 910B3 上读 `npu-smi` 功耗，原始读数写入 `csv/gpu_samples.csv`。`throughput_tok_per_j` 和 `goodput_tok_per_j` 分别用各自计入的 token 数除以这段能耗。四方法当前用同一批已提交的输出 token，两个值相等。任一参与卡的功耗样本覆盖不足时，功耗汇总与 token/J 留空。两列 token/J、平均功耗、能耗和 I/O 阻塞时间都进入四方法趋势表。
 
 `--arrival` 控制四轮共用的全局到达速率。固定时刻采样结束后，尚未到达或开始的计划请求在报告中记为 `missing`。报告保留 `last_scheduled_arrival_s` 供核对。
@@ -147,7 +156,7 @@ FastSD、标准 SD 和消融轮次在 draft worker 开始初始化会话和准�
 
 `--dataset-placement` 读取 JSON 配置。优先级为 `workers` → `nodes` → `default` → workload 配置的 `dataset`。`workers` 的 ID 在节点内从 0 开始，支持 `"0-3"` 形式的闭区间。配置中的 `sources` 可按数据集覆写 JSONL 路径，相对路径以仓库根目录为基准。每个 worker 按源文件顺序读完自己分到的完整数据集。四个方法共用同一份到达和归属清单。逐请求和 token CSV 均包含 `dataset`，轮次汇总记录实际 worker 分配和源文件哈希。未配置 placement 时沿用原有的单数据集。混合配置使用 final 的静态副本模式，中央队列使用独立的全局任务池。
 
-下面的配置将 MT-Bench 分配给 `node4` 的 worker 0–3，将 GSM8K 分配给该节点其余 worker。CPU 节点分配到 HumanEval 或 MGSM。数据集的指定由配置决定。模型对、生成上限和其他实验参数仍由所选 workload 决定。MT-Bench 需要 target tokenizer 的 chat template，SpecEdge 的 context 上限需容纳混合输入中最长的 prompt。
+下面的配置将 LongBench 分配给 `node4` 的 worker 0–3，将 GSM8K 分配给该节点其余 worker。CPU 节点分配到 HumanEval 或 ShareGPT。模型对和生成上限由所选 workload 决定。SpecEdge 的 context 上限需容纳混合输入中最长的 prompt、输出上限和 gamma。
 
 ```bash
 RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \

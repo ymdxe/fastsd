@@ -1,8 +1,7 @@
 """Generate the four auditable dataset configs from one experiment template.
 
-The generated files share the template's generation/topology/seed verbatim;
-only the dataset name, request cap, run ID, and MT-Bench turn-policy metadata
-change.  No data or model is downloaded.
+The generated files share the template's generation, topology, and seed.
+The dataset name, request cap, and run ID vary between configs.
 """
 
 from __future__ import annotations
@@ -22,12 +21,12 @@ from src.run_artifacts import write_json_once
 
 
 DATASET_MATRIX = {
-    "humaneval": {"max_requests": 164, "mt_bench_turn_policy": "not_applicable"},
-    "mgsm": {"max_requests": 110, "mt_bench_turn_policy": "not_applicable"},
-    "gsm8k": {"max_requests": 1319, "mt_bench_turn_policy": "not_applicable"},
-    "mt_bench": {"max_requests": 80, "mt_bench_turn_policy": "first_turn_only"},
+    "humaneval": 164,
+    "gsm8k": 1319,
+    "sharegpt": 110,
+    "longbench": 80,
 }
-DATASET_SUFFIXES = tuple(f"_{name}" for name in DATASET_MATRIX)
+DATASET_SUFFIXES = tuple(f"_{name}" for name in (*DATASET_MATRIX, "mgsm", "mt_bench"))
 
 
 def stable_run_id(base_run_id: str, dataset_name: str) -> str:
@@ -52,30 +51,30 @@ def generate_matrix(base_path: str | Path, output_dir: str | Path, data_root: st
     base_run_id = str(base["run_id"])
     output_dir.mkdir(parents=True, exist_ok=True)
     generated: list[dict[str, Any]] = []
-    for dataset_name, details in DATASET_MATRIX.items():
+    for dataset_name, max_requests in DATASET_MATRIX.items():
         config = copy.deepcopy(base)
         config["run_id"] = stable_run_id(base_run_id, dataset_name)
         config["dataset"] = {
             **config.get("dataset", {}),
             "name": dataset_name,
             "data_path": data_root,
-            "max_requests": details["max_requests"],
+            "max_requests": max_requests,
         }
         config["metadata"] = {
             **config.get("metadata", {}),
             "matrix_template": str(base_path),
             "matrix_dataset": dataset_name,
-            "mt_bench_turn_policy": details["mt_bench_turn_policy"],
+            "mt_bench_turn_policy": "not_applicable",
         }
         output_path = output_dir / f"{config['run_id']}.json"
         write_json_once(output_path, config)
         generated.append(
             {
                 "dataset": dataset_name,
-                "max_requests": details["max_requests"],
+                "max_requests": max_requests,
                 "run_id": config["run_id"],
                 "config": str(output_path),
-                "mt_bench_turn_policy": details["mt_bench_turn_policy"],
+                "mt_bench_turn_policy": "not_applicable",
             }
         )
 

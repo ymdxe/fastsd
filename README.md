@@ -47,7 +47,7 @@ worker 创建 `CloudTargetWorker`，加载 tokenizer，再进入 `Decoding.run_t
 
 ### 3.1 读取请求并建立会话
 
-边缘端支持 HumanEval、GSM8K、MGSM 和 MT-Bench。输入可以来自原始数据集，也可以来自统一评测生成的 `canonical.jsonl`。
+主实验使用 HumanEval、GSM8K、ShareGPT 和 LongBench GovReport。边缘端可以直接读取 `data/` 中的 JSONL，也可以读取统一评测生成的 `canonical.jsonl`。
 
 每条请求包含 prompt 和任务标识。边缘进程按照数据分片和到达时间依次处理请求，向 `/session/init` 获取独立的 `session_id`，将 prompt 编码为 token，并为当前请求建立 Draft KV Cache 与随机数生成器。
 
@@ -194,6 +194,6 @@ TARGET_BACKEND=npu TARGET_ATTENTION_BACKEND=npu_fused_varlen RUNALL_SUITE=arriva
 
 Target GPU 能量默认取测量窗口起止时的 NVML 累计能量差；只有某张卡返回 `NVML_ERROR_NOT_SUPPORTED` 时，该卡才用 `power.draw` 积分。多卡能量相加，峰值和分位数仍来自功率采样。结果中的 `energy_source` 和 `power_integration_gpu_indices` 标明测量方式和回退卡。NVML Python 绑定需提供 `nvmlDeviceGetTotalEnergyConsumption`；窗口边界读取失败或计数器重置时，能量报 `null`，不改用积分。
 
-统一评测的 MT-Bench 请求只使用第一轮 prompt；`target_only` 用于参照，不计入四方法性能对比。完整评测需要先把模板中的模型路径、网络地址和 CPU 绑定改为实际环境。
+ShareGPT 和 GovReport 的样本来源和筛选规则见[最终实验说明](docs/fastsd_final_experiments.md)。`target_only` 用于参照，不计入四方法性能对比。完整评测需要先把模板中的模型路径、网络地址和 CPU 绑定改为实际环境。
 
 Llama-2-7B 的一次单卡与两卡验证数据见 [实验记录](docs/LLAMA_NODE2_VALIDATION.md)；其中的服务器路径仅用于记录该次运行环境。

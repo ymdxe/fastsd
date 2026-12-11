@@ -11,7 +11,7 @@
       "node4_draft_path": "/home/zhangh/models/Qwen3-0.6B"
     },
     "M2": {
-      "dataset": "mgsm",
+      "dataset": "sharegpt",
       "target": "Qwen3-32B",
       "draft": "Qwen3-1.7B",
       "main_requests": 110,
@@ -47,7 +47,7 @@
       "edge_target_path": "/mnt/nfs0/zhangh/models/Qwen3-32B"
     },
     "M3": {
-      "dataset": "mt_bench",
+      "dataset": "longbench",
       "target": "Llama-2-7B",
       "draft": "TinyLlama-1.1B",
       "main_requests": 80,

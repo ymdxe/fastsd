@@ -384,14 +384,15 @@ async def main():
             else:
                 actual_arrival = 0.0
 
-            if campaign and not final_metrics.begin_window_request(completion_dir, campaign_worker, record, origin):
-                break
             request_start = time.monotonic()
             started_epoch = time.time()
+            if campaign and not final_metrics.begin_window_request(completion_dir, campaign_worker, record, origin,
+                                                                  started_epoch=started_epoch):
+                break
             processing_start_s = request_start - origin if campaign else started_epoch - start_epoch
             recorder = (final_metrics.TokenRecorder(completion_dir, campaign_worker, record, origin,
                                                     worker_start=request_start)
-                        if campaign and os.environ.get("FASTSD_TOKEN_SNAPSHOT") == "1" else None)
+                        if campaign else None)
             adapter = ADAPTERS[record["dataset"]]
             completions = []
             output_token_ids = []
@@ -410,6 +411,7 @@ async def main():
                 if recorder is None:
                     await client.generate_exact(int(record["global_index"]))
                 else:
+                    recorder.progress("input", time.monotonic(), input_token_count=len(prompt_ids))
                     await client.generate_exact(int(record["global_index"]),
                                                 on_token=lambda at, n: recorder.record(at, preceding_tokens + n))
                 if first_token_time is None:
@@ -419,7 +421,7 @@ async def main():
                 completions.append(completion)
                 prompt_hash = token_ids_hash(prompt_ids)
                 turn_results.append(dict(turn_index=turn, output_text=completion, output_token_ids=ids,
-                                         input_ids_sha256=prompt_hash))
+                                         input_ids_sha256=prompt_hash, input_token_count=len(prompt_ids)))
                 output_token_ids.extend(ids)
                 drafted_tokens += client.drafted_tokens
                 accepted_tokens += client.accepted_tokens
@@ -457,6 +459,7 @@ async def main():
                 "e2e_ms": request_e2e_ms,
                 "request_e2e_ms": request_e2e_ms,
                 "generated_tokens": generated_tokens,
+                "input_token_count": sum(turn["input_token_count"] for turn in turn_results),
                 **io_stats,
                 "io_stall_restore_count": io_stats["restores"],
                 "request_throughput_tok_s": generated_tokens / (request_e2e_ms / 1000.0) if request_e2e_ms > 0 else None,

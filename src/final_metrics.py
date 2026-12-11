@@ -16,6 +16,7 @@ def enabled():
 WINDOW_DEFAULTS = dict(duration_s=2400, warmup_s=60, grace_s=0, max_round_s=3600)
 SNAPSHOT_LOOKBACK_DEFAULT_S = 600
 TTFT_BASIS = "worker_processing_start"
+DELIVERY_READY = "client_delivery_v1\n"
 
 
 def validate_window(duration_s, warmup_s, grace_s, max_round_s):
@@ -35,15 +36,14 @@ def window_arrival_allowed(origin, offset):
     return max(origin + offset, time.monotonic()) < cutoff
 
 
-def begin_window_request(directory, worker, sample, origin):
+def begin_window_request(directory, worker, sample, origin, *, started_epoch):
     """Admit an assigned request and persist its start before the first RPC."""
-    if "FASTSD_WINDOW_DURATION_S" not in os.environ:
-        return True
     if not window_arrival_allowed(origin, sample["scheduled_arrival_s"]):
         return False
     with (Path(directory) / f"starts-{worker}.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(dict(sample_id=sample["sample_id"], node=os.environ["FASTSD_FINAL_NODE"],
-                                     dataset=sample.get("dataset"), proc_id=worker, started_epoch_s=time.time())) + "\n")
+                                     dataset=sample.get("dataset"), proc_id=worker, started_epoch_s=started_epoch,
+                                     delivery_tracking=True)) + "\n")
     return True
 
 
@@ -57,7 +57,7 @@ def window_stop_status(error):
 def await_measurement(directory, worker):
     """Register a warmed worker and translate the common epoch to its local clock."""
     path = Path(directory)
-    (path / f"ready-{worker}").touch()
+    (path / f"ready-{worker}").write_text(DELIVERY_READY, encoding="utf-8")
     deadline = time.monotonic() + float(os.environ.get("FASTSD_FINAL_GATE_TIMEOUT_S", "1800"))
     gate = path / "measurement-start"
     while time.monotonic() < deadline:
@@ -79,7 +79,8 @@ REQUEST_FIELDS = (
     "scheduled_arrival_s", "actual_arrival_s", "arrival_lag_ms", "queue_wait_ms",
     "processing_start_epoch_s", "completion_epoch_s", "accepted_tokens",
     "draft_proposed_tokens", "specedge_implementation", "verify_gamma_histogram", "ahead_generated_tokens",
-    "ahead_reused_tokens", "ahead_discarded_tokens", "error_type", "error", "stop_reason", "raw_json",
+    "ahead_reused_tokens", "ahead_discarded_tokens", "ahead_forward_ms", "response_ready_to_consumed_ms",
+    "error_type", "error", "stop_reason", "raw_json",
 )
 
 
@@ -117,6 +118,7 @@ class TokenRecorder:
 
     def __init__(self, directory, worker, sample, origin, *, worker_start):
         self.path = Path(directory) / f"tokens-{worker}.csv"
+        self.progress_path = Path(directory) / f"progress-{worker}.jsonl"
         self.identity = dict(run_id=os.environ["FASTSD_FINAL_RUN_ID"], node=os.environ["FASTSD_FINAL_NODE"],
                              proc_id=worker, sample_id=sample["sample_id"], dataset=sample.get("dataset"),
                              worker_start_elapsed_s=worker_start - origin, ttft_basis=TTFT_BASIS)
@@ -125,6 +127,17 @@ class TokenRecorder:
         self.arrival = origin + float(sample["scheduled_arrival_s"])
         self.position = 0
         self.last_output = None
+
+    def progress(self, kind, at, **fields):
+        with self.progress_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**self.identity, "kind": kind, "elapsed_s": at - self.origin, **fields}) + "\n")
+
+    def rpc(self, kind, received_at, response, **fields):
+        self.progress(kind, received_at, **fields, **{key: response[key] for key in (
+            "edge_send_time_ns", "cloud_enqueue_time_ns", "target_queue_wait_ms", "target_service_ms",
+            "cloud_send_time_ns", "edge_receive_time_ns", "edge_send_to_cloud_enqueue_upper_ms",
+            "cloud_send_to_client_receive_upper_ms",
+        ) if key in response})
 
     def record(self, at, position):
         if position <= self.position:

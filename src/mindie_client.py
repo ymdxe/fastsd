@@ -27,7 +27,7 @@ class MindIEClient:
     def close(self):
         self.session.close()
 
-    def generate(self, *, prompt, max_tokens, seed):
+    def generate(self, *, prompt, max_tokens, seed, on_token=None):
         payload = {'inputs': prompt, 'parameters': {
             **self.parameters, 'max_new_tokens': max_tokens, 'seed': seed,
         }}
@@ -57,6 +57,8 @@ class MindIEClient:
                     ids = [ids]
                 if ids:
                     output_ids.extend(ids)
+                    if on_token is not None:
+                        on_token(received_at, len(output_ids))
                 if first_output is None and (ids or token.get('text')) and token.get('special') is not True:
                     first_output = received_at
                 details = event.get('details')
@@ -66,6 +68,8 @@ class MindIEClient:
                 finish = details.get('finish_reason')
                 if finish not in {'eos_token', 'length'} or type(count) is not int or not 0 <= count <= max_tokens:
                     raise RuntimeError(f'Invalid MindIE completion details: {details}')
+                if on_token is not None and count != len(output_ids):
+                    raise RuntimeError('MindIE final usage does not match streamed token IDs')
                 return {
                     'generated_tokens': count,
                     'input_token_count': details.get('prompt_tokens'),

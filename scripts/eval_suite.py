@@ -24,7 +24,6 @@ sys.path.insert(0, str(REPO_ROOT))
 FORMAL_CPUSET = "56-71,80-95"
 FORMAL_CPU_PREFIX = "nice -n 5 numactl --physcpubind=56-71,80-95 --interleave=2,3"
 
-ANALYSIS_DATASETS = ("humaneval", "gsm8k", "mgsm", "mt_bench")
 LEGACY_ANALYSIS_METHODS = ("fastsd", "specedge_cpu_adapted", "standard_sd", "draft_only")
 ANALYSIS_BOOTSTRAP_SEED = 42
 ANALYSIS_BOOTSTRAP_ITERATIONS = 10_000
@@ -40,6 +39,7 @@ ANALYSIS_SPEEDUP_METRICS = {
 }
 
 from src.common_metrics import io_stall_fields, paired_method_analysis, percentile, summarize_requests
+from src.experiment_datasets import MAIN_DATASETS as ANALYSIS_DATASETS, PERFORMANCE_DATASETS
 from src.metrics import request_latency
 from baselines.specedge.integration.dataset_adapter import ADAPTERS, container_executor
 from baselines.specedge.integration.settings import (
@@ -661,9 +661,12 @@ def prepare(config_path: str, *, methods_override=None) -> int:
         write_text_once(layout["node2_specedge_config"],
                         render_specedge_config(config, specedge_fingerprint, layout, host_role="node2"))
     max_new_tokens = int(generation.get("max_new_tokens", 0))
-    evaluation_scope = "performance" if formal else "communication_smoke" if max_new_tokens <= 16 else (
-        "performance" if fastsd_only else "quality"
-    )
+    if formal:
+        evaluation_scope = "performance"
+    elif max_new_tokens <= 16:
+        evaluation_scope = "communication_smoke"
+    else:
+        evaluation_scope = "performance" if fastsd_only or dataset["name"] in PERFORMANCE_DATASETS else "quality"
     draft_devices = specedge_draft_devices(config["topology"])
     configured_specedge = settings.get("method")
     methods = methods_override or [configured_specedge if method == "specedge_cpu_adapted" else method for method in FOUR_METHODS]
@@ -1313,7 +1316,8 @@ def normalize(config_path: str, method: str, input_path: str, *, code_runner_ima
             record["prompt"] = source_record["prompt"]
         if record.get("reference") is None and "reference" in source_record:
             record["reference"] = source_record["reference"]
-        if formal or record.get("output_text") is None or record.get("reference") is None:
+        if (formal or dataset in PERFORMANCE_DATASETS
+                or record.get("output_text") is None or record.get("reference") is None):
             continue
         output = [turn["output_text"] for turn in record.get("turns", [])] if dataset == "mt_bench" else record["output_text"]
         quality = adapter.evaluate(record, output, executor=executor)
@@ -2501,7 +2505,7 @@ def _analysis_quality_row(
 ) -> dict[str, Any]:
     entry = entries.get((dataset, method))
     summary = entry["summary"] if entry else {}
-    if dataset in {"gsm8k", "mgsm"}:
+    if dataset == "gsm8k":
         metric = f"{dataset.upper()} exact match"
         value = summary.get("quality_exact_match")
         evidence = (
@@ -2528,20 +2532,14 @@ def _analysis_quality_row(
         else:
             evidence = "isolated HumanEval executor evidence declared in summary"
     else:
-        metric = "MT-Bench judge score"
+        metric = "N/A"
         value = None
-        policy = summary.get("mt_bench_turn_policy", "first_turn_only")
-        evidence = f"N/A: system benchmark, policy={policy}; no judge score"
+        evidence = "performance workload"
     return {
         "dataset": dataset,
         "method": method,
         "metric": metric,
         "value": value,
-        "mt_bench_policy": (
-            summary.get("mt_bench_turn_policy", "first_turn_only")
-            if dataset == "mt_bench"
-            else "N/A"
-        ),
         "evidence": evidence,
     }
 
@@ -2800,14 +2798,13 @@ def build_analysis_report(
         )
     markdown_lines.extend(_analysis_markdown_table(speedup_headers, speedup_table))
     markdown_lines.extend(["", "## 质量指标与证据边界", ""])
-    quality_headers = ["dataset", "method", "metric", "value", "MT-Bench policy", "evidence boundary"]
+    quality_headers = ["dataset", "method", "metric", "value", "evidence boundary"]
     markdown_lines.extend(
         _analysis_markdown_table(
             quality_headers,
             [
                 [
-                    row["dataset"], row["method"], row["metric"], row["value"],
-                    row["mt_bench_policy"], row["evidence"],
+                    row["dataset"], row["method"], row["metric"], row["value"], row["evidence"],
                 ]
                 for row in quality_rows
             ],
@@ -2828,9 +2825,9 @@ def build_analysis_report(
             "",
             "## 质量解释",
             "",
-            "- GSM8K/MGSM 的 exact match 仅表示当前 normalized `output_text/reference` 数值抽取结果。",
+            "- GSM8K 的 exact match 来自归一化记录中 `output_text/reference` 的数值抽取。",
             "- HumanEval pass@1 只有在 summary 明确声明 isolated executor evidence 时才接受；否则保持 N/A。",
-            "- MT-Bench 当前 canonical 只使用 first turn，报告不将其伪称为完整 judge 质量分数。",
+            "- ShareGPT 和 LongBench 用于性能测量，质量分数显示为 N/A。",
             "",
         ]
     )

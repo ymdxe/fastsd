@@ -111,7 +111,8 @@ class MTBenchAdapter(DatasetAdapter):
 
 
 ADAPTERS = {"humaneval": HumanEvalAdapter(), "gsm8k": NumericAdapter(), "mgsm": NumericAdapter(),
-            "mt_bench": MTBenchAdapter(), "mbpp": MBPPAdapter()}
+            "mt_bench": MTBenchAdapter(), "mbpp": MBPPAdapter(),
+            "sharegpt": DatasetAdapter(), "longbench": DatasetAdapter()}
 
 
 def container_executor(image, *, timeout=10):

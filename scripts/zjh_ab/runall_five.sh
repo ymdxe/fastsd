@@ -28,7 +28,7 @@ mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: 
 specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
 run-tag|RUN_TAG|unique campaign name
-dataset|DATASET|humaneval, or gsm8k/mgsm/mt_bench with --suite final
+dataset|DATASET|humaneval, or gsm8k/sharegpt/longbench with --suite final
 dataset-source|DATASET_SOURCE|source JSONL file
 dataset-placement|DATASET_PLACEMENT|JSON file assigning datasets to nodes or local workers (final static replicas)
 dataset-assignment|DATASET_ASSIGNMENT|replicate (default), shard, or central with fastsd_central_queue
@@ -482,7 +482,7 @@ if [[ "${FINAL_METRICS:-0}" != 1 ]] && (( N1_DRAFTS < 1 || N2_DRAFTS < 1 || N3_D
 fi
 (( EDGE_THREADS > 0 && TOTAL_DRAFTS > 0 )) || cli_error 'EDGE_THREADS and TOTAL_DRAFTS must be positive'
 if [[ "$FINAL_METRICS" == 1 ]]; then
-  [[ "$DATASET" =~ ^(gsm8k|mgsm|mt_bench|humaneval)$ && "$ARRIVAL_DISTRIBUTION" == poisson ]] ||
+  [[ "$DATASET" =~ ^(humaneval|gsm8k|sharegpt|longbench|mgsm|mt_bench)$ && "$ARRIVAL_DISTRIBUTION" == poisson ]] ||
     cli_error 'final metrics require a supported dataset and Poisson arrivals'
   for node in N1 N2 N3 N4; do
     drafts="${node}_DRAFTS" requests="${node}_REQUESTS"

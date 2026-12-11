@@ -532,6 +532,11 @@ class FinalCampaignTests(unittest.TestCase):
                     recorder = TokenRecorder(raw, worker, plan[worker], 1000, worker_start=1000 + starts[name])
                     recorder.record(1000 + first, 1)
                     recorder.record(1000 + last, 1 + later_tokens)
+                    if name == "inflight":
+                        recorder.progress("input", 2800.5, input_token_count=100)
+                        recorder.rpc("verify", 2801, {"target_queue_wait_ms": 7, "target_service_ms": 10},
+                                     ahead_generated_tokens=3, ahead_reused_tokens=1, ahead_discarded_tokens=1,
+                                     ahead_forward_ms=4, response_ready_to_consumed_ms=2)
                 ttft = (first - starts[name]) * 1000
                 measured = read_csv(raw / f"tokens-{worker}.csv")[0]
                 self.assertEqual(float(measured["ttft_ms"]), ttft)
@@ -551,6 +556,12 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertEqual((summary["n_ok"], summary["n_snapshot_completed"], summary["n_snapshot_tokens"]), (2, 1, 5))
             self.assertEqual(summary["completion_throughput_tok_s"], 4 / 2340)
             self.assertEqual(summary["snapshot_throughput_tok_s"], 5 / 600)
+            self.assertEqual(summary["client_delivery_throughput_tok_s"], 8 / 2340)
+            self.assertEqual(summary["client_tokens_from_unfinished_requests"], 4)
+            self.assertEqual(summary["client_target_queue_wait_p95_ms"], 7)
+            node, = read_csv(run / "csv/client_nodes.csv")
+            self.assertEqual((node["client_delivered_tokens"], node["client_input_tokens_mean"],
+                              node["client_observed_ahead_discarded_tokens"]), ("8", "100.0", "1.0"))
             self.assertEqual(summary["completion_ttft_avg_ms"], 17000)
             self.assertEqual(summary["completion_tpot_avg_ms"], 10500)
             self.assertEqual(summary["completion_e2e_avg_ms"], 55000)

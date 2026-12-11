@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def prompt_for(sample: dict, dataset: str, turn: int) -> tuple[str, str]:
-    if dataset == "humaneval":
+    if dataset in {"humaneval", "sharegpt", "longbench"}:
         return str(sample["prompt"]), str(sample.get("task_id", sample.get("sample_id", "")))
     if dataset in {"gsm8k", "mgsm"}:
         key = "question"
@@ -46,7 +46,8 @@ def convert(input_path: Path, output_path: Path, dataset: str, turns: int) -> in
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", choices=["humaneval", "gsm8k", "mgsm", "mt_bench"], required=True)
+    parser.add_argument("--dataset", choices=["humaneval", "gsm8k", "sharegpt", "longbench", "mgsm", "mt_bench"],
+                        required=True)
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mt-bench-turns", type=int, choices=[1, 2], default=1)

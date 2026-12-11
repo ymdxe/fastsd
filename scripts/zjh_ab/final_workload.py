@@ -10,13 +10,16 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.arrival import poisson_arrival_offsets, replica_request_id, source_sample_id
-from src.experiment_datasets import DATASETS, NODES, WORKER_DATASETS_FILE, resolve_placement
+from src.experiment_datasets import DATASETS, NODES, PERFORMANCE_DATASETS, WORKER_DATASETS_FILE, resolve_placement
 
 
 def read_dataset(dataset, source):
     rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
-    field = {"gsm8k": "question", "mgsm": "question", "mt_bench": "turns", "humaneval": "prompt"}[dataset]
-    if not rows or any(not row.get(field) for row in rows):
+    fields = {
+        "gsm8k": ("question",), "mgsm": ("question",), "mt_bench": ("turns",),
+        "humaneval": ("prompt",), **dict.fromkeys(PERFORMANCE_DATASETS, ("sample_id", "prompt")),
+    }[dataset]
+    if not rows or any(not row.get(field) for row in rows for field in fields):
         raise ValueError(f"invalid {dataset} source {source}")
     return rows
 

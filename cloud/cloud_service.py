@@ -754,6 +754,7 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
         _pending_task_ids[req_id] = str(request_dict.get("task_id", ""))
         try:
             request_dict["_diag_http_queue_mono_ns"] = time.monotonic_ns()
+            enqueued_epoch_ns = time.time_ns()
             DIAG.emit("http_enqueue", **diag_req(request_dict))
             if request_dict.get("task_type") == "ar":
                 request_dict["_ar_enqueued_monotonic_ns"] = time.monotonic_ns()
@@ -769,6 +770,14 @@ async def _enqueue_and_wait(request_dict: dict, req_id: str, *, first_token=None
         timeout_name = "AR_REQUEST_TIMEOUT_S" if request_dict.get("task_type") == "ar" else "FASTSD_REQUEST_TIMEOUT_S"
         timeout = float(os.environ.get(timeout_name, "86400"))
         response = await asyncio.wait_for(fut, timeout=timeout if timeout > 0 else None)
+        if request_dict.get("task_type") in {"prefill", "verify", "ar"}:
+            queue_wait_ms = response.get("target_queue_wait_ms", response.get("queue_wait_ms"))
+            response["cloud_enqueue_time_ns"] = enqueued_epoch_ns
+            response["cloud_send_time_ns"] = time.time_ns()
+            if queue_wait_ms is not None:
+                response["target_queue_wait_ms"] = queue_wait_ms
+                response["target_service_ms"] = max(0.0, (time.monotonic_ns() -
+                    request_dict["_diag_http_queue_mono_ns"]) / 1e6 - queue_wait_ms)
         DIAG.emit("http_result_ready", **diag_req(request_dict))
         return response
     except asyncio.TimeoutError as exc:
@@ -909,9 +918,10 @@ async def prefill(req: PrefillRequest) -> dict:
         out = {"session_id": req_id, "status": resp["status"]}
     else:
         out = {"session_id": req_id, "status": "prefill_ok"}
-    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "target_queue_wait_ms"):
+    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "target_queue_wait_ms", "target_service_ms",
+                   "cloud_enqueue_time_ns"):
         if metric in resp:
-            out[metric] = float(resp[metric])
+            out[metric] = resp[metric]
     out.update(io_stall_fields(resp, allow_unmarked=True))
     timing = _prefill_timing_updates.pop(req_id, {})
     if arrival_recorded:
@@ -1146,9 +1156,10 @@ async def verify(req: VerifyRequest) -> dict:
         out["verify_ms"] = float(resp["verify_ms"])
     if resp.get("verify_gpu_ms") is not None:
         out["verify_gpu_ms"] = float(resp["verify_gpu_ms"])
-    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "expected_progress", "target_queue_wait_ms"):
+    for metric in ("forward_gpu_ms", "batch_start_delay_ms", "expected_progress", "target_queue_wait_ms",
+                   "target_service_ms", "cloud_enqueue_time_ns"):
         if metric in resp:
-            out[metric] = float(resp[metric])
+            out[metric] = resp[metric]
     out.update(io_stall_fields(resp, allow_unmarked=True))
     if "suggested_gamma" in resp:
         out["suggested_gamma"] = int(resp["suggested_gamma"])

@@ -9,15 +9,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .arrival import poisson_arrival_offsets
+from .experiment_datasets import DATASETS, PERFORMANCE_DATASETS
 
 
-DATASET_FILES = {
-    "humaneval": "humaneval.jsonl",
-    "gsm8k": "gsm8k.jsonl",
-    "mgsm": "mgsm.jsonl",
-    "mt_bench": "mt_bench.jsonl",
-    "mbpp": "mbpp.jsonl",
-}
+DATASET_FILES = {name: f"{name}.jsonl" for name in (*DATASETS, "mbpp")}
 
 
 @dataclass(frozen=True)
@@ -66,6 +61,10 @@ def _record_from_raw(dataset: str, raw: dict[str, Any], index: int) -> Evaluatio
         sample_id = str(raw.get("task_id", f"mbpp-{index}"))
         prompt = str(raw.get("text") or raw["prompt"]).strip()
         reference = {"test_list": raw["test_list"], "test_setup_code": raw.get("test_setup_code")}
+    elif dataset in PERFORMANCE_DATASETS:
+        sample_id = str(raw["sample_id"])
+        prompt = raw["prompt"].strip()
+        reference = raw.get("reference")
     else:  # pragma: no cover - guarded by _dataset_file
         raise ValueError(f"Unsupported dataset: {dataset}")
     turn_count = len(raw.get("turns") or []) if dataset == "mt_bench" else 1

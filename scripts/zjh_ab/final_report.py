@@ -12,13 +12,13 @@ import re
 import statistics
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from src.common_metrics import percentile
 from src.draft_work_queue import CLAIM_FIELDS
-from src.final_metrics import TOKEN_FIELDS, WINDOW_DEFAULTS, WORKER_GAMMA_FIELDS
+from src.final_metrics import DELIVERY_READY, TOKEN_FIELDS, WINDOW_DEFAULTS, WORKER_GAMMA_FIELDS
 from src.run_artifacts import replace_json, sha256, utc_now
 
 csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
@@ -32,6 +32,7 @@ COHORT_TREND_FIELDS = tuple(
 WINDOW_TREND_FIELDS = (
     "method", "snapshot_start_s", "snapshot_at_s", "snapshot_lookback_s", "snapshot_reached",
     "n_snapshot_tokens", "n_snapshot_completed", "n_ok", *COHORT_TREND_FIELDS,
+    "client_delivered_tokens", "client_delivery_throughput_tok_s", "client_tokens_from_unfinished_requests",
     "throughput_tok_s", "goodput_s", "goodput_tok_s", "throughput_tok_per_j", "goodput_tok_per_j",
     "gpu_energy_j", "gpu_avg_power_w", "io_stall_s", "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms",
     "target_kv_reclaim_policy", "target_kv_victim_policy", "target_kv_evictions", "target_kv_restores",
@@ -414,16 +415,9 @@ def add_snapshot_goodput(summary):
         summary.pop("goodput_req_s", None)
 
 
-def collect_token_snapshot(directory, spec, planned, records, errors, *, reached):
-    lookback = spec["snapshot_lookback_s"]
-    at = spec["duration_s"]
-    first = at - lookback
+def collect_token_events(directory, spec, planned, records, errors, *, validate_completed):
     positions = {}
     events = []
-    before = count = 0
-    ttft = []
-    gaps = []
-    tpot = []
     for path in sorted((directory / "raw").glob("node*/tokens-*.csv")):
         for row in read_csv(path):
             sample_id = row.get("sample_id")
@@ -436,7 +430,8 @@ def collect_token_snapshot(directory, spec, planned, records, errors, *, reached
             gap = number(row.get("output_gap_ms"))
             worker_start = number(row.get("worker_start_elapsed_s"))
             if (plan is None or row.get("run_id") != spec["run_id"] or row.get("node") != path.parent.name
-                    or row.get("node") != plan.get("final_node") or row.get("proc_id") != str(plan.get("final_proc_id"))
+                    or row.get("node") != plan.get("final_node")
+                    or ("final_proc_id" in plan and row.get("proc_id") != str(plan["final_proc_id"]))
                     or (spec.get("worker_dataset_map") and row.get("dataset") != plan["dataset"])
                     or (spec.get("ttft_basis") and row.get("ttft_basis") != spec["ttft_basis"])
                     or elapsed is None or position is None or tokens is None or not 0 < tokens <= spec.get("max_tokens", 1_000_000)
@@ -449,30 +444,156 @@ def collect_token_snapshot(directory, spec, planned, records, errors, *, reached
                 errors.append(f"invalid token event for {sample_id} in {path.name}")
                 continue
             positions[sample_id] = (position, elapsed)
-            included = reached and first <= elapsed < at
             chunk_tpot = gap / tokens if gap is not None else None
-            events.append({**row, "config_id": spec["config_id"], "snapshot_included": included,
-                           "token_ms": chunk_tpot})
-            if elapsed < at:
-                before += int(tokens)
-            if included:
-                count += int(tokens)
-                if latency is not None:
-                    ttft.append(latency)
-                if chunk_tpot is not None:
-                    gaps.append(gap)
-                    tpot.extend([chunk_tpot] * int(tokens))
-    if spec.get("stop_policy", "eos") == "eos":
+            events.append({**row, "config_id": spec["config_id"], "elapsed_s": elapsed,
+                           "output_position": int(position), "output_tokens": int(tokens), "token_ms": chunk_tpot})
+    if validate_completed and spec.get("stop_policy", "eos") == "eos":
         for row in records:
             if row["status"] == "ok" and successful(row) and (
                     positions.get(row["sample_id"], (0, None))[0] != number(row.get("generated_tokens"))):
                 errors.append(f"token stream count mismatch for {row['sample_id']}")
-    csv_write(directory / "csv" / "token_events.csv", events, fields=[*TOKEN_FIELDS, "config_id", "snapshot_included", "token_ms"])
+    return events
+
+
+def collect_token_snapshot(spec, events, *, reached):
+    lookback = spec["snapshot_lookback_s"]
+    at = spec["duration_s"]
+    first = at - lookback
+    for row in events:
+        row["snapshot_included"] = reached and first <= row["elapsed_s"] < at
+    snapshot = [row for row in events if row["snapshot_included"]]
+    before = sum(row["output_tokens"] for row in events if row["elapsed_s"] < at)
+    count = sum(row["output_tokens"] for row in snapshot)
+    ttft = values(snapshot, "ttft_ms")
+    gaps = values(snapshot, "output_gap_ms")
+    tpot = [row["token_ms"] for row in snapshot if row["token_ms"] is not None for _ in range(row["output_tokens"])]
     return (dict(measurement_mode="token_snapshot", snapshot_start_s=first, snapshot_at_s=at, snapshot_lookback_s=lookback,
                  snapshot_reached=reached, n_output_tokens_before_snapshot=before, n_snapshot_tokens=count if reached else None,
                  n_ttft_samples=len(ttft), n_tpot_tokens=len(tpot), output_gap_p95_ms=percentile(gaps, .95),
                  throughput_tok_s=count / lookback if reached else None),
             {"ttft_ms": ttft, "tpot_ms": tpot})
+
+
+def load_request_starts(directory, planned, errors):
+    starts = {}
+    for path in sorted((directory / "raw").glob("node*/starts-*.jsonl")):
+        for row in json_lines(path):
+            request_id = row["sample_id"]
+            expected = planned.get(request_id)
+            if (expected is None or request_id in starts or path.parent.name != expected.get("final_node")
+                    or (row["node"], row["proc_id"]) != (expected.get("final_node"), expected.get("final_proc_id", row["proc_id"]))):
+                errors.append(f"unexpected or duplicate start {request_id} in {path.name}")
+                continue
+            starts[request_id] = row
+    return starts
+
+
+def collect_client_delivery(directory, spec, records, starts, token_events, origin, start, stop):
+    """Count observed client tokens on the same interval for every request and node."""
+    keys = {key: spec[key] for key in ("run_id", "config_id")}
+    raw = directory / "raw"
+    available = (bool(token_events) or any(row.get("delivery_tracking") for row in starts.values())
+                 or any(path.read_text(encoding="utf-8") == DELIVERY_READY for path in raw.glob("node*/ready-*")))
+    seconds = stop - start if available and None not in (origin, start, stop) and stop > start else None
+    first, last = (start - origin, stop - origin) if seconds else (0, 0)
+    progress_by_request = defaultdict(list)
+    progress = []
+    requests = {row["sample_id"]: row for row in records}
+    for path in sorted(raw.glob("node*/progress-*.jsonl")):
+        for event in json_lines(path):
+            row = requests[event["sample_id"]]
+            started = starts.get(event["sample_id"], {}).get("started_epoch_s")
+            send_ns = event.get("edge_send_time_ns")
+            upload_ms = event.get("edge_send_to_cloud_enqueue_upper_ms")
+            if None not in (started, send_ns, upload_ms):
+                event["edge_start_to_cloud_enqueue_upper_ms"] = max(0, (send_ns / 1e9 - started) * 1000) + upload_ms
+            if row.get("scheduled_arrival_s") is not None:
+                event["planned_arrival_to_event_ms"] = (event["elapsed_s"] - float(row["scheduled_arrival_s"])) * 1000
+            progress_by_request[event["sample_id"]].append(event)
+            progress.append({**event, **keys, "window_included": first <= event["elapsed_s"] < last})
+    output = defaultdict(list)
+    for event in token_events:
+        event["client_delivery_included"] = first <= event["elapsed_s"] < last
+        if event["elapsed_s"] < last:
+            output[event["sample_id"]].append(event)
+
+    by_node = defaultdict(list)
+    for row in records:
+        key = row["sample_id"]
+        scheduled = number(row.get("scheduled_arrival_s"))
+        started = starts.get(key, {}).get("started_epoch_s", number(row.get("processing_start_epoch_s")))
+        completed = number(row.get("completion_epoch_s")) if successful(row) else None
+        chunks = output[key]
+        tracked = [event for event in progress_by_request[key] if event["elapsed_s"] < last]
+        delivered = sum(event["output_tokens"] for event in chunks if event["client_delivery_included"])
+        before_cutoff = completed is not None and completed < stop if seconds else False
+        inputs = values([event for event in tracked if event["kind"] == "input"], "input_token_count")
+        row.update(
+            client_started_in_window=bool(seconds and started is not None and start <= started < stop),
+            client_completed_in_window=bool(before_cutoff and completed >= start),
+            planned_arrival_epoch_s=origin + scheduled if None not in (origin, scheduled) else None,
+            planned_to_edge_start_ms=max(0, (started - origin - scheduled) * 1000)
+            if None not in (started, origin, scheduled) else None,
+            client_input_tokens=int(sum(inputs)) if inputs else (number(row.get("input_token_count")) if before_cutoff else None),
+            client_delivered_tokens=delivered if seconds else None,
+            client_output_tokens_at_cutoff=chunks[-1]["output_position"] if chunks else (0 if seconds and started is not None and started < stop else None),
+            client_tokens_from_unfinished_requests=(0 if before_cutoff else delivered) if seconds else None,
+            first_client_token_elapsed_s=chunks[0]["elapsed_s"] if chunks else None,
+            last_client_token_elapsed_s=chunks[-1]["elapsed_s"] if chunks else None,
+            planned_to_first_client_token_ms=(chunks[0]["elapsed_s"] - scheduled) * 1000
+            if chunks and scheduled is not None else None,
+            planned_to_last_client_token_ms=(chunks[-1]["elapsed_s"] - scheduled) * 1000
+            if chunks and scheduled is not None else None,
+        )
+        verify = [event for event in tracked if event["kind"] == "verify"]
+        for name in ("ahead_generated_tokens", "ahead_reused_tokens", "ahead_discarded_tokens", "ahead_forward_ms"):
+            row[f"observed_{name}"] = (number(row.get(name)) if before_cutoff else None)
+            if row[f"observed_{name}"] is None and verify:
+                row[f"observed_{name}"] = verify[-1][name]
+        for name in ("target_queue_wait_ms", "target_service_ms", "edge_send_to_cloud_enqueue_upper_ms",
+                     "cloud_send_to_client_receive_upper_ms", "response_ready_to_consumed_ms"):
+            observed = values(tracked, name)
+            row[f"observed_{name}"] = sum(observed) if observed else None
+        if row.get("node"):
+            by_node[row["node"]].append(row)
+
+    def summarize(cohort):
+        started = [row for row in cohort if row["client_started_in_window"]]
+        inputs = values(started, "client_input_tokens")
+        outputs = values([row for row in cohort if row["client_started_in_window"] or row["client_completed_in_window"]
+                          or row["client_delivered_tokens"]], "client_output_tokens_at_cutoff")
+        delivered = int(sum(values(cohort, "client_delivered_tokens"))) if seconds else None
+        active = [row for row in cohort if row["client_started_in_window"] or row["client_completed_in_window"]
+                  or row["client_delivered_tokens"]]
+        return dict(client_started_requests=len(started) if seconds else None,
+                    client_completed_requests=sum(row["client_completed_in_window"] for row in cohort) if seconds else None,
+                    client_delivered_tokens=delivered,
+                    client_delivery_throughput_tok_s=ratio(delivered, seconds),
+                    client_tokens_from_unfinished_requests=int(sum(values(cohort, "client_tokens_from_unfinished_requests")))
+                    if seconds else None, client_input_length_samples=len(inputs), client_output_length_samples=len(outputs),
+                    client_input_tokens_mean=statistics.fmean(inputs) if inputs else None,
+                    client_input_tokens_p95=percentile(inputs, .95),
+                    client_output_tokens_mean=statistics.fmean(outputs) if outputs else None,
+                    client_output_tokens_p95=percentile(outputs, .95),
+                    **{f"client_observed_{key}": sum(observed) if (observed := values(active, f"observed_{key}")) else None
+                       for key in ("ahead_generated_tokens", "ahead_reused_tokens", "ahead_discarded_tokens",
+                                   "ahead_forward_ms")})
+
+    for index, count in enumerate(spec.get("draft_split", ()), 1):
+        if count:
+            by_node[f"node{index}"]
+    csv_write(directory / "csv" / "client_nodes.csv",
+              [{**keys, "node": node, **summarize(cohort)} for node, cohort in sorted(by_node.items())])
+    csv_write(directory / "csv" / "request_progress.csv", progress, fields=[*keys, "node", "sample_id", "kind", "elapsed_s"])
+    csv_write(directory / "csv" / "token_events.csv", token_events,
+              fields=[*TOKEN_FIELDS, "config_id", "client_delivery_included", "token_ms"])
+    measured_progress = [row for row in progress if row["window_included"]]
+    wait_samples = {f"client_{name}": values(measured_progress, name)
+                    for name in ("target_queue_wait_ms", "target_service_ms", "edge_send_to_cloud_enqueue_upper_ms",
+                                 "cloud_send_to_client_receive_upper_ms", "response_ready_to_consumed_ms")}
+    wait_samples["client_planned_to_edge_start_ms"] = values(
+        [row for row in records if row["client_started_in_window"]], "planned_to_edge_start_ms")
+    return dict(client_delivery_window_s=seconds, **summarize(records), **window_latencies(wait_samples))
 
 
 def collect_window_diagnostics(directory, spec, run_keys, records, starts, events, trace_complete, start, stop,
@@ -614,7 +735,6 @@ def collect_window(directory, spec, workload):
             claims.append({**claim, **run_keys})
         csv_write(directory / "csv" / "draft_claims.csv", claims, fields=[*CLAIM_FIELDS, "config_id"])
     observations = {}
-    starts = {}
     for path in sorted((directory / "raw").glob("node*/requests-*.csv")):
         for row in read_csv(path):
             request_id = row.get("sample_id")
@@ -627,15 +747,8 @@ def collect_window(directory, spec, workload):
                 errors.append(f"unexpected or duplicate request {request_id} in {path.name}")
                 continue
             observations[request_id] = row
-    for path in sorted((directory / "raw").glob("node*/starts-*.jsonl")):
-        for row in json_lines(path):
-            request_id = row["sample_id"]
-            expected = planned.get(request_id)
-            if (expected is None or request_id in starts or path.parent.name != expected.get("final_node")
-                    or (row["node"], row["proc_id"]) != (expected.get("final_node"), expected.get("final_proc_id"))):
-                errors.append(f"unexpected or duplicate start {request_id} in {path.name}")
-                continue
-            starts[request_id] = row["started_epoch_s"]
+    start_rows = load_request_starts(directory, planned, errors)
+    starts = {key: row["started_epoch_s"] for key, row in start_rows.items()}
 
     records = []
     for request_id, plan in planned.items():
@@ -816,11 +929,14 @@ def collect_window(directory, spec, workload):
                    completion_throughput_tok_s=ratio(output_tokens, completion_seconds))
     completion_latencies = window_latencies(completion_samples)
     summary.update({f"completion_{key}": value for key, value in completion_latencies.items()})
+    track_delivery = any(row.get("delivery_tracking") for row in start_rows.values())
+    token_events = collect_token_events(directory, spec, planned, records, errors,
+                                        validate_completed=track_delivery or spec.get("snapshot_lookback_s") is not None)
     headline_latencies = completion_latencies
     if spec.get("snapshot_lookback_s") is not None:
         reached = (stop_epoch is not None and window_end is not None and stop_epoch + .001 >= window_end
                    and (snapshot_stop or failure in (None, "max_round_reached")))
-        snapshot, token_samples = collect_token_snapshot(directory, spec, planned, records, errors, reached=reached)
+        snapshot, token_samples = collect_token_snapshot(spec, token_events, reached=reached)
         summary.update(snapshot)
         snapshot_requests = []
         snapshot_start_epoch = t0 + snapshot["snapshot_start_s"] if reached else None
@@ -843,6 +959,7 @@ def collect_window(directory, spec, workload):
                        goodput_req_s=len(observed_ok) / window_s)
         throughput_tokens = goodput_tokens = output_tokens
         energy_start, energy_stop = window_start, actual_end
+    summary.update(collect_client_delivery(directory, spec, records, start_rows, token_events, t0, window_start, actual_end))
     # Integrate over the same interval that supplied the token numerator.
     samples, power = collect_window_power(target, spec, scheduler, energy_start, energy_stop)
     summary.update(power)
@@ -964,13 +1081,17 @@ def collect(directory, spec, workload):
                 "node": row["final_node"], "campaign_index": row["campaign_index"],
                 "source_sample_id": row.get("source_sample_id"), "source_index": row.get("source_index"),
                 "scheduled_arrival_s": row["scheduled_arrival_s"]} for key, row in expected.items()]
+    start_rows = load_request_starts(directory, expected, errors)
+    token_events = collect_token_events(directory, spec, expected, records, errors,
+                                        validate_completed=any(row.get("delivery_tracking") for row in start_rows.values()))
     completed = [row for row in records if successful(row)]
     start_file = directory / "measurement-start"
     start = number(start_file.read_text().strip()) if start_file.is_file() else None
     ends = values(records, "completion_epoch_s")
     # Include the whole offered interval even if a failed worker never sends
     # its tail. For partial runs this is diagnostic and excluded from figures.
-    end = max([*ends, start + max(values(records, "scheduled_arrival_s"), default=0)]) if start is not None else None
+    end = (start + max([*(epoch - start for epoch in ends), *values(token_events, "elapsed_s"),
+                        *values(records, "scheduled_arrival_s")], default=0)) if start is not None else None
     duration = end - start if end is not None and end > start else None
 
     ledger = []
@@ -1114,6 +1235,8 @@ def collect(directory, spec, workload):
                "kv_offload_observed": (any(row["direction"] == "d2h" for row in measured_copies)
                                        if traces_ok or specedge_complete else None),
                "exposed_h2d_stall_ms": sum(values([row for row in measured if row["kind"] == "kv_consumed"], "exposed_stall_ms")) if traces_ok else None}
+    summary.update(collect_client_delivery(directory, spec, records, start_rows, token_events, start, start,
+                                           math.nextafter(end, math.inf) if end is not None else None))
     if is_vllm:
         summary.update(target_service="vllm", client_workers=spec["drafts"],
                        vllm_kv_cache_bytes_per_rank=scheduler.get("vllm_kv_cache_bytes_per_rank"),

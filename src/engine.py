@@ -1461,8 +1461,10 @@ class Decoding(ABC):
                             response_queues[state.key].put({"event": "ar_first_token", "token_id": token})
                     state.output_ids.append(token)
                     if state.stream_tokens:
-                        response_queues[state.key].put({"event": "ar_token", "position": len(state.output_ids),
-                                                       "token_id": token})
+                        output_event = {"event": "ar_token", "position": len(state.output_ids), "token_id": token}
+                        if len(state.output_ids) == 1:
+                            output_event["input_token_count"] = state.prompt.numel()
+                        response_queues[state.key].put(output_event)
                     if token in eos_set or len(state.output_ids) >= state.limit:
                         completed.append(state)
                     else:
