@@ -1397,6 +1397,13 @@ class Decoding(ABC):
                 or os.environ.get("KV_RESIDENCY_ACTIVATION", "lazy")
             ),
         )
+        max_batch_kv_tokens = None
+        if specedge_inbox is not None or (sched_mode == "fastsd" and residency_manager.enabled):
+            kv_bytes_per_token = (2 * len(target_model.model.layers) * attention_head_counts(target_model)[1]
+                                  * target_model.model.layers[0].self_attn.head_dim * target_model.dtype.itemsize)
+            if residency_manager.enabled:
+                max_batch_kv_tokens = residency_manager.budget_bytes // kv_bytes_per_token
+        scheduler_metrics.update(kv_budget_seals=0, max_batch_kv_tokens=max_batch_kv_tokens)
         scheduler_metrics["lazy_activation_mode"] = residency_manager.mode
         plan_sequence = {"tick": 0}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
@@ -2721,6 +2728,7 @@ class Decoding(ABC):
                 current_cycle=scheduler_state["current_cycle"] if cycle is None else cycle,
                 wrr_cursor=scheduler_state["wrr_cursor"] if cursor is None else cursor,
                 max_num_seqs=int(self.args.batch_size),
+                max_kv_tokens=max_batch_kv_tokens,
                 accept_stats=accept_stats_snapshot(),
                 reserved_work_ids=reserved_work_ids,
                 excluded_proc_ids=excluded_proc_ids,
@@ -2976,6 +2984,8 @@ class Decoding(ABC):
             ready_at = getattr(plan, "ready_at", time.monotonic())
             DIAG.emit("plan_submitted", plan_id=getattr(plan,"_diag_id",None), ready_at=ready_at, selected=[diag_req(r) for r in verify_batch+prefill_batch])
             reserve_admission_plan(plan)
+            if plan.seal_reason == "kv_budget":
+                scheduler_metrics["kv_budget_seals"] += 1
             dispatched_ns = time.monotonic_ns()
             for item in item_by_id.values():
                 enqueued_ns = item.request.get("_diag_http_queue_mono_ns")
@@ -3489,8 +3499,6 @@ class Decoding(ABC):
             if ready_callback is not None:
                 ready_callback()
             if specedge_inbox is not None:
-                kv_bytes_per_token = (2 * len(target_model.model.layers) * attention_head_counts(target_model)[1]
-                                      * target_model.model.layers[0].self_attn.head_dim * target_model.dtype.itemsize)
                 effective = dict(method="specedge", scheduler="dynamic_fifo", batch_wait_ms=0,
                     implementation="specedge_validate_chain_v1", backend="fastsd_shared_backend",
                     baseline_scope="end_to_end_single_chain", upstream_commit="1edcaf02ffc41a7b57726450c5357ed216a3b9bc",

@@ -591,6 +591,7 @@ def plan_iteration(
     wrr_cursor: int = 0,
     consume: bool = False,
     max_num_seqs: int = 4,
+    max_kv_tokens: int | None = None,
     accept_stats: Mapping[Any, Sequence[float]] | None = None,
     now: float = 0.0,
     reserved_work_ids: Iterable[str] = (),
@@ -624,6 +625,7 @@ def plan_iteration(
     verify: list[ExecutionSlice] = []
     prefill: list[ExecutionSlice] = []
     used = 0
+    kv_used = 0
     slots = 0
     cycle_length = (len(FASTSD_QUEUE_ORDER) if selection_policy == "rr" else
                     1 if selection_policy == "fifo" else len(FASTSD_VERIFY_WRR_ORDER))
@@ -702,6 +704,14 @@ def plan_iteration(
                 )
             seal_reason = "insufficient_remaining_budget"
             break
+        if max_kv_tokens is not None:
+            # This working set includes restored history and the new K/V.
+            kv_tokens = sum(cost_features(item, sl))
+            if selected and kv_used + kv_tokens > max_kv_tokens:
+                seal_reason = "kv_budget"
+                break
+            # An oversized session may use an otherwise empty batch.
+            kv_used += kv_tokens
         selected.add(item.work_id)
         selected_items.append(item)
         visit_ids.append(item.work_id)

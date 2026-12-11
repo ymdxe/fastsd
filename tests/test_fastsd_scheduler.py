@@ -286,6 +286,20 @@ class FastSDSchedulerTests(unittest.TestCase):
         self.assertEqual(plan.selected_work_ids, ["v1", "p1"])
         self.assertEqual(queues["prefill"]["short"][0].cursor, 0)
 
+    def test_plan_counts_restored_history_before_adding_whole_prefill(self):
+        verify = self._item("v1", "verify", "short", 8)
+        verify.base_prefix_len = 1200
+        prefill = self._item("p1", "prefill", "short", 192)
+        queues = {"verify": {"short": [verify]}, "prefill": {"short": [prefill]}}
+
+        limited = plan_iteration(queues, token_budget=200, max_num_seqs=2, max_kv_tokens=1300)
+        self.assertEqual(limited.selected_work_ids, ["v1"])
+        self.assertEqual(limited.seal_reason, "kv_budget")
+
+        mixed = plan_iteration(queues, token_budget=200, max_num_seqs=2, max_kv_tokens=1400)
+        self.assertEqual(mixed.selected_work_ids, ["v1", "p1"])
+        self.assertEqual(mixed.prefill_slices[0].draft_token_count, 192)
+
     def test_bridge_cost_counts_against_budget(self):
         item = self._item("v1", "verify", "short", 4, bridge=1)
         plan = plan_iteration(
