@@ -8,7 +8,7 @@ admission path and by the KV prefetch predictor.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from collections import deque
 import copy
 import math
@@ -560,30 +560,25 @@ def _all_candidates(state, selected, reserved):
                     yield item
 
 
-def _make_slice(item: WorkItem, budget: int, quantum: int, min_prefill: int) -> ExecutionSlice | None:
-    if budget <= 0 or item.remaining_tokens <= 0:
-        return None
-    # bridge_pending is explicit WorkItem state so admission charges the
-    # external pipeline bridge exactly once.
+def _make_slice(item: WorkItem, budget_left: int, token_budget: int) -> ExecutionSlice | None:
+    # Admission charges the external Verify bridge exactly once.
     bridge = item.bridge_pending if item.task_type == "verify" else 0
-    if item.task_type == "verify":
-        draft = min(item.remaining_tokens, budget - bridge)
-        if draft <= 0:
-            return None
+    if item.task_type == "prefill":
+        # Use the whole remaining prompt if it fits an empty batch. A partly
+        # filled batch must defer it rather than introduce another KV boundary.
+        tokens = min(item.remaining_tokens, token_budget)
     else:
-        if budget < min(min_prefill, item.remaining_tokens):
-            return None
-        draft = min(item.remaining_tokens, budget, quantum)
-        if draft <= 0:
-            return None
+        tokens = min(item.remaining_tokens, budget_left - bridge)
+    if tokens <= 0 or tokens + bridge > budget_left:
+        return None
     return ExecutionSlice(
         work_id=item.work_id,
         proc_id=item.proc_id,
         task_type=item.task_type,
         category=item.category,
         offset=item.cursor,
-        draft_token_count=draft,
-        forward_token_count=draft + bridge,
+        draft_token_count=tokens,
+        forward_token_count=tokens + bridge,
         includes_bridge=bool(bridge),
     )
 
@@ -595,8 +590,6 @@ def plan_iteration(
     wrr_cursor: int = 0,
     consume: bool = False,
     max_num_seqs: int = 4,
-    min_prefill_chunk_tokens: int = 16,
-    prefill_chunk_quantum: int = 128,
     accept_stats: Mapping[Any, Sequence[float]] | None = None,
     now: float = 0.0,
     reserved_work_ids: Iterable[str] = (),
@@ -619,12 +612,6 @@ def plan_iteration(
         raise ValueError("token_budget must be positive")
     if max_num_seqs <= 0:
         raise ValueError("max_num_seqs must be positive")
-    if min_prefill_chunk_tokens <= 0 or prefill_chunk_quantum <= 0:
-        raise ValueError("prefill chunk sizes must be positive")
-    if min_prefill_chunk_tokens > token_budget:
-        raise ValueError("min_prefill_chunk_tokens must not exceed token_budget")
-    if prefill_chunk_quantum < min_prefill_chunk_tokens:
-        raise ValueError("prefill_chunk_quantum must not be smaller than min_prefill_chunk_tokens")
     if selection_policy not in {"legacy", "fifo", "rr", "fcfs", "progress"}:
         raise ValueError("unknown scheduler selection policy")
     state_raw = _normalise_queues(queues)
@@ -648,6 +635,7 @@ def plan_iteration(
     seal_reason = ""
 
     while used < token_budget and len(selected) < max_num_seqs:
+        budget_left = token_budget - used
         visit_steps = 1
         if selection_policy == "fifo":
             category = "global"
@@ -672,14 +660,14 @@ def plan_iteration(
         diag_values = []
         if selection_policy in {"fcfs", "progress"}:
             candidates = [x for x in _all_candidates(state, selected, reserved)
-                          if _make_slice(x, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens) is not None]
+                          if _make_slice(x, budget_left, token_budget) is not None]
             if selection_policy == "fcfs":
                 item = min(candidates, key=lambda x: x.request.get("server_enqueue_monotonic", 0), default=None)
             else:
                 def progress_key(candidate):
                     wait = _wait_seconds(candidate.request, now)
                     urgent = candidate.is_overdue_prefill or wait >= max_wait_s
-                    candidate_slice = _make_slice(candidate, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens)
+                    candidate_slice = _make_slice(candidate, budget_left, token_budget)
                     value = (candidate_value(candidate, candidate_slice, verify + prefill) if candidate_value is not None
                              else _priority(candidate, accept_stats, now, latency_priority))
                     if DIAG.enabled and getattr(DIAG.context, "plan_kind", "") == "admission":
@@ -691,7 +679,7 @@ def plan_iteration(
         if item is None:
             seal_reason = seal_reason or "no_runnable_task"
             break
-        sl = _make_slice(item, token_budget - used, prefill_chunk_quantum, min_prefill_chunk_tokens)
+        sl = _make_slice(item, budget_left, token_budget)
         if sl is None:
             if not selected:
                 raise ValueError(
@@ -725,21 +713,6 @@ def plan_iteration(
         cursor = (cursor + visit_steps) % cycle_length
     else:
         seal_reason = "token_budget" if used >= token_budget else "max_num_seqs"
-
-    # If a single selected Prefill is the only remaining work, fill the tail of
-    # the budget while retaining the one-slice-per-WorkItem invariant.
-    live = list(_all_candidates(state, set(), reserved))
-    if (selection_policy not in {"fifo", "rr"} and used < token_budget
-            and len(live) == 1 and len(prefill) == 1 and not verify):
-        item = live[0]
-        sl = prefill[0]
-        extra = min(token_budget - used, item.remaining_tokens - sl.draft_token_count)
-        if extra > 0:
-            extended = replace(sl, draft_token_count=sl.draft_token_count + extra,
-                               forward_token_count=sl.forward_token_count + extra)
-            if admit_kv is None or admit_kv(item, extended):
-                prefill[0] = extended
-                used += extra
 
     total_steps = int(wrr_cursor) % cycle_length + steps
     next_cycle = int(current_cycle) + total_steps // cycle_length

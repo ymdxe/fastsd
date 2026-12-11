@@ -175,8 +175,8 @@ class CudaH1Copy:
 class H1Prefetcher:
     """One candidate table and at most one outstanding copy per pid.
 
-    The speculative cap bounds ordinary H1 destinations. The budget scheduler
-    can instead admit a whole set of destinations against the residency budget.
+    All speculative destinations share the H1 cap. The inline scheduler also
+    accounts for the current and next batch against the residency budget.
     """
 
     def __init__(self, *, residency, manager, get_cache, driver, metrics,
@@ -307,11 +307,6 @@ class H1Prefetcher:
             if size <= 0:
                 return False
             if budget_source is None:
-                with self.lock:
-                    within_budget = self.reserved_bytes + size <= self.max_bytes
-                if not within_budget:
-                    self.metrics["prefetch_skipped_no_memory"] += 1
-                    return False
                 required = (0 if isinstance(snapshot.cache, PagedHostCache) else size) + EMERGENCY_FREE_BYTES
                 free = self.driver.free_bytes()  # one admission check, never per chunk
                 if free < required:
@@ -324,6 +319,9 @@ class H1Prefetcher:
                 if (not matching_snapshot(snapshot, current)
                         or not self._eligible_locked(pid)):
                     self.metrics["prefetch_skipped_stale"] += 1
+                    return False
+                if self.reserved_bytes + size > self.max_bytes:
+                    self.metrics["prefetch_skipped_no_memory"] += 1
                     return False
                 self.reserved_bytes += size
                 self.metrics["prefetch_reserved_bytes_peak"] = max(

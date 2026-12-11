@@ -89,7 +89,7 @@ class ResidentCacheTests(unittest.TestCase):
                          request={'task_type': 'verify', 'proc_id': i, 'W_i': 0})
                 for i in range(2)]
         ro = plan_iteration({'verify': {'short': rows}}, token_budget=32, max_num_seqs=4,
-                            min_prefill_chunk_tokens=4, admit_kv=PagedAdmissionBudget(pool).admit)
+                            admit_kv=PagedAdmissionBudget(pool).admit)
         baseline = plan_standard_sd(rows, batch_size=4, token_budget=32,
                                     admit_kv=PagedAdmissionBudget(pool).admit)
         self.assertEqual(len(ro.verify_slices), 1)

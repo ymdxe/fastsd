@@ -1788,7 +1788,8 @@ class Decoding(ABC):
         scheduler_metrics["kv_prefetch_implementation"] = prefetch_implementation
         if use_h1_prefetch:
             scheduler_metrics.update(prefetch_lookahead_rounds=1, prefetch_horizon_limit=1,
-                                     prefetch_h2_max_pids=0, prefetch_before_submit=False)
+                                     prefetch_h2_max_pids=0, prefetch_before_submit=False,
+                                     kv_prefetch_budget_mib=self.args.kv_prefetch_mb)
         cache_lock = residency.lock
         preloaded_gpu_pids = residency.resident
         # pids whose cache is currently owned by the executing batch (forward +
@@ -2007,7 +2008,7 @@ class Decoding(ABC):
             enabled=bool(getattr(self.args, "async_kv_transfer", True)),
             pinned_pool_bytes=int(getattr(self.args, "pinned_pool_mb", 128)) * 1024 ** 2,
             mode=getattr(self.args, "kv_prefetch_mode", "overlap"),
-            prefetch_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2,
+            prefetch_bytes=self.args.kv_prefetch_mb * 1024 ** 2,
             chunk_bytes=int(getattr(self.args, "kv_prefetch_chunk_kb", 4096)) * 1024,
             speculative_chunk_bytes=int(getattr(self.args, "kv_prefetch_speculative_chunk_kb", 4096)) * 1024,
             headroom_bytes=int(getattr(self.args, "kv_headroom_mb", 512)) * 1024 ** 2,
@@ -2946,7 +2947,7 @@ class Decoding(ABC):
             h1_prefetch = H1Prefetcher(
                 residency=residency, manager=residency_manager, get_cache=_cache_get,
                 driver=copy_driver, metrics=scheduler_metrics,
-                max_bytes=int(getattr(self.args, "kv_prefetch_mb", 64)) * 1024 ** 2 // (tp_size if cuda_tp else 1),
+                max_bytes=self.args.kv_prefetch_mb * 1024 ** 2 // (tp_size if cuda_tp else 1),
                 tick=lambda: plan_sequence["tick"], reclaim=request_prefetch_reclaim,
                 thread_setup=_bind_target_device,
                 on_ready=(lambda: wake_event.set()) if session_lookahead else None)
@@ -3191,8 +3192,6 @@ class Decoding(ABC):
                 current_cycle=scheduler_state["current_cycle"] if cycle is None else cycle,
                 wrr_cursor=scheduler_state["wrr_cursor"] if cursor is None else cursor,
                 max_num_seqs=int(self.args.batch_size) if max_num_seqs is None else max_num_seqs,
-                min_prefill_chunk_tokens=int(self.args.min_prefill_chunk_tokens),
-                prefill_chunk_quantum=int(self.args.prefill_chunk_quantum),
                 accept_stats=accept_stats_snapshot(),
                 reserved_work_ids=reserved_work_ids,
                 excluded_proc_ids=excluded_proc_ids,
@@ -3272,7 +3271,7 @@ class Decoding(ABC):
                 scheduler_metrics["batch_compute_samples"])
 
         def prepare_budget_prefetch(plan, job, session_hints=()):
-            """Make room for every H1 restore in the predicted plan."""
+            """Prefetch predicted restores within the H1 and residency budgets."""
             if plan is None or h1_prefetch is None or not is_accelerator(target_model.device):
                 return False
             slices = plan.ordered_slices
@@ -3287,9 +3286,16 @@ class Decoding(ABC):
                 candidates = {}
                 required = set()
                 unavailable = set()
+                capacity_skips = 0
                 growth = 0
                 with cache_lock:
                     per_token = cache_bytes_per_token()
+                    reclaimable = {
+                        pid: ticket.nbytes for pid, ticket in h1_prefetch.tickets.items()
+                        if pid not in protected and ticket.state != "claimed"
+                        and (allow_reclaim_wait or h1_prefetch.driver.ready(ticket))
+                    }
+                    prefetch_spare = h1_prefetch.max_bytes - h1_prefetch.reserved_bytes + sum(reclaimable.values())
                     for sl in slices:
                         pid = sl.proc_id
                         record = residency_manager.get(pid)
@@ -3313,8 +3319,12 @@ class Decoding(ABC):
                         source, size = h1_prefetch.budget_source(pid)
                         if source is None:
                             unavailable.add(pid)
+                        elif size > prefetch_spare:
+                            capacity_skips += 1
                         elif size:
                             candidates[pid] = (source, size)
+                            prefetch_spare -= size
+                scheduler_metrics["prefetch_skipped_no_memory"] += capacity_skips
                 if not required and not session_hints:
                     return False
 
@@ -3332,15 +3342,12 @@ class Decoding(ABC):
                 elif candidates:
                     extra = extra_bytes()
                     # Give up stale forecasts only when their reservations
-                    # would otherwise compete with the current or next plan.
-                    deficit = budget_deficit(extra, target_free_memory())
+                    # would otherwise compete for residency or H1 capacity.
+                    deficit = max(budget_deficit(extra, target_free_memory()),
+                                  h1_prefetch.reserved_bytes + restore_bytes - h1_prefetch.max_bytes)
                     if deficit:
-                        with cache_lock:
-                            superseded = {pid for pid, ticket in h1_prefetch.tickets.items()
-                                          if pid not in protected and
-                                          (allow_reclaim_wait or h1_prefetch.driver.ready(ticket))}
                         wait_ns = time.time_ns()
-                        if h1_prefetch.discard_candidates(superseded, wait=allow_reclaim_wait, max_bytes=deficit):
+                        if h1_prefetch.discard_candidates(reclaimable, wait=allow_reclaim_wait, max_bytes=deficit):
                             DIAG.kv_io_host_wait(wait_ns, "h2d", "budget_prefetch_reclaim")
                         extra = extra_bytes()
                     evicted = rebalance_cache_memory(protected, budget_extra_bytes=extra, prefetch_room=True,
@@ -3392,7 +3399,8 @@ class Decoding(ABC):
                     if window_round or DIAG.final_dir:
                         DIAG.emit("window_kv_activity", reason="prefetch_budget_check", duration_ms=elapsed_ms,
                                   plan_id=getattr(plan, "_diag_id", None), outcome=outcome,
-                                  required_copies=len(required), reused_copies=len(required) - len(candidates) - len(unavailable),
+                                  required_copies=len(required), capacity_skips=capacity_skips,
+                                  reused_copies=len(required) - len(candidates) - len(unavailable) - capacity_skips,
                                   submitted_copies=len(submitted), required_proc_ids=sorted(required),
                                   submitted_proc_ids=submitted, unavailable_proc_ids=sorted(unavailable),
                                   restore_bytes=restore_bytes, extra_bytes=extra, residual_deficit_bytes=residual,
@@ -3411,7 +3419,7 @@ class Decoding(ABC):
                     future_allocations = max(0, extra - reserved)
                     free = target_free_memory() - residency_manager.emergency_free_bytes
                     spare = min(residency_manager.budget_bytes - residency_manager.used_bytes() - extra,
-                                free if paged else free - future_allocations)
+                                free if paged else free - future_allocations, h1_prefetch.max_bytes - reserved)
                     if paged:
                         spare = min(spare, paged_pool.available_bytes() - future_allocations)
                     for pid in session_hints:

@@ -18,9 +18,11 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from cloud.cloud_service import CloudTargetWorker
 from src import engine
-from src.cache_residency import ResidencyManager
+from src.cache_residency import CPU_RESIDENT, ResidencyManager
 from src.fastsd_scheduler import WorkItem, predict_next_plan
+from src.minimal_prefetch import H1Prefetcher, H1Ticket
 from src.prefetch_driven import revalidate_batch
+from src.scheduler_runtime import CacheResidency
 from src.util import parse_arguments
 
 
@@ -57,6 +59,39 @@ class LauncherIntegration(unittest.TestCase):
 
 
 class TargetIntegration(unittest.TestCase):
+    def test_h1_budget_admits_long_kv_and_caps_total_reservations(self):
+        mib = 1024 ** 2
+        size = 875 * mib
+        for override, expected_mib, expected_copies in ((64, 64, 0), (None, 1024, 1), (2048, 2048, 2)):
+            with self.subTest(prefetch_mib=override), tempfile.TemporaryDirectory() as temp:
+                argv = ["test", "--exp_name", temp]
+                if override is not None:
+                    argv.extend(("--kv_prefetch_mb", str(override)))
+                with patch.object(sys, "argv", argv):
+                    args = parse_arguments()
+                self.assertEqual(args.kv_prefetch_mb, expected_mib)
+
+                manager = ResidencyManager(budget_bytes=4096 * mib)
+                caches = {pid: SimpleNamespace(get_seq_length=lambda: 1750) for pid in ("a", "b")}
+                for pid in caches:
+                    manager.note_created(pid, nbytes=size, valid_len=1750)
+                    manager.force_state(pid, CPU_RESIDENT)
+                driver = Mock()
+                driver.describe.return_value = size
+                driver.source_ready.return_value = True
+                driver.free_bytes.return_value = 4096 * mib
+                driver.allocate.side_effect = lambda pid, snapshot, nbytes, at: H1Ticket(
+                    pid, snapshot, None, None, None, nbytes, at)
+                metrics = {}
+                prefetch = H1Prefetcher(residency=CacheResidency(), manager=manager, get_cache=caches.__getitem__,
+                                        driver=driver, metrics=metrics, max_bytes=args.kv_prefetch_mb * mib)
+                for pid in caches:
+                    source, _ = prefetch.budget_source(pid)
+                    prefetch.prepare(pid, wait_for_source=True, budget_source=source)
+                self.assertEqual(metrics["prefetch_bytes"], expected_copies * size)
+                self.assertEqual(metrics["prefetch_reserved_bytes_peak"], expected_copies * size)
+                self.assertEqual(metrics["prefetch_skipped_no_memory"], len(caches) - expected_copies)
+
     def test_single_chain_edge_reuses_probability_rows_only_after_complete_alignment(self):
         from edge.edge import EdgeRunner
         from src.speculative_sampling import decode_sparse_block
@@ -231,7 +266,7 @@ class TargetIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode','specedge',
-                '--exp_name', temp, '--batch_size','3', '--token_budget','1','--min_prefill_chunk_tokens','1',
+                '--exp_name', temp, '--batch_size','3', '--token_budget','1',
                 '--target_device','cpu','--kv_residency_budget_mb','1', '--target_dtype','float32', '--gamma','16']))
             args = parse_arguments()
             args.vocab_size = 32
@@ -278,11 +313,11 @@ class TargetIntegration(unittest.TestCase):
             self.assertEqual(metrics['kv_residency']['victim_policy'], 'lru')
             self.assertEqual(metrics['query_tokens'], sum(map(len, prompts)) + sum(depths))
             self.assertEqual([metrics[k] for k in ['prefetch_candidates','lookahead_build_count','prefetch_bytes','cache_sessions']], [0]*4)
-    def test_fastsd_mixes_prompt_chunks_and_verify_in_one_forward(self):
+    def test_fastsd_mixes_whole_prompt_and_verify_in_one_forward(self):
         torch.manual_seed(42)
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=48,
             num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)).eval()
-        prompt_a, prompt_b = [2, 3], [5, 0, 4, 6, 7, 8]
+        prompt_a, prompt_b = [2, 3], [5, 0, 4, 6, 7, 8] * 25
         def greedy(prompt, count):
             ids = list(prompt)
             with torch.no_grad():
@@ -296,8 +331,7 @@ class TargetIntegration(unittest.TestCase):
                 stack.enter_context(patch.object(sys, "argv", ["test", "--exp_name", temp,
                     "--server_sched_mode", "fastsd", "--target_device", "cpu", "--kv_batch_mode", mode,
                     "--scheduler_policy", "fifo", "--prefetch_session_lookahead", "--kv_residency_budget_mb", "1",
-                    "--batch_size", "2", "--token_budget", "5", "--min_prefill_chunk_tokens", "1",
-                    "--prefill_chunk_quantum", "3", "--no-enable_latency_priority"]))
+                    "--batch_size", "2", "--token_budget", "152", "--no-enable_latency_priority"]))
                 args = parse_arguments()
                 args.vocab_size, args.eos_token_ids = 32, []
                 worker = CloudTargetWorker(args)
@@ -340,10 +374,10 @@ class TargetIntegration(unittest.TestCase):
                 stack.enter_context(patch.object(engine.IngressRelay, "close"))
                 worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
                 self.assertTrue(worker.last_generation_metrics["fastsd_scheduler"]["prefetch_session_lookahead"])
-                self.assertEqual(shapes, [(2,), (5,), (5,), (1,)] if mode == "varlen"
-                                 else [(1, 2), (2, 3), (2, 3), (1, 1)])
+                self.assertEqual(shapes, [(2,), (152,), (3,)] if mode == "varlen"
+                                 else [(1, 2), (2, 150), (2, 2)])
                 self.assertEqual(replies["prompt"]["status"], "prefill_ok")
-                for key, expected in (("accept", (4, a[2])), ("reject", (5, a[3])), ("check", (7, b[1]))):
+                for key, expected in (("accept", (4, a[2])), ("reject", (5, a[3])), ("check", (151, b[1]))):
                     self.assertEqual((replies[key]["accepted"], replies[key]["final_token"]), expected)
 
     def test_existing_schedulers(self):
@@ -388,7 +422,7 @@ class TargetIntegration(unittest.TestCase):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
                 stack.enter_context(patch.object(sys, "argv", ["test", *flags, "--exp_name", temp,
                     "--target_device", device, "--kv_residency_budget_mb", "1", "--batch_size", "2",
-                    "--min_prefill_chunk_tokens", "1", "--gamma", "4"]))
+                    "--gamma", "4"]))
                 args = parse_arguments()
                 args.vocab_size = 32
                 worker = CloudTargetWorker(args)
@@ -479,7 +513,7 @@ class PrefetchDrivenTests(unittest.TestCase):
                                      total_tokens=4, bridge_pending=1)
                    for pid in range(3)}
         plan = predict_next_plan({"verify": {"short": list(pending.values())}},
-                                 max_num_seqs=3, token_budget=20, min_prefill_chunk_tokens=1)
+                                 max_num_seqs=3, token_budget=20)
         self.assertEqual(plan.selected_work_ids, ["0", "1", "2"])
         self.assertIsNot(plan._selected_items[1], pending["1"])
         pending.pop("0")
@@ -598,8 +632,7 @@ class PrefetchDrivenTests(unittest.TestCase):
             stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", mode,
                 "--kv_residency_victim_policy", victim, *baseline_args,
                 "--exp_name", temp, "--target_device", "cpu", "--kv_residency_budget_mb", "1",
-                "--batch_size", "1", "--token_budget", "2", "--min_prefill_chunk_tokens", "1",
-                "--prefill_chunk_quantum", "2", "--verify_method", "greedy"]))
+                "--batch_size", "1", "--token_budget", "2", "--verify_method", "greedy"]))
             args = parse_arguments()
             args.vocab_size = 32
             worker = CloudTargetWorker(args)
