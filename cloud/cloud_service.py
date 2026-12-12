@@ -1327,11 +1327,16 @@ def main() -> None:
     # explicit CLOUD_SERVICE_HOST override in the run plan/configuration.
     host = os.environ.get("CLOUD_SERVICE_HOST", "127.0.0.1")
     port = int(os.environ.get("CLOUD_SERVICE_PORT", "8001"))
+    options = dict(host=host, port=port, workers=1)
+    if _validate_chain:
+        # CPU drafting can outlast the default 5 s idle connection lifetime.
+        # Keep the transport open between rounds, not the in-flight RPC deadline.
+        options["timeout_keep_alive"] = 120
     try:
         if cuda_tp:
-            _TPHTTPServer(uvicorn.Config(app, host=host, port=port, workers=1)).run()
+            _TPHTTPServer(uvicorn.Config(app, **options)).run()
         else:
-            uvicorn.run(app, host=host, port=port, workers=1)
+            uvicorn.run(app, **options)
     finally:
         _shutdown_worker_process(drain_timeout=15 if cuda_tp else 30)
         _persist_idempotency_metrics()
