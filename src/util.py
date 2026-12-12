@@ -194,13 +194,15 @@ def parse_arguments(*, target_tokenizer_only=False):
         choices=['greedy', 'rejection'],
         help='speculative verification rule; rejection preserves target sampling distribution',
     )
+    parser.add_argument('--validate_chain', action='store_true',
+                        help='single-chain /validate: cache-only prompt, then bridge + drafts')
     parser.add_argument(
         '--draft_top_k',
         type=int,
         default=64,
         help='complete sparse support used by the rejection-mode draft distribution',
     )
-    parser.add_argument('--gamma', type=int, help='draft depth (default 6, or 4 for specedge)')
+    parser.add_argument('--gamma', type=int, help='draft depth (default 6, or 4 for specedge and Validate)')
     parser.add_argument('--draft_device', type=str, default='cuda:1')
     parser.add_argument('--target_device', type=str, default='cuda:0')
     parser.add_argument(
@@ -500,7 +502,7 @@ def parse_arguments(*, target_tokenizer_only=False):
     if args.kv_prefetch_mb is None:
         args.kv_prefetch_mb = 1024 if args.kv_prefetch_implementation == "h1" else 64
     if args.gamma is None:
-        args.gamma = 4 if args.server_sched_mode == "specedge" else 6
+        args.gamma = 4 if args.validate_chain or args.server_sched_mode == "specedge" else 6
     if args.gamma < 1:
         parser.error("--gamma must be positive")
     if args.kv_prefetch_implementation not in {"h1", "legacy"}:
@@ -557,6 +559,20 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("--pipeline_gamma_step must be positive")
     if args.timing_max_clock_uncertainty_ms < 0:
         parser.error("--timing_max_clock_uncertainty_ms must be non-negative")
+    if args.validate_chain:
+        if args.server_sched_mode not in {"fastsd", "specedge"} or args.profile != "custom":
+            parser.error("--validate_chain requires the custom fastsd or specedge scheduler")
+        if args.verify_method != "rejection" or args.kv_batch_mode != "varlen":
+            parser.error("--validate_chain requires rejection sampling and varlen KV batching")
+        if not args.enable_pipeline or args.overlap_prefill_first_draft:
+            parser.error("--validate_chain requires pipeline and has no separate Prefill to overlap")
+        if args.token_budget < args.gamma + 1:
+            parser.error("--validate_chain token budget must fit the bridge and all draft tokens")
+        if args.server_sched_mode == "fastsd" and args.kv_prefetch and args.kv_prefetch_implementation != "h1":
+            parser.error("FastSD-Validate requires H1 when prefetch is enabled")
+        if args.batch_planner or args.freeze_prefetch_batch or args.scheduler_policy != "legacy":
+            parser.error("--validate_chain uses the native FastSD WRR or SpecEdge FIFO planner")
+        args.pipeline_gamma_adapt = False
     if args.server_sched_mode == "specedge":
         if args.kv_residency_budget_mb and args.kv_residency_activation == "bypass":
             parser.error("SpecEdge positive KV budget requires eager activation")

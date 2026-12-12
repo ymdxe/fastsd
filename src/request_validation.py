@@ -169,6 +169,18 @@ def canonicalize_request(
         if method not in {"greedy", "rejection"}:
             raise ValueError("verify_method must be 'greedy' or 'rejection'")
         out["verify_method"] = method
+        if out.get("validate_chain"):
+            if method != "rejection" or not out.get("tail_only") or not bridge or token_count != gamma + 1:
+                raise ValueError("Validate requires rejection sampling and exactly one bridge + gamma drafts")
+            prompt = out.setdefault("prompt", None)
+            if prompt is not None:
+                if len(prompt) != prefix_len:
+                    raise ValueError("Validate prompt length must equal prefix_len")
+                tail = out["draft_output"]
+                first = tail[0, 0] if hasattr(tail, "shape") else tail[0]
+                if prompt[-1] != int(first):
+                    raise ValueError("Validate bridge must equal the final prompt token")
+            out["validate_tokens"] = gamma + (prefix_len if prompt is not None else 1)
         if "sampling_seed" in out and out["sampling_seed"] is not None:
             out["sampling_seed"] = _integer(out["sampling_seed"], "sampling_seed")
         if method == "rejection":

@@ -1,4 +1,4 @@
-"""SpecEdge dynamic FIFO admission on the shared separate-RPC transport."""
+"""SpecEdge dynamic FIFO admission for separate RPCs or atomic Validate chains."""
 from collections import Counter
 import queue
 import time
@@ -39,6 +39,12 @@ class WorkerInbox(queue.Queue):
                 del self.cancel_seq[pid]
         return msg
 
+    def defer(self, msg):
+        """Keep an unadmitted head ahead of later arrivals, with its original timestamp."""
+        with self.mutex:
+            self.queue.appendleft(msg)
+            self.ready[msg['proc_id']] += 1
+
     def busy(self):
         with self.mutex:
             return set(self.ready)
@@ -49,7 +55,8 @@ class WorkerInbox(queue.Queue):
 
 
 def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
-                     control, maintenance, sealed, phase_done, clock=time.monotonic, stop_requested=None):
+                     control, maintenance, sealed, phase_done, clock=time.monotonic, stop_requested=None,
+                     validate_token_budget=None, validate_kv_budget=0):
     """One owner, one sealed batch. execute delivers responses synchronously."""
     selected = {}
     batch_id = 0
@@ -69,6 +76,7 @@ def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
 
     try:
         while not stopping:
+            used_tokens = used_kv = 0
             while len(selected) < limit:
                 if cancel_for_snapshot():
                     return
@@ -97,6 +105,14 @@ def run_dynamic_fifo(inbox, limit, *, admit, execute, reserve, release, reject,
                     if pid in selected:
                         reject(req, 'session already has an in-flight request')
                         continue
+                    if validate_token_budget is not None:
+                        used_tokens += req['validate_tokens']
+                        used_kv += req['validate_kv_bytes']
+                        if selected and (used_tokens > validate_token_budget or
+                                         (validate_kv_budget and used_kv > validate_kv_budget)):
+                            inbox.defer(msg)
+                            reason = 'token_budget' if used_tokens > validate_token_budget else 'kv_budget'
+                            break
                     selected[pid] = req
                     reserve([pid])
             else:

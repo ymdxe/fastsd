@@ -224,13 +224,13 @@ class TaskLengthClassifier:
 
     def observe(self, item):
         kind = item.task_type
-        self.history[kind].append(item.total_tokens)
+        self.history[kind].append(item.scheduling_tokens)
         self.thresholds[kind] = update_length_thresholds(
             self.history[kind], *self.defaults[kind])
         return self.category(item)
 
     def category(self, item):
-        return length_category(item.remaining_tokens, *self.thresholds[item.task_type])
+        return length_category(item.scheduling_tokens, *self.thresholds[item.task_type])
 
 
 def prefill_priority_score(req, now=None, lamda=None):
@@ -355,6 +355,12 @@ class WorkItem:
         return max(0, int(self.total_tokens) - int(self.cursor))
 
     @property
+    def scheduling_tokens(self) -> int:
+        # Validate is atomic: rank and charge its whole prompt + proposal,
+        # but acceptance and cursor progress only count the gamma draft rows.
+        return self.request.get("validate_tokens", self.remaining_tokens)
+
+    @property
     def is_overdue_prefill(self) -> bool:
         return self.task_type == "prefill" and self.missed_cycles >= 2
 
@@ -466,6 +472,8 @@ def cost_features(item, sl=None):
         return context, int(item["gamma"]) + bridge
     if sl is None:
         raise ValueError("WorkItem cost features require its actual slice")
+    if item.request.get("prompt") is not None:
+        return 0, sl.forward_token_count
     context = sl.offset if item.task_type == "prefill" else item.base_prefix_len + sl.offset - int(sl.includes_bridge)
     return max(0, context), sl.forward_token_count
 
@@ -563,13 +571,15 @@ def _all_candidates(state, selected, reserved):
 def _make_slice(item: WorkItem, budget_left: int, *, empty_batch: bool) -> ExecutionSlice | None:
     # Admission charges the external Verify bridge exactly once.
     bridge = item.bridge_pending if item.task_type == "verify" else 0
-    if item.task_type == "prefill":
+    if item.task_type == "prefill" or item.request.get("validate_chain"):
+        # Oversized prompts run alone; only their cache-only phase may chunk.
         tokens = item.remaining_tokens
-        # An oversized prompt uses an entire batch without splitting.
-        if tokens > budget_left and not empty_batch:
+        forward_tokens = item.scheduling_tokens
+        if forward_tokens > budget_left and not empty_batch:
             return None
     else:
         tokens = min(item.remaining_tokens, budget_left - bridge)
+        forward_tokens = tokens + bridge
     if tokens <= 0:
         return None
     return ExecutionSlice(
@@ -579,7 +589,7 @@ def _make_slice(item: WorkItem, budget_left: int, *, empty_batch: bool) -> Execu
         category=item.category,
         offset=item.cursor,
         draft_token_count=tokens,
-        forward_token_count=tokens + bridge,
+        forward_token_count=forward_tokens,
         includes_bridge=bool(bridge),
     )
 
@@ -600,6 +610,7 @@ def plan_iteration(
     max_wait_s: float = 1.0,
     latency_priority: bool = True,
     admit_kv=None,
+    validate_kv_budget: int = 0,
     backfill: bool = False,
 ) -> AdmissionPlan:
     """Build an admission plan without mutating queues or WorkItems.
@@ -626,6 +637,7 @@ def plan_iteration(
     verify: list[ExecutionSlice] = []
     prefill: list[ExecutionSlice] = []
     used = 0
+    used_kv = 0
     slots = 0
     cycle_length = (len(FASTSD_QUEUE_ORDER) if selection_policy == "rr" else
                     1 if selection_policy == "fifo" else len(FASTSD_VERIFY_WRR_ORDER))
@@ -692,6 +704,12 @@ def plan_iteration(
                 reserved.add(item.work_id)
                 continue
             break
+        if validate_kv_budget:
+            peak = item.request["validate_kv_bytes"]
+            if used_kv + peak > validate_kv_budget:
+                seal_reason = "kv_budget"
+                break
+            used_kv += peak
         if admit_kv is not None and not admit_kv(item, sl):
             seal_reason = "kv_page_budget"
             if backfill:

@@ -23,7 +23,7 @@ cli_options() {
   cat <<'EOF'
 Suite and workload|
 suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, standard_sd_only, final
-method|FINAL_METHOD|final suite: ar, fastsd, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_prefetch_driven, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
+method|FINAL_METHOD|final suite: ar, fastsd, fastsd_validate, specedge_validate, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_prefetch_driven, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
 mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: use existing SSH tunnels and --port-base)
 specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
@@ -429,7 +429,7 @@ if [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOO
     cli_error 'require duration-s + warmup-s + effective grace-s <= max-round-s <= 3600'
   export FASTSD_REPORT_DURATION_S="$DURATION_S" FASTSD_REPORT_WARMUP_S="$WARMUP_S" \
     FASTSD_REPORT_GRACE_S="$GRACE_S" FASTSD_REPORT_MAX_ROUND_S="$MAX_ROUND_S"
-  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|fastsd_kv_budget(_lru)?|fastsd_prefetch_driven)$ ]] ||
+  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|fastsd_validate|specedge_validate|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|fastsd_kv_budget(_lru)?|fastsd_prefetch_driven)$ ]] ||
     cli_error 'fixed-duration rounds use --suite final and a four_methods method'
   [[ -z "$AR_ARRIVAL_RATE" ]] || cli_error 'fixed-duration rounds use the shared --arrival for every method'
 fi
@@ -696,6 +696,15 @@ case "$RUNALL_SUITE" in
       no_robin)
         [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'no_robin requires H1 prefetch'
         ROUNDS=('no_robin fastsd-norobin h1') ;;
+      fastsd_validate|specedge_validate)
+        [[ "$VERIFY_METHOD" == rejection ]] || cli_error "$FINAL_METHOD requires rejection sampling"
+        (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'Validate token budget must fit maximum gamma plus the bridge'
+        if [[ "$FINAL_METHOD" == fastsd_validate ]]; then
+          [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_validate requires H1 prefetch'
+          ROUNDS=('fastsd_validate fastsd_validate h1')
+        else
+          ROUNDS=('specedge_validate specedge_validate disabled')
+        fi ;;
       standard_sd) ROUNDS=('standard_sd sd-cpu disabled') ;;
       specedge)
         [[ "${SPECEDGE_MAX_CONTEXT:-2048}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_MAX_CONTEXT must be a positive integer'
@@ -791,6 +800,9 @@ print_run_plan() {
       ar) printf 'target_runtime=vllm target_mode=ar vllm_python=%q\n' "${VLLM_PYTHON:-$GPU_PY}" ;;
       no_prefetch) printf 'batch_planner=robin kv_restore_mode=demand_only\n' ;;
       no_robin) printf 'batch_planner=standard_sd_fifo kv_restore_mode=h1\n' ;;
+      fastsd_validate|specedge_validate)
+        printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=%s\n' "${FINAL_METHOD%_validate}"
+        printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;
       specedge)
         printf 'target_runtime=cloud_service batch_planner=standard_sd_fifo kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain specedge_max_context=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}"
         printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;

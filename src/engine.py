@@ -1538,6 +1538,7 @@ class Decoding(ABC):
 
         if sched_mode not in {"fastsd", "prefetch_driven", "standard_sd", "specedge", "pipeline", "vanilla"}:
             raise ValueError(f"unknown server scheduler: {sched_mode}")
+        validate_chain = getattr(self.args, "validate_chain", False)
         specedge_inbox = WorkerInbox() if sched_mode == "specedge" else None
         self.color_print(f"Loading target model: {self.args.target_model}", 3)
         target_model = self._load_target_model_for_service(
@@ -1896,7 +1897,9 @@ class Decoding(ABC):
 
             generator = sampling_generators.get(pid)
             if generator is None:
-                generator = make_generator(int(seed), sampling_device)
+                # Do not replay the draft RNG stream for acceptance and correction.
+                target_seed = int(seed) ^ 0x5A17C0DE if validate_chain or standard_sd else int(seed)
+                generator = make_generator(target_seed, sampling_device)
                 sampling_generators[pid] = generator
             return generator
 
@@ -2225,6 +2228,12 @@ class Decoding(ABC):
             dtype_bytes = torch.empty(0, dtype=target_model.dtype, device="cpu").element_size()
             return 2 * config.num_hidden_layers * heads * head_dim * dtype_bytes
 
+        validate_kv_budget = 0
+        if validate_chain and residency_manager.active:
+            validate_kv_budget = (paged_pool.capacity * paged_pool.block_bytes if paged
+                                  else residency_manager.budget_bytes)
+            validate_bytes_per_token = cache_bytes_per_token()
+
         def ensure_cache_management():
             """Seed live sessions and start transfer resources on the first plan."""
 
@@ -2470,7 +2479,9 @@ class Decoding(ABC):
                     pid = req["proc_id"]
                     record = residency_manager.get(pid)
                     cached = record.nbytes if record is not None else 0
-                    if req["task_type"] == "prefill" and not req.get("_prefill_continuation", False):
+                    if validate_chain:
+                        peak = req["validate_kv_bytes"]
+                    elif req["task_type"] == "prefill" and not req.get("_prefill_continuation", False):
                         peak = req["draft_output"].shape[1] * per_token
                     elif req.get("tail_only", False):
                         peak = cached + req["draft_output"].shape[1] * per_token
@@ -2686,6 +2697,30 @@ class Decoding(ABC):
                     transfers.end_execution(compute_stream=compute_stream)
                 residency.deactivate(proc_ids)
 
+        def prefill_validate_prompts(batch):
+            # One admission, one KV reservation and one reply per chain. Never
+            # schedule the prefix independently or consume its bridge twice.
+            chunk = self.args.token_budget
+            for req in batch:
+                if req["prompt"] is None:
+                    continue
+                pid = req["proc_id"]
+                committed_prefix_tokens[pid] = req["prompt"].copy()
+                prefix = torch.tensor(req["prompt"][:-1], dtype=torch.long, device=target_model.device)
+                for offset in range(0, prefix.numel(), chunk):
+                    part = prefix[offset:offset + chunk]
+                    end = offset + part.numel()
+                    current_batch[:] = [dict(req, task_type="prefill", prefix_len=end, gamma=0,
+                                            draft_output=prefix[:end].view(1, -1), _cached_context=offset,
+                                            tail_only=False, has_bridge_token=False)]
+                    timed_forward(varlen_generate, kv_cache_manager, target_model, [part.view(1, -1)],
+                                  [pid], tokenizer.pad_token_id, is_prefill=True, sample_next=False,
+                                  cache_only=True)
+                    scheduler_metrics["prefill_forwards"] += 1
+                    scheduler_metrics["query_tokens"] += part.numel()
+                req["_cached_context"] = req["prefix_len"] - 1
+            current_batch[:] = batch
+
         def _handle_request_batch_inner(batch, proc_ids):
             collected_responses = {}
             prefill_rows = [req["task_type"] == "prefill" for req in batch]
@@ -2698,9 +2733,15 @@ class Decoding(ABC):
                         kv_cache_manager.reset(pid)
                         transfers.release_cache(owner=pid)
 
+            if validate_chain:
+                prefill_validate_prompts(batch)
             residuals = []
             for req, prefill, reset in zip(batch, prefill_rows, fresh):
-                cached_len = 0 if reset else int(acquire_cache(req).get_seq_length())
+                if validate_chain and req["prompt"] is not None:
+                    # A single-token prompt has no KV until the bridge forward.
+                    cached_len = req["_cached_context"]
+                else:
+                    cached_len = 0 if reset else int(acquire_cache(req).get_seq_length())
                 tokens = req["draft_output"]
                 if prefill:
                     tokens = tokens[:, cached_len:req["prefix_len"]]
@@ -2725,6 +2766,10 @@ class Decoding(ABC):
                 gpu_end.synchronize()
                 verify_gpu_ms = gpu_start.elapsed_time(gpu_end)
             verify_elapsed = time.perf_counter() - verify_start
+            if validate_chain:
+                scheduler_metrics["verify_forwards"] += 1
+                scheduler_metrics["verify_rows"] += len(batch)
+                scheduler_metrics["query_tokens"] += sum(row.numel() for row in residuals)
 
             # ---------- 逐样本接受 / 采样 ---------------------------------
             for req, residual in zip(batch, residuals):
@@ -2737,7 +2782,6 @@ class Decoding(ABC):
                     collected_responses[pid] = {"status": "prefill_ok" if req.get("_prefill_final", True) else "prefill_partial"}
                     continue
 
-                probs = kv_cache_manager._prob_history[pid]
                 tail_only = req.get("tail_only", False) or req.get("_chunked_internal", False)
                 x = residual if tail_only else req["draft_output"].to(target_model.device)
                 has_bridge_token = req.get("has_bridge_token", False)
@@ -2759,14 +2803,10 @@ class Decoding(ABC):
                     draft_tokens = x[:, tail_offset:tail_offset + req_gamma]
                 else:
                     draft_tokens = x[:, prefix_len:prefix_len + req_gamma]
-                target_rows = torch.cat(
-                    [
-                        kv_cache_manager.probability_rows(pid, verify_logit_position(prefix_len, i), verify_logit_position(prefix_len, i) + 1)[:, 0, :self.vocab_size]
-                        for i in range(req_gamma)
-                    ]
-                    + [probs[:, -1, :self.vocab_size]],
-                    dim=0,
-                ).float()
+                row_start = verify_logit_position(prefix_len, 0)
+                target_rows = kv_cache_manager.probability_rows(
+                    pid, row_start, row_start + req_gamma + 1
+                )[0, :, :self.vocab_size].float()
 
                 debug_enabled = getattr(self.args, "debug_verify_tokens", False)
                 debug_max_steps = max(0, int(getattr(self.args, "debug_max_print_steps", 8)))
@@ -2784,11 +2824,12 @@ class Decoding(ABC):
                         3,
                     )
                 if verify_method == "rejection":
-                    sparse_ids, sparse_probs = decode_sparse_block(
-                        req.get("draft_prob_block"),
-                        device=target_model.device,
-                        vocab_size=self.vocab_size,
-                    )
+                    if validate_chain:
+                        sparse_ids, sparse_probs = req["_draft_distribution"]
+                    else:
+                        sparse_ids, sparse_probs = decode_sparse_block(
+                            req.get("draft_prob_block"), device=target_model.device, vocab_size=self.vocab_size,
+                        )
                     accepted_cnt, new_token = rejection_sample(
                         draft_tokens,
                         target_rows,
@@ -2980,6 +3021,8 @@ class Decoding(ABC):
             req = dict(item.request)
             if prefetch_driven or inline_budget_prefetch:
                 req["_planned_h1"] = True
+            if req.get("validate_chain"):
+                return req  # atomic bridge + gamma, including the original sparse q rows
             source = req["draft_output"]
             req["_forward_tokens"] = sl.forward_token_count
             req["_cost_features"] = cost_features(item, sl)
@@ -3129,7 +3172,7 @@ class Decoding(ABC):
                 return h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
 
         def device_ready(item):
-            if item.task_type == "prefill" and item.cursor == 0:
+            if (item.task_type == "prefill" and item.cursor == 0) or item.request.get("prompt") is not None:
                 return True
             with cache_lock:
                 state = residency_manager.state_of(item.proc_id)
@@ -3178,7 +3221,7 @@ class Decoding(ABC):
             queues = projected_queues if projected_queues is not None else task_queues.snapshot()
             thresholds = dict(length_classifier.thresholds)
             frozen_category = lambda item: _length_category(
-                item.remaining_tokens, *thresholds[item.task_type])
+                item.scheduling_tokens, *thresholds[item.task_type])
             items = {item.work_id: item for cats in queues.values() for rows in cats.values() for item in rows}
             cold_ready = {}
             if device_ready_only:
@@ -3203,7 +3246,9 @@ class Decoding(ABC):
                 max_wait_s=float(getattr(self.args, "scheduler_max_wait_s", 1.0)))
             if device_ready_only:
                 kwargs["backfill"] = True
-            if getattr(self.args, "target_attention_backend", "sdpa_per_sequence").endswith("_paged"):
+            if getattr(self.args, "validate_chain", False):
+                kwargs["validate_kv_budget"] = validate_kv_budget
+            elif getattr(self.args, "target_attention_backend", "sdpa_per_sequence").endswith("_paged"):
                 kwargs["admit_kv"] = paged_admission()
             if lookahead or projected_plan is not None:
                 plan = predict_next_plan(
@@ -3301,7 +3346,7 @@ class Decoding(ABC):
                     for sl in slices:
                         pid = sl.proc_id
                         record = residency_manager.get(pid)
-                        fresh = sl.task_type == "prefill" and sl.offset == 0
+                        fresh = (sl.task_type == "prefill" and sl.offset == 0) or (validate_chain and record is None)
                         if paged:
                             if fresh or pid in current_pids:
                                 growth += paged_pool.rounded_bytes(sl.forward_token_count)
@@ -4067,6 +4112,30 @@ class Decoding(ABC):
                 req["draft_output"] = draft_output
             return req
 
+        def check_validate_session(req):
+            pid, prompt = req["proc_id"], req["prompt"]
+            if req["gamma"] + 1 > self.args.token_budget:
+                raise ValueError("Validate bridge + gamma exceeds the forward token budget")
+            bridge = int(req["draft_output"][0, 0])
+            with cache_lock:
+                cache = kv_cache_manager._past_key_values.get(pid)
+                if prompt is not None:
+                    if cache is not None:
+                        raise ValueError("Validate prompt is only allowed on the first round")
+                    if min(prompt) < 0 or max(prompt) >= self.vocab_size:
+                        raise ValueError("Validate prompt token outside target vocabulary")
+                elif cache is None or cache.get_seq_length() != req["prefix_len"] - 1:
+                    raise ValueError("Validate continuation requires KV of length prefix_len - 1")
+                elif committed_prefix_tokens[pid][-1] != bridge:
+                    raise ValueError("Validate bridge must equal the preceding final_token")
+            peak = 0
+            if validate_kv_budget:
+                tokens = req["prefix_len"] + req["gamma"]
+                peak = paged_pool.rounded_bytes(tokens) if paged else tokens * validate_bytes_per_token
+                if peak > validate_kv_budget:
+                    raise ValueError("Validate chain exceeds the target KV budget")
+            req["validate_kv_bytes"] = peak
+
         def canonicalize_ingress(req: dict):
             """Validate one queue message without allowing worker termination."""
             try:
@@ -4075,6 +4144,12 @@ class Decoding(ABC):
                     req,
                     max_tokens=int(getattr(self.args, "max_tokens", 400) or 400),
                 )
+                if bool(req.get("validate_chain")) != validate_chain:
+                    raise ValueError("request does not match the target verification protocol")
+                if validate_chain:
+                    check_validate_session(req)
+                elif req["task_type"] == "verify" and req["proc_id"] not in kv_cache_manager._past_key_values:
+                    raise ValueError("session has no target cache; prefill required")
                 if req.get("task_type") == "verify" and req.get("verify_method") == "rejection":
                     sparse_ids, sparse_probs = decode_sparse_block(
                         req.get("draft_prob_block"),
@@ -4093,6 +4168,8 @@ class Decoding(ABC):
                     else:
                         draft_tokens = draft_output[:, req["prefix_len"]:req["prefix_len"] + gamma]
                     validate_candidate_support(draft_tokens, sparse_ids, sparse_probs)
+                    if validate_chain:
+                        req["_draft_distribution"] = sparse_ids, sparse_probs
                 return req
             except (TypeError, ValueError, KeyError) as exc:
                 response_key = req.get("response_key", req.get("proc_id")) if isinstance(req, dict) else None
@@ -4140,9 +4217,6 @@ class Decoding(ABC):
                 return
             req = canonicalize_ingress(req)
             if req is None:
-                return
-            if req["task_type"] == "verify" and req["proc_id"] not in kv_cache_manager._past_key_values:
-                response_queues[req.get("response_key", req["proc_id"])].put({"error": "session has no target cache; prefill required"})
                 return
             work_id = str(req.get("work_id", f"{req['proc_id']}:{time.monotonic_ns()}"))
             req["work_id"] = work_id
@@ -4277,6 +4351,15 @@ class Decoding(ABC):
             )
             scheduler_metrics["campaign_start_monotonic_s"] = time.monotonic()
             scheduler_metrics["kv_eos_releases"] = 0
+            if validate_chain:
+                validate_config = dict(method=f"{sched_mode}_validate", verify_method="rejection",
+                    scheduler="dynamic_fifo" if specedge_inbox is not None else "wrr",
+                    prefill_protocol="validate_chain", phase_order="serial_cache_only_then_batched_verify",
+                    admission_limit="batch_tokens_kv", effective_token_budget=self.args.token_budget,
+                    batch_size=self.args.batch_size, enable_latency_priority=self.args.enable_latency_priority,
+                    gamma_adaptation=False, draft_structure="single_chain")
+                scheduler_metrics.update(validate_config, prefill_forwards=0,
+                                         verify_forwards=0, verify_rows=0, query_tokens=0)
             if residency_manager.active and not prefetch_driven:
                 scheduler_metrics["kv_offload_policy"] = "budget"
             if inline_budget_prefetch:
@@ -4310,14 +4393,18 @@ class Decoding(ABC):
             if ready_callback is not None:
                 ready_callback()
             if specedge_inbox is not None:
-                effective = dict(method="specedge_sched", scheduler="dynamic_fifo", batch_wait_ms=0,
+                effective = dict(scheduler="dynamic_fifo", batch_wait_ms=0,
                     implementation="fastsd_shared_backend", baseline_scope="server_scheduler_only",
-                    admission_limit="batch_size_only", effective_token_budget=None,
-                    prefill_protocol="fastsd_separate_rpc", phase_order="serial_prefill_then_batched_verify",
                     draft_structure="single_chain", gamma_adaptation=False, gamma=self.args.gamma,
                     batch_size=self.args.batch_size, kv_prefetch_requested=prefetch_requested,
                     predictive_kv_prefetch=False, device=str(target_model.device), dtype=str(target_model.dtype),
                     memory_adaptation="lru_demand" if residency_manager.enabled else "resident")
+                if validate_chain:
+                    effective.update(validate_config)
+                else:
+                    effective.update(method="specedge_sched", admission_limit="batch_size_only",
+                        effective_token_budget=None, prefill_protocol="fastsd_separate_rpc",
+                        phase_order="serial_prefill_then_batched_verify")
                 self.color_print(json.dumps(effective), 3)
                 scheduler_metrics.update(effective)
                 scheduler_metrics.update(prefetch_lookahead_rounds=0, prefetch_horizon_limit=0,
@@ -4328,12 +4415,10 @@ class Decoding(ABC):
                     response_queues[req.get("response_key", req["proc_id"])].put({"error": error})
 
                 def admit(req):
+                    if validate_chain:
+                        req["_admission_start"] = time.monotonic()
                     lifecycle.touch(req["proc_id"])
-                    req = canonicalize_ingress(req)
-                    if req and req["task_type"] == "verify" and req["proc_id"] not in kv_cache_manager._past_key_values:
-                        reply_error(req, "session has no target cache; prefill required")
-                        return None
-                    return req
+                    return canonicalize_ingress(req)
 
                 def control(msg):
                     if msg["control_type"] in {"session_release", "prefill_cancel"}:
@@ -4358,6 +4443,14 @@ class Decoding(ABC):
                 def sealed(batch_id, requests, reason, at):
                     scheduler_metrics["admission_batches"] += 1
                     scheduler_metrics["admitted_requests"] += len(requests)
+                    if validate_chain:
+                        used = sum(r["validate_tokens"] for r in requests)
+                        scheduler_metrics["used_tokens"] += used
+                        scheduler_metrics["plans"] += 1
+                        DIAG.emit("plan_built", plan_id=batch_id, plan_kind="admission", seal_reason=reason,
+                                  duration_ms=(at - requests[0]["_admission_start"]) * 1000,
+                                  selected=[r["worker_enqueue_seq"] for r in requests], used_tokens=used,
+                                  token_budget=self.args.token_budget, selected_count=len(requests))
                     if DIAG.enabled:
                         DIAG.emit("specedge_seal", batch_id=batch_id, reason=reason, at=at,
                             requests=[{**diag_req(r), "response_key": r.get("response_key"),
@@ -4369,10 +4462,11 @@ class Decoding(ABC):
                     kind = phase[0]["task_type"]
                     tokens = sum(r["draft_output"].shape[1] - (0 if r.get("tail_only") else r["_cached_context"])
                                  for r in phase)
-                    scheduler_metrics[kind + "_forwards"] += 1
-                    scheduler_metrics["query_tokens"] += tokens
-                    if kind == "verify":
-                        scheduler_metrics["verify_rows"] += len(phase)
+                    if not validate_chain:
+                        scheduler_metrics[kind + "_forwards"] += 1
+                        scheduler_metrics["query_tokens"] += tokens
+                        if kind == "verify":
+                            scheduler_metrics["verify_rows"] += len(phase)
                     if DIAG.enabled:
                         DIAG.emit("specedge_phase", batch_id=batch_id, phase=kind, query_tokens=tokens,
                             enqueue_seq=[r["worker_enqueue_seq"] for r in phase], started=started, ended=ended)
@@ -4383,7 +4477,8 @@ class Decoding(ABC):
                 run_dynamic_fifo(specedge_inbox, self.args.batch_size, admit=admit, execute=execute,
                     reserve=residency.reserve, release=residency.release, reject=reply_error,
                     control=control, maintenance=maintain_scheduler, sealed=sealed, phase_done=phase_done,
-                    stop_requested=snapshot_stop_requested)
+                    stop_requested=snapshot_stop_requested, validate_kv_budget=validate_kv_budget,
+                    validate_token_budget=self.args.token_budget if validate_chain else None)
                 return
             if sched_mode in {"pipeline", "vanilla"}:
                 while True:

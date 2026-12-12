@@ -999,6 +999,8 @@ class EdgeClient:
         verify_method: str = "rejection",
         sampling_seed: int | None = None,
         draft_prob_block: str | None = None,
+        validate_chain: bool = False,
+        prompt: List[int] | None = None,
     ) -> tuple[Dict[str, Any], float]:
         if self._ensure_clock():
             edge_send_time_ns = None
@@ -1029,11 +1031,14 @@ class EdgeClient:
             "sampling_seed": int(sampling_seed or 0),
             "draft_prob_block": draft_prob_block,
         }
+        route = "/validate" if validate_chain else "/verify"
+        if prompt is not None:
+            payload["prompt"] = prompt
         transport_start = time.monotonic()
-        resp = self._post("/verify", payload)
+        resp = self._post(route, payload)
         edge_receive_time_ns = time.time_ns()
         measured_http_total = time.monotonic() - transport_start
-        self._attach_pull(resp, edge_receive_time_ns, route="/verify", task_id=task_id,
+        self._attach_pull(resp, edge_receive_time_ns, route=route, task_id=task_id,
                           edge_send_time_ns=edge_send_time_ns)
         return resp, measured_http_total
 
@@ -1207,6 +1212,7 @@ class EdgeRunner(Decoding):
         count = int(getattr(self.args, "warmup_requests", 0))
         if count <= 0 or not samples:
             return
+        validate_chain = getattr(self.args, "validate_chain", False)
         warmup_sample = samples[0]
         input_text, task_id = self._sample_prompt(warmup_sample, proc_id, 0)
         input_ids = self._encode_input_ids(tokenizer, input_text, sample=warmup_sample).to(draft_model.device)
@@ -1216,16 +1222,17 @@ class EdgeRunner(Decoding):
             response = {}
             try:
                 prefix = input_ids.clone()
-                response = client.prefill(
-                    session_id=session_id,
-                    task_id=f"warmup-{proc_id}-{warmup_idx}-{task_id}",
-                    draft_output=prefix[0].tolist(),
-                    prefix_len=prefix.shape[1],
-                    lag=0.0,
-                    current_time=time.time(),
-                )
-                if response.get("status") != "prefill_ok":
-                    raise RuntimeError(f"warmup prefill failed: {response}")
+                if not validate_chain:
+                    response = client.prefill(
+                        session_id=session_id,
+                        task_id=f"warmup-{proc_id}-{warmup_idx}-{task_id}",
+                        draft_output=prefix[0].tolist(),
+                        prefix_len=prefix.shape[1],
+                        lag=0.0,
+                        current_time=time.time(),
+                    )
+                    if response.get("status") != "prefill_ok":
+                        raise RuntimeError(f"warmup prefill failed: {response}")
                 verify_method = str(getattr(self.args, "verify_method", "rejection")).lower()
                 draft_top_k = int(getattr(self.args, "draft_top_k", 64))
                 cache = KVCacheModel(
@@ -1251,13 +1258,15 @@ class EdgeRunner(Decoding):
                 response, _ = client.verify(
                     session_id=session_id,
                     task_id=f"warmup-{proc_id}-{warmup_idx}-{task_id}",
-                    draft_output=draft[0].tolist(),
+                    draft_output=draft[0, -2:].tolist() if validate_chain else draft[0].tolist(),
                     prefix_len=prefix.shape[1],
                     lag=0.0,
                     current_time=time.time(),
                     gamma=1,
-                    tail_only=False,
-                    has_bridge_token=False,
+                    validate_chain=validate_chain,
+                    prompt=prefix[0].tolist() if validate_chain else None,
+                    tail_only=validate_chain,
+                    has_bridge_token=validate_chain,
                     verify_method=verify_method,
                     sampling_seed=int(self.args.seed) + proc_id * count + warmup_idx,
                     draft_prob_block=draft_prob_block,
@@ -1466,8 +1475,11 @@ class EdgeRunner(Decoding):
             actual_arrival_span_s = max(actual_arrivals) - min(actual_arrivals)
         if len(scheduled_arrivals) > 1:
             scheduled_arrival_span_s = max(scheduled_arrivals) - min(scheduled_arrivals)
+        validate_chain = getattr(self.args, "validate_chain", False)
+        decode_origin = "first_draft_start" if validate_chain else "prefill_complete"
         summary = {
             "profile": self.args.profile,
+            "validate_chain": validate_chain,
             "server_sched_mode": self.args.server_sched_mode,
             "enable_pipeline": bool(getattr(self.args, "enable_pipeline", True)),
             "enable_proactive_draft": bool(getattr(self.args, "enable_proactive_draft", True)),
@@ -1487,8 +1499,8 @@ class EdgeRunner(Decoding):
             "ttft_definition": "CPU_worker_request_processing_start_before_session_and_input_preparation_to_first_visible_output_token",
             "task_e2e_definition": "same_request_processing_start_as_TTFT_to_request_completion",
             "request_e2e_definition": "same_request_processing_start_as_TTFT_to_request_completion",
-            "decode_e2e_definition": "prefill_complete_to_request_completion",
-            "decode_ttft_definition": "prefill_complete_to_first_output_token_visible",
+            "decode_e2e_definition": f"{decode_origin}_to_request_completion",
+            "decode_ttft_definition": f"{decode_origin}_to_first_output_token_visible",
             "tpot_definition": "(request_completion-first_token_time)/(output_tokens-1)",
             "scheduled_arrival_span_s": float(scheduled_arrival_span_s),
             "realized_scheduled_arrival_rate_rps": (
@@ -2071,6 +2083,7 @@ class EdgeRunner(Decoding):
         final_run = online_work is None and final_metrics.enabled()
         specedge_context = getattr(self.args, "specedge_max_context", None)
         specedge = specedge_context is not None
+        validate_chain = getattr(self.args, "validate_chain", False)
         worker_gamma = int(self.args.gamma)
         if online_work is None:
             worker_gamma = worker_gammas(worker_gamma, self.args.num_drafts)[proc_id]
@@ -2119,6 +2132,9 @@ class EdgeRunner(Decoding):
         health = client.health()
         if health.get("status") not in {"ok", "healthy"}:
             raise RuntimeError(f"Cloud service health check failed: {health}")
+        if validate_chain and (not health.get("validate_chain") or
+                               health.get("server_sched_mode") != self.args.server_sched_mode):
+            raise RuntimeError("Validate requires matching Edge and Target protocols and schedulers")
         timing_protocol = bool(
             getattr(self.args, "enable_latency_priority", False)
             and self.args.server_sched_mode == "fastsd"
@@ -2248,7 +2264,13 @@ class EdgeRunner(Decoding):
                 pipeline_enabled = bool(getattr(self.args, "enable_pipeline", True))
                 proactive_enabled = bool(getattr(self.args, "enable_proactive_draft", True))
                 ahead_cap = worker_gamma + 1 if specedge else int(getattr(self.args, "ahead_max_tokens", 4))
-                overlap_prefill_first_draft = bool(timing_protocol or getattr(self.args, "overlap_prefill_first_draft", False))
+                if validate_chain and proactive_enabled:
+                    # The speculative bonus guess is never a proposal. Give it
+                    # a separate stream; only the following gamma rows can be reused.
+                    probe_generator = make_generator(sampling_seed ^ 0x37A9B1D2, sampling_device)
+                    ahead_cap = min(ahead_cap, worker_gamma + 1)
+                overlap_prefill_first_draft = not validate_chain and (
+                    timing_protocol or getattr(self.args, "overlap_prefill_first_draft", False))
                 final_token = None
                 reused_pending_tokens: List[int] = []
                 reused_pending_prob_rows: List[torch.Tensor] = []
@@ -2282,7 +2304,11 @@ class EdgeRunner(Decoding):
                 decode_start = None
                 first_round_draft_started_at = None
                 first_round_timings = {}
-                if prefix.shape[1] < max_len:
+                if validate_chain:
+                    # The first proposal and prompt travel together; the regular
+                    # fresh-draft path below generates both tokens and q rows.
+                    decode_start = time.monotonic()
+                elif prefix.shape[1] < max_len:
                     if timing_protocol:
                         first_round_x, prefill_resp, first_round_timings = _run_first_draft_with_prefill(
                             verify_executor, prefill_call,
@@ -2334,17 +2360,20 @@ class EdgeRunner(Decoding):
                     prefill_completed_at = time.monotonic()
                     prefill_ms = max(0.0, (prefill_completed_at - prefill_start) * 1000.0)
                     decode_start = prefill_completed_at
-                if token_recorder is not None:
-                    token_recorder.rpc("prefill", prefill_resp.get("_response_received_monotonic", decode_start),
-                                       prefill_resp)
                 last_transport_rtt = 0.0
-                last_pull_s = float(prefill_resp.get("pull_s", 0.0))
-                first_prefill_pull_s = last_pull_s
-                first_prefill_push_s = float(
-                    first_round_timings.get("push_s", prefill_resp.get("push_s", 0.0))
-                    if isinstance(first_round_timings, dict)
-                    else prefill_resp.get("push_s", 0.0)
-                )
+                if validate_chain:
+                    last_pull_s = first_prefill_pull_s = first_prefill_push_s = 0.0
+                else:
+                    if token_recorder is not None:
+                        token_recorder.rpc("prefill", prefill_resp.get("_response_received_monotonic", decode_start),
+                                           prefill_resp)
+                    last_pull_s = float(prefill_resp.get("pull_s", 0.0))
+                    first_prefill_pull_s = last_pull_s
+                    first_prefill_push_s = float(
+                        first_round_timings.get("push_s", prefill_resp.get("push_s", 0.0))
+                        if isinstance(first_round_timings, dict)
+                        else prefill_resp.get("push_s", 0.0)
+                    )
                 ahead_control = ahead_controller
                 ahead_generated_tokens = ahead_reused_tokens = 0
                 ahead_forward_s = response_consumption_delay_s = 0.0
@@ -2364,10 +2393,14 @@ class EdgeRunner(Decoding):
                 target_components = {key: 0.0 for key in (
                     "forward_gpu_ms", "batch_start_delay_ms")}
                 io_stall = IOStall()
-                io_stall.add(prefill_resp, allow_unmarked=True)
-                queue_wait_ms = prefill_queue_wait_ms = prefill_resp.get("target_queue_wait_ms")
-                target_arrival_ns = prefill_resp.get("cloud_arrival_time_ns")
-                target_completion_ns = prefill_resp.get("cloud_send_time_ns")
+                if validate_chain:
+                    queue_wait_ms = 0.0
+                    prefill_queue_wait_ms = target_arrival_ns = target_completion_ns = None
+                else:
+                    io_stall.add(prefill_resp, allow_unmarked=True)
+                    queue_wait_ms = prefill_queue_wait_ms = prefill_resp.get("target_queue_wait_ms")
+                    target_arrival_ns = prefill_resp.get("cloud_arrival_time_ns")
+                    target_completion_ns = prefill_resp.get("cloud_send_time_ns")
                 sum_transport_rtt_ms = 0.0
                 sum_push_ms = 0.0
                 sum_pull_ms = 0.0
@@ -2383,7 +2416,7 @@ class EdgeRunner(Decoding):
                     approx_model_cache.retain_probabilities(prefix_len - 1)
                     round_start = time.monotonic()
                     req_gamma = min(current_gamma, max_len - prefix_len)
-                    if specedge:
+                    if specedge or validate_chain:
                         effective_depths[req_gamma] = effective_depths.get(req_gamma, 0) + 1
                     local_decode_per_token_s = None
                     fresh_decode_tokens = 0
@@ -2462,6 +2495,9 @@ class EdgeRunner(Decoding):
                         cached = approx_model_cache._past_key_values
                         if cached is None or cached.get_seq_length() == 0:
                             x, timing = _timed_local_draft_generate(approx_model_cache, prefix, req_gamma)
+                            if validate_chain:
+                                first_round_timings = timing
+                                first_round_draft_ms = (time.monotonic() - draft_started) * 1000.0
                             fresh_decode_tokens = max(0, req_gamma - 1)
                             local_decode_per_token_s = timing["local_decode_per_token_s"] if fresh_decode_tokens else None
                             draft_rows = (approx_model_cache.probability_rows(
@@ -2496,8 +2532,10 @@ class EdgeRunner(Decoding):
                         )
                         draft_prob_block = encode_sparse_block(sparse_ids, sparse_probs)
 
-                    has_bridge_token = pipeline_enabled and (final_token is not None)
-                    if pipeline_enabled:
+                    has_bridge_token = validate_chain or (pipeline_enabled and final_token is not None)
+                    if validate_chain:
+                        payload_tokens = x[0, prefix_len - 1:prefix_len + req_gamma].tolist()
+                    elif pipeline_enabled:
                         pending_tokens = x[0, prefix_len:prefix_len + req_gamma].tolist()
                         if has_bridge_token:
                             # 发送：上一轮 final_token + 本轮 gamma 个 draft token
@@ -2535,6 +2573,8 @@ class EdgeRunner(Decoding):
                         transport_rtt=last_transport_rtt,
                         tail_only=pipeline_enabled,
                         has_bridge_token=has_bridge_token,
+                        validate_chain=validate_chain,
+                        prompt=input_ids[0].tolist() if validate_chain and rounds == 0 else None,
                         local_decode_per_token_s=local_decode_per_token_s,
                         fresh_decode_tokens=fresh_decode_tokens,
                         draft_timing_valid=fresh_decode_tokens > 0 and bool(local_decode_per_token_s),
@@ -2558,6 +2598,7 @@ class EdgeRunner(Decoding):
                     overlap_tokens: List[int] = []
                     overlap_prob_rows: List[torch.Tensor] = []
                     overlap_prefix = x
+                    ahead_rng_state = None
                     max_overlap_tokens = max(0, min(ahead_cap, max_len - x.shape[1]))
                     ahead_started = time.monotonic()
                     wait_start = time.monotonic()
@@ -2590,8 +2631,11 @@ class EdgeRunner(Decoding):
                             step_started = time.monotonic()
                             DIAG.emit("ahead_step_start", task_id=task_id, prefix_len=prefix_len, step=len(overlap_tokens), round=rounds, controller_state="specedge" if specedge else ahead_control.state)
                             if verify_method == "rejection":
+                                if validate_chain and len(overlap_tokens) == 1:
+                                    ahead_rng_state = draft_generator.get_state()
                                 overlap_prefix, overlap_rows = approx_model_cache.generate_with_probs(
-                                    overlap_prefix, 1
+                                    overlap_prefix, 1,
+                                    generator=probe_generator if validate_chain and not overlap_tokens else None,
                                 )
                                 overlap_prob_rows.append(overlap_rows[0].detach().float())
                             else:
@@ -2660,6 +2704,8 @@ class EdgeRunner(Decoding):
                     verify_queue_wait_ms = verify_resp.get("target_queue_wait_ms")
                     if queue_wait_ms is not None:
                         queue_wait_ms = None if verify_queue_wait_ms is None else queue_wait_ms + verify_queue_wait_ms
+                    if validate_chain and rounds == 0:
+                        target_arrival_ns = verify_resp["cloud_arrival_time_ns"]
                     target_completion_ns = verify_resp.get("cloud_send_time_ns")
                     sum_transport_rtt_ms += last_transport_rtt * 1000.0
                     sum_push_ms += push_s * 1000.0
@@ -2758,6 +2804,9 @@ class EdgeRunner(Decoding):
                                 3,
                             )
 
+                    # Discarded work must not change future q draws based on RPC latency.
+                    if ahead_rng_state is not None and not reused_pending_tokens:
+                        draft_generator.set_state(ahead_rng_state)
                     if reused_pending_tokens and not hit_eos and prefix.shape[1] < max_len:
                         if specedge:
                             # The calibrated depth budgets fresh draft forwards. Aligned
@@ -2774,7 +2823,8 @@ class EdgeRunner(Decoding):
                         reused_pending_prob_rows = []
 
                     if token_recorder is not None:
-                        token_recorder.rpc("verify", verify_resp.get("_response_received_monotonic", response_consumed_at),
+                        token_recorder.rpc("validate" if validate_chain else "verify",
+                                           verify_resp.get("_response_received_monotonic", response_consumed_at),
                                            verify_resp, round=rounds,
                                            ahead_generated_tokens=ahead_generated_tokens,
                                            ahead_reused_tokens=ahead_reused_tokens,
@@ -3035,8 +3085,13 @@ class EdgeRunner(Decoding):
                         "TCP/IP, and SSH encapsulation"
                     ),
                 }
-                if specedge:
+                if validate_chain:
+                    per_task.update(method=f"{self.args.server_sched_mode}_validate", draft_structure="single_chain",
+                                    prefill_protocol="validate_chain", verify_gamma_histogram=effective_depths)
+                elif specedge:
                     per_task.update(method="specedge", draft_structure="single_chain")
+                elif self.args.server_sched_mode == "standard_sd":
+                    per_task["method"] = "standard_sd"
                 elif self.args.server_sched_mode == "specedge":
                     per_task.update(
                         method="specedge_sched",

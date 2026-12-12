@@ -115,6 +115,7 @@ class KVCacheModel():
         gamma: int,
         return_prob_rows: bool = False,
         sample_next: bool = True,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """ forward the model gamma times
 
@@ -133,7 +134,7 @@ class KVCacheModel():
             if return_prob_rows:
                 sampled_rows.append(q.detach().float())
             if sample_next:
-                next_tok = sample_with_generator(q, generator=self._generator)
+                next_tok = sample_with_generator(q, generator=self._generator if generator is None else generator)
             else:
                 # Target verification only needs the forward probabilities;
                 # its correction token is sampled by the shared rejection
@@ -163,11 +164,11 @@ class KVCacheModel():
 
     @torch.no_grad()
     def generate_with_probs(
-        self, input: torch.Tensor, gamma: int
+        self, input: torch.Tensor, gamma: int, *, generator: torch.Generator | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate draft tokens and return the exact q row used for each one."""
 
-        output, rows = self._generate_with_kvcache(input, gamma, return_prob_rows=True)
+        output, rows = self._generate_with_kvcache(input, gamma, return_prob_rows=True, generator=generator)
         return output, rows
     
     @torch.no_grad()

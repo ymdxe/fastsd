@@ -10,7 +10,7 @@
 # HTTP directly it falls back to an SSH tunnel for its own connection only.
 set -euo pipefail
 
-CASE="${1:?usage: client.sh <ar|sd-cpu|fastsd|mindie>}"
+CASE="${1:?usage: client.sh <ar|sd-cpu|fastsd|fastsd_validate|specedge_validate|mindie>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=params.env
 source "$HERE/params.env"
@@ -126,6 +126,14 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
+elif [[ "$CASE" == fastsd_validate || "$CASE" == specedge_validate ]]; then
+  EXTRA=(--profile custom --server_sched_mode "${CASE%_validate}" --validate_chain
+         --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft --no-pipeline_gamma_adapt)
+  if [[ "$CASE" == fastsd_validate ]]; then
+    EXTRA+=(--enable_latency_priority --kv_prefetch)
+  else
+    EXTRA+=(--no-enable_latency_priority --no-kv_prefetch)
+  fi
 elif [[ "$CASE" == specedge || "$CASE" == specedge-single-chain ]]; then
   EXTRA=(--profile custom --server_sched_mode standard_sd
          --specedge_max_context "${SPECEDGE_MAX_CONTEXT:-2048}"
@@ -149,7 +157,7 @@ elif [[ "$CASE" == fastsd* ]]; then
     EXTRA+=(--enable_latency_priority)
   fi
 else
-  EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
+  EXTRA=(--profile vanilla --server_sched_mode standard_sd --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
 fi
@@ -170,7 +178,7 @@ ARGS=(
   --target_model "$TARGET_MODEL"
   --draft_dtype "${DRAFT_DTYPE:-bfloat16}" --num_drafts "$INSTANCES"
   --max_tokens "$MAX_TOKENS" --gamma "$GAMMA" --seed "$SEED"
-  --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
+  --verify_method "${VERIFY_METHOD:-rejection}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   --edge_threads "$EDGE_THREADS"
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET" --kv_batch_mode varlen
   "${DEVICE_ARGS[@]}"

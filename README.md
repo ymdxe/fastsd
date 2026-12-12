@@ -51,6 +51,30 @@ worker 创建 `CloudTargetWorker`，加载 tokenizer，再进入 `Decoding.run_t
 
 每条请求包含 prompt 和任务标识。边缘进程按照数据分片和到达时间依次处理请求，向 `/session/init` 获取独立的 `session_id`，将 prompt 编码为 token，并为当前请求建立 Draft KV Cache 与随机数生成器。
 
+### FastSD-Validate 与 SpecEdge-Validate（显式选择）
+
+这两组使用同一个 `/validate` 入口和 Target 执行器，固定各 worker 的 γ，开启单链主动草拟。都使用 rejection sampling，不是 Target Match。下面的 `/prefill`、`/verify` 分离流程只适用于未启用 `--validate_chain` 的方法。
+
+| `--method` | Target 组批 | 正 KV 预算下的策略 | RPC |
+| --- | --- | --- | --- |
+| `fastsd_validate` | FastSD WRR + 延迟优先级 | H1 预取、按成本淘汰 | `/validate` |
+| `specedge_validate` | 动态 FIFO | 按需恢复、LRU | `/validate` |
+| `standard_sd` | Standard SD FIFO | 按需恢复、LRU | `/prefill` + `/verify`，不主动草拟 |
+
+首轮发送完整 `prompt` 和 `[prompt[-1], *draft_ids]`。Target 按选中顺序逐会话对 `prompt[:-1]` 仅建 KV，不跑 LM head；单 token 提示跳过该步骤。然后对全批的桥接 token 和草稿执行一次 Verify。续轮只发 `[上轮 final_token, *draft_ids]` 和本轮概率等字段，不再传 prompt。每轮携带 γ 行真实稀疏 `q`，不含桥接行；返回 `accepted`（已接受前缀的绝对长度）与 `final_token`。KV 回滚到 `accepted`，下轮再消费 `final_token`。
+
+两组共享 batch、token 和 KV 上限。首轮计费 `prompt_len + γ`，续轮 `1 + γ`。超长提示独占一批，只有建 KV 阶段可以分块；每条链的桥接 token 和 γ 个候选必须一次放入预算。KV 预算为 0 时全部常驻，不测预取收益。`prefill_ms` 指独立 Prefill RPC 用时，在 Validate 下为 0；首轮云端建 KV 耗时包含在首个 Validate RPC 中。
+
+示例：在仓库根目录预览四节点实验，不启动推理。旧的默认实验列表和历史工作台快照不自动切换到 Validate。
+
+```bash
+bash scripts/zjh_ab/runall_final_experiments.sh four_methods --plan \
+  --workload M4 --output /tmp/fastsd-validate-preview \
+  --method fastsd_validate --method specedge_validate --method standard_sd --method ar
+```
+
+也可按[双端启动示例](docs/SPECEDGE_SCHEDULER_BASELINE.md)用 `scripts/run_specedge_scheduler.py`，两端传入同一 `--method`、`--gamma`、`--draft-top-k` 和模型配置。`--print-only` 仅打印命令。核对两端的 `method`、`prefill_protocol=validate_chain` 和 `verify_method=rejection`，不要把旧的 `specedge`、`specedge_sched` 或 `fastsd_full` 当作新结果。AR 不进行投机验证。
+
 ### 3.2 首轮草拟与云端 Prefill
 
 FastSD 启用延迟优先级协议时，首轮顺序为：
@@ -99,7 +123,7 @@ Draft KV Cache 回滚到被接受的位置。后续前向计算会补入尚未�
 
 ## 4. 云端调度与批处理
 
-FastSD 调度由 `src/fastsd_scheduler.py` 制定计划，`src/engine.py` 执行模型计算。
+FastSD 调度由 `src/fastsd_scheduler.py` 制定计划，`src/engine.py` 执行模型计算。下文的切分和混合前向描述的是分离 RPC 模式；Validate 将整条链作为一个调度项。
 
 1. **任务分类。** Prefill 和 Verify 分别进入 short、mid、long 长度类别。阈值根据近期前缀长度的滑动窗口调整。
 2. **计算优先级。** 综合本地草拟耗时、上传与下载耗时、历史接受率和等待时间选择请求；尚未满足执行条件的 Prefill 不会被选入计划。

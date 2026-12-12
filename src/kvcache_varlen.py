@@ -118,6 +118,7 @@ def _varlen_generate(
     input_lens=None,  # signature parity; unused (no padding in this path)
     sample_next: bool = True,
     return_results: bool = True,
+    cache_only: bool = False,
 ):
     """Padding-free forward for one mixed batch.
 
@@ -339,6 +340,23 @@ def _varlen_generate(
         else:
             hidden_states = hidden_states + run_mlp(layer.mlp, normed)
 
+    # Validate Prefill builds KV only. The following bridge supplies the
+    # first distribution, so no rank needs final normalization or the LM head.
+    for i, pid in enumerate(proc_ids):
+        s, e, cached_len = seq_ranges[i]
+        seq_len = e - s
+
+        if paged:
+            paged_caches[i].length = cached_len + seq_len
+            kv_manager._past_key_values[pid] = paged_caches[i]
+        else:
+            new_legacy = [layer[i] for layer in new_kv_per_layer]
+            kv_manager._past_key_values[pid] = dynamic_cache_from_views(
+                new_legacy, buffers=[layer[i] for layer in buffers_per_layer],
+                devices=tp_devices if parallel else ())
+    if cache_only:
+        return []
+
     hidden_states = model.model.norm(hidden_states)
     # Normalize and retain probabilities in FP32 even when the model runs in
     # BF16/FP16; this is the representation used by rejection residual math.
@@ -355,34 +373,21 @@ def _varlen_generate(
     logits = model.lm_head(head_input)
     greedy_ar = (kv_manager.bounded_probabilities and all(prefill_rows) and not sample_next
                  and getattr(kv_manager, 'greedy_ar', False))
-    if return_results:
-        logits = logits[:, :vocab_size]
-        if greedy_ar:
-            next_tokens = logits.argmax(dim=-1)
-        else:
-            logits = logits.float()
-            logits_by_row = logits.split(head_lengths)
-    else:
+    if not return_results:
         # Peer ranks participate in the LM head collective and retain KV only.
-        del logits
+        return []
+    logits = logits[:, :vocab_size]
+    if greedy_ar:
+        next_tokens = logits.argmax(dim=-1)
+    else:
+        logits = logits.float()
+        logits_by_row = logits.split(head_lengths)
 
-    # ---- 3. write back per-proc prob history / KV cache --------------------
+    # ---- 3. write back per-proc probability history -----------------------
     new_x = []
     for i, pid in enumerate(proc_ids):
         s, e, cached_len = seq_ranges[i]
         seq_len = e - s
-
-        if paged:
-            paged_caches[i].length = cached_len + seq_len
-            kv_manager._past_key_values[pid] = paged_caches[i]
-        else:
-            new_legacy = [layer[i] for layer in new_kv_per_layer]
-            kv_manager._past_key_values[pid] = dynamic_cache_from_views(
-                new_legacy, buffers=[layer[i] for layer in buffers_per_layer],
-                devices=tp_devices if parallel else ())
-        if not return_results:
-            # lm_head already ran on every rank, including its TP collective.
-            continue
         if greedy_ar:
             new_x.append(torch.cat([flat_parts[i], next_tokens[i:i + 1]], dim=0))
             continue
@@ -403,12 +408,13 @@ def _varlen_generate(
 
 @torch.no_grad()
 def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
-                    is_prefill=False, input_lens=None, sample_next=True, return_results=True):
+                    is_prefill=False, input_lens=None, sample_next=True, return_results=True,
+                    cache_only=False):
     # The executor owns a manager exclusively. Fence even a partially failed
     # forward before scratch can be reused or released on another stream.
     try:
         return _varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
-                                is_prefill, input_lens, sample_next, return_results)
+                                is_prefill, input_lens, sample_next, return_results, cache_only)
     finally:
         paged_caches = getattr(kv_manager, '_paged_in_use', ())
         if paged_caches:

@@ -545,7 +545,7 @@ def collect_client_delivery(directory, spec, records, starts, token_events, orig
             planned_to_last_client_token_ms=(chunks[-1]["elapsed_s"] - scheduled) * 1000
             if chunks and scheduled is not None else None,
         )
-        verify = [event for event in tracked if event["kind"] == "verify"]
+        verify = [event for event in tracked if event["kind"] in {"verify", "validate"}]
         for name in ("ahead_generated_tokens", "ahead_reused_tokens", "ahead_discarded_tokens", "ahead_forward_ms"):
             row[f"observed_{name}"] = (number(row.get(name)) if before_cutoff else None)
             if row[f"observed_{name}"] is None and verify:
@@ -794,6 +794,10 @@ def collect_window(directory, spec, workload):
 
     target = directory / "target"
     scheduler = json_file(target / "scheduler_metrics.json").get("fastsd_scheduler", {})
+    if spec.get("prefill_protocol") == "validate_chain":
+        for key in ("method", "prefill_protocol", "verify_method"):
+            if scheduler.get(key) != spec[key]:
+                errors.append(f"Target {key}: expected {spec[key]!r}, observed {scheduler.get(key)!r}")
     kv_residency = scheduler.get("kv_residency") or {}
     # "draining" is written after the final KV counters and before the optional
     # complete marker. A controller SIGTERM during that narrow window must not

@@ -39,6 +39,7 @@ response_queue: Optional[mp.Queue] = None
 worker_proc: Optional[mp.Process] = None
 _request_max_tokens: int = 400
 _server_sched_mode: str = "fastsd"
+_validate_chain = False
 _FASTSD_PROTOCOLS = {"fastsd", "prefetch_driven"}
 _enable_latency_priority: bool = True
 
@@ -313,6 +314,12 @@ class VerifyRequest(RequestIdentity):
     clock_uncertainty_ns: int = Field(default=0, ge=0, le=500_000_000)
 
 
+class ValidateRequest(VerifyRequest):
+    prompt: Optional[list[int]] = None  # first round only
+    tail_only: bool = True
+    has_bridge_token: bool = True
+
+
 class GenerateRequest(RequestIdentity):
     """Target-only autoregressive request; deliberately has no draft fields."""
 
@@ -568,6 +575,8 @@ def health() -> dict:
             else None
         ),
         "model_ready": worker_ready,
+        "validate_chain": _validate_chain,
+        "server_sched_mode": _server_sched_mode,
         "worker_ready": worker_ready,
         "target_mode": os.environ.get("FASTSD_TARGET_MODE", "speculative"),
         "target_tp_size": int(os.environ.get("TARGET_TP_SIZE", "1")),
@@ -805,6 +814,8 @@ async def prefill_arrival(req: PrefillArrivalRequest) -> dict:
     rather than when the upload reaches the worker.
     """
 
+    if _validate_chain:
+        raise HTTPException(status_code=409, detail="use /validate instead of separate Prefill")
     if request_queue is None:
         return {"error": "queues_not_initialized"}
 
@@ -840,6 +851,8 @@ async def prefill_arrival(req: PrefillArrivalRequest) -> dict:
 @app.post("/prefill")
 @idempotent("/prefill")
 async def prefill(req: PrefillRequest) -> dict:
+    if _validate_chain:
+        raise HTTPException(status_code=409, detail="use /validate instead of separate Prefill")
     if request_queue is None:
         return {"error": "queues_not_initialized"}
 
@@ -1068,6 +1081,18 @@ async def prefill_cancel(req: PrefillCancelRequest) -> dict:
 @app.post("/verify")
 @idempotent("/verify")
 async def verify(req: VerifyRequest) -> dict:
+    return await _verify(req)
+
+
+@app.post("/validate")
+@idempotent("/validate")
+async def validate(req: ValidateRequest) -> dict:
+    return await _verify(req)
+
+
+async def _verify(req: VerifyRequest) -> dict:
+    if isinstance(req, ValidateRequest) != _validate_chain:
+        raise HTTPException(status_code=409, detail="Edge and Target verification protocols differ")
     api_start = time.monotonic()
     cloud_receive_time_ns = time.time_ns()
     if request_queue is None:
@@ -1106,6 +1131,8 @@ async def verify(req: VerifyRequest) -> dict:
         "edge_send_time_ns": int(req.edge_send_time_ns or 0),
         "clock_offset_ns": int(req.clock_offset_ns or 0),
     }
+    if _validate_chain:
+        request_dict.update(validate_chain=True, prompt=req.prompt)
     if _server_sched_mode in _FASTSD_PROTOCOLS and req.timing_priority and _enable_latency_priority:
         # FastSD requests must carry an auditable upload timestamp.  Legacy
         # baseline requests keep their historical RTT path untouched.
@@ -1125,7 +1152,8 @@ async def verify(req: VerifyRequest) -> dict:
                     and exc.detail.get("code") == "negative_synchronized_upload_duration"):
                 # No call to _enqueue_and_wait has occurred at this point.
                 raise HTTPException(status_code=422, detail={**exc.detail,
-                    "code": "negative_upload_pre_enqueue", "route": "/verify", "enqueued": False}) from exc
+                    "code": "negative_upload_pre_enqueue", "route": "/validate" if _validate_chain else "/verify",
+                    "enqueued": False}) from exc
             raise
     for field in ("local_decode_per_token_s", "local_decode_per_token_ms", "last_pull_s", "pull_s"):
         if request_dict.get(field) is not None:
@@ -1148,6 +1176,8 @@ async def verify(req: VerifyRequest) -> dict:
     )
 
     out = {"session_id": req_id, "accepted": accepted, "final_token": final_token_id}
+    if _validate_chain:
+        out["cloud_arrival_time_ns"] = cloud_receive_time_ns
     if resp.get("stop_reason") == "eos":
         out["stop_reason"] = "eos"
         _prefill_arrivals.pop(req_id, None)
@@ -1263,8 +1293,9 @@ class _TPHTTPServer(uvicorn.Server):
 
 def main() -> None:
     global request_queue, response_queue, worker_proc, _request_max_tokens, _server_sched_mode, _enable_latency_priority, _metrics_dir
-    global _draft_work_queue
+    global _draft_work_queue, _validate_chain
     args = parse_arguments()
+    _validate_chain = args.validate_chain
     cuda_tp = _uses_cuda_tp(args)
     if cuda_tp and torchrun_rank(args.target_tp_size) != 0:
         _run_tp_peer(args)

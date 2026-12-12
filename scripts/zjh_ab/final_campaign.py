@@ -28,7 +28,7 @@ STAGES = ("smoke", "main", "calibrate", "scalability", "goodput", "scheduling", 
 DRAFT_COUNTS = (8, 16, 32, 64, 96, 128, 256)
 METHODS = ("ar", "fastsd", "standard_sd", "specedge", "no_prefetch", "no_robin", "no_offload", "lru", "lru_prefetch")
 FOUR_METHODS = ("ar", "standard_sd", "specedge", "fastsd")
-FOUR_METHODS_OPTIONS = (*FOUR_METHODS, "no_prefetch", "no_robin", "fastsd_frozen_batch", "fastsd_kv_budget", "fastsd_kv_budget_lru",
+FOUR_METHODS_OPTIONS = (*FOUR_METHODS, "fastsd_validate", "specedge_validate", "no_prefetch", "no_robin", "fastsd_frozen_batch", "fastsd_kv_budget", "fastsd_kv_budget_lru",
                         "fastsd_prefetch_driven", "fastsd_central_queue")
 NODES = (1, 2, 3, 4)
 
@@ -180,6 +180,17 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 settings.update(batch_planner="standard_sd_fifo", kv_restore_mode="h1",
                                 kv_reclaim_policy="budget",
                                 kv_victim_policy="cost_minus_idle_descending")
+            if method in {"fastsd_validate", "specedge_validate"}:
+                if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
+                    raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
+                fastsd = method == "fastsd_validate"
+                settings.update(target_runtime="cloud_service", target_verify_method="rejection",
+                                prefill_protocol="validate_chain", draft_structure="single_chain",
+                                batch_planner="robin" if fastsd else "dynamic_fifo",
+                                kv_restore_mode="h1" if fastsd else "demand_only")
+                if settings["kv_budget_mib"] > 0:
+                    settings.update(kv_reclaim_policy="budget",
+                                    kv_victim_policy="cost_minus_idle_descending" if fastsd else "lru")
             if method in {"standard_sd", "specedge"} and settings["kv_budget_mib"] > 0:
                 settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
             if method == "ar":

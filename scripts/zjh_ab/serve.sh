@@ -9,7 +9,7 @@
 # exp/zjh_ab/<run>/target/scheduler_metrics.json.
 set -euo pipefail
 
-CASE="${1:?usage: serve.sh <ar|sd-cpu|fastsd>}"
+CASE="${1:?usage: serve.sh <ar|sd-cpu|fastsd|fastsd_validate|specedge_validate>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 requested_attention_backend="${TARGET_ATTENTION_BACKEND:-}"
 requested_exp_root="${EXP_ROOT:-}"
@@ -201,7 +201,7 @@ COMMON=(
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET"
   --max_tokens "$MAX_TOKENS" --num_drafts "$INSTANCES" --gamma "$GAMMA"
   --seed "$SEED"
-  --verify_method "${VERIFY_METHOD:-greedy}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
+  --verify_method "${VERIFY_METHOD:-rejection}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   "${ENERGY[@]}" --no-pipeline_gamma_adapt
   --target_attention_backend "$TARGET_ATTENTION_BACKEND" --kv_batch_mode varlen
   --target_compile "${TARGET_COMPILE:-eager}"
@@ -223,6 +223,19 @@ case "$CASE" in
       --no-enable_latency_priority --no-overlap_prefill_first_draft \
       --no-kv_prefetch --kv_prefetch_mode overlap \
       "${BASELINE_RESIDENCY[@]}"
+    ;;
+  fastsd_validate|specedge_validate)
+    export FASTSD_TARGET_MODE=speculative
+    COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}" --profile custom
+             --server_sched_mode "${CASE%_validate}" --validate_chain --scheduler_policy legacy
+             --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft)
+    if [[ "$CASE" == fastsd_validate ]]; then
+      COMMON+=(--enable_latency_priority --kv_prefetch --kv_residency_victim_policy cost_minus_idle_descending)
+    else
+      COMMON+=(--no-enable_latency_priority --no-kv_prefetch "${BASELINE_RESIDENCY[@]}")
+    fi
+    start_power_monitor
+    "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}"
     ;;
   sd-cpu|specedge|specedge-single-chain)
     export FASTSD_TARGET_MODE=speculative
