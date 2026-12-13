@@ -36,7 +36,7 @@ def llama():
 def arguments(mode, temp, gamma):
     flags = ['--validate_chain', '--enable_pipeline', '--enable_proactive_draft'] if mode != 'standard_sd' else [
         '--profile', 'vanilla', '--scheduler_policy', 'fcfs']
-    flags += ['--kv_prefetch'] if mode == 'fastsd' else ['--no-kv_prefetch']
+    flags += ['--kv_prefetch', '--prefetch_session_lookahead'] if mode == 'fastsd' else ['--no-kv_prefetch']
     with patch.object(sys, 'argv', ['test', '--server_sched_mode', mode, '--exp_name', temp,
             '--gamma', str(gamma), '--target_device', 'cpu', '--edge_threads', '1', '--seed', '111',
             '--max_tokens', str(8 * (gamma + 1)), '--dataset', 'humaneval', '--batch_size', '32',
@@ -142,6 +142,7 @@ class ValidateIntegration(unittest.TestCase):
                         hits += row['ahead_reused_tokens']
                         if row['ahead_generated_tokens'] and not row['ahead_reused_tokens']:
                             misses += 1
+                        self.assertTrue(scheduler['prefetch_session_lookahead'])
                         self.assertEqual(scheduler['phase_order'], 'fused_validate')
                         self.assertEqual(scheduler['prefill_forwards'], 3 if length == 139 else 0)
                         self.assertEqual(scheduler['fused_validate_rows'], int(length != 139))
@@ -238,6 +239,24 @@ class ValidateIntegration(unittest.TestCase):
                               validate_kv_budget=320, backfill=True)
         self.assertEqual(list(plan.verify_proc_ids), [0, *range(3, 34)])
         self.assertEqual(plan.used_tokens, 160)
+
+    def test_forecast_and_oldest_escape_under_kv_pressure(self):
+        manager = engine.ResidencyManager(budget_bytes=100, clock=lambda: 0.)
+        for pid, size in [(1, 40), (2, 32), (3, 24), (4, 16)]:
+            manager.note_created(pid, nbytes=size, valid_len=4)
+            manager.note_used(pid, 1)
+        manager.note_used(2, 2)
+        manager.force_state(4, engine.CPU_RESIDENT)
+        manager.note_request_cost(4, draft_total_time=.5)
+        # Hot sessions must not consume the only available prediction slot.
+        self.assertEqual(manager.predict_sessions(1, now=.1, next_forward_at=.2, cpu_only=True), [4])
+        self.assertEqual(manager.non_evictable_bytes(2, {1}), 72)
+        rows = [WorkItem.from_request(dict(proc_id=i, task_type='verify', gamma=4, has_bridge_token=True,
+                    validate_chain=True, validate_tokens=5, validate_kv_bytes=40, lag=10 if i==4 else 0,
+                    server_enqueue_monotonic=0 if i==4 else 4), 'short') for i in range(1, 5)]
+        plan = plan_iteration({'verify': {'short': rows}}, 100, now=5, oldest_first=True,
+                              validate_kv_budget=100, backfill=True)
+        self.assertEqual(list(plan.verify_proc_ids), [4, 1])
 
     def test_ahead_requires_decode_history_and_accounts_for_stall(self):
         controller = AheadController()

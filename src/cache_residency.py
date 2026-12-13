@@ -290,6 +290,13 @@ class ResidencyManager:
             return sum(r.gpu_nbytes for r in self.records.values()
                        if r.state in (GPU_RESIDENT, EVICTION_PENDING, RESTORE_PENDING))
 
+    def non_evictable_bytes(self, tick, protected):
+        """Device KV that a speculative H1 reclaim cannot free at this tick."""
+        with self.lock:
+            return sum(r.gpu_nbytes for r in self.records.values()
+                       if r.state in (EVICTION_PENDING, RESTORE_PENDING)
+                       or (r.state == GPU_RESIDENT and (r.pid in protected or r.protected(tick))))
+
     def update_pressure(self, used_bytes, *, guard_free_bytes=None) -> bool:
         """Sample budget and free memory; return whether eviction is needed."""
 
@@ -348,7 +355,7 @@ class ResidencyManager:
         with self.lock:
             return sum(1 for r in self.records.values() if r.state == CPU_RESIDENT)
 
-    def predict_sessions(self, limit, *, now, next_forward_at, in_flight=(), exclude=()):
+    def predict_sessions(self, limit, *, now, next_forward_at, in_flight=(), exclude=(), cpu_only=False):
         """Rank known sessions by when their next proposal might reach target."""
         if limit <= 0:
             return []
@@ -357,6 +364,7 @@ class ResidencyManager:
             candidates = []
             for record in self.records.values():
                 if (record.pid in exclude or record.state not in _DURABLE
+                        or (cpu_only and (record.state != CPU_RESIDENT or record.pid in in_flight))
                         or record.last_used_tick < 0 or record.valid_len <= 0):
                     continue
                 last_response = next_forward_at if record.pid in in_flight else record.last_used_time

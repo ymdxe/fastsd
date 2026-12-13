@@ -1789,7 +1789,10 @@ class Decoding(ABC):
         session_lookahead_requested = bool(getattr(self.args, "prefetch_session_lookahead", False))
         session_lookahead = session_lookahead_requested and inline_budget_prefetch and residency_manager.active
         scheduler_metrics.update(prefetch_session_lookahead_requested=session_lookahead_requested,
-                                 prefetch_session_lookahead=session_lookahead)
+                                 prefetch_session_lookahead=session_lookahead,
+                                 prefetch_session_predictions=0, prefetch_session_copies=0,
+                                 prefetch_session_hits=0, device_ready_overdue_cold=0,
+                                 prefetch_skipped_residency=0)
         h1_prefetch = None
         prefetch_reclaim = {"required_free": 0}
         budget_reclaim_lock = threading.Lock()
@@ -3257,12 +3260,22 @@ class Decoding(ABC):
                 item.scheduling_tokens, *thresholds[item.task_type])
             items = {item.work_id: item for cats in queues.values() for rows in cats.values() for item in rows}
             cold_ready = {}
-            if device_ready_only:
-                cold_ready = {item.work_id: item.proc_id for item in items.values()
-                              if item.state == "ready" and not item.finished and item.timing_ready
-                              and item.remaining_tokens > 0 and not getattr(item, "cancel_pending", False)
-                              and not device_ready(item)}
-                reserved_work_ids = set(reserved_work_ids) | cold_ready.keys()
+            overdue = None
+            if device_ready_only or (lookahead and fast_validate and session_lookahead):
+                ready = [item for item in items.values() if item.state == "ready" and not item.finished
+                         and item.timing_ready and item.remaining_tokens > 0 and not getattr(item, "cancel_pending", False)]
+                # A steady supply of hot rows must not starve a CPU-only session.
+                # Force just the oldest slot after two typical batches (1..5 s);
+                # preserve WRR and the device-ready filter for the remaining slots.
+                if fast_validate and ready:
+                    arrival = lambda item: item.request["server_enqueue_monotonic"]
+                    oldest = min(ready, key=arrival)
+                    limit = max(self.args.scheduler_max_wait_s, min(5., 2 * (forward_time_state["seconds"] or 0.)))
+                    if planning_time - arrival(oldest) >= limit:
+                        overdue = oldest.work_id
+                if device_ready_only:
+                    cold_ready = {item.work_id: item.proc_id for item in ready if not device_ready(item)}
+                    reserved_work_ids = set(reserved_work_ids) | (cold_ready.keys() - {overdue})
             DIAG.context.plan_kind = diagnostic_kind or ("lookahead" if projected_plan is not None else "admission")
             DIAG.context.plan_id = time.monotonic_ns()
             kwargs = dict(
@@ -3277,6 +3290,8 @@ class Decoding(ABC):
                 latency_priority=bool(getattr(self.args, "enable_latency_priority", True)),
                 candidate_value=lambda item, sl, selected: candidate_value(item, sl, selected, items),
                 max_wait_s=float(getattr(self.args, "scheduler_max_wait_s", 1.0)))
+            if overdue is not None:
+                kwargs["oldest_first"] = True
             if device_ready_only:
                 kwargs["backfill"] = True
             if validate_chain:
@@ -3297,7 +3312,9 @@ class Decoding(ABC):
             scheduler_metrics[metric + "_max"] = max(scheduler_metrics.get(metric + "_max", 0), value)
             plan.ready_at = time.monotonic()
             plan._diag_id = DIAG.context.plan_id
-            plan._device_ready_plan = device_ready_only
+            if overdue in cold_ready:
+                scheduler_metrics["device_ready_overdue_cold"] += 1
+            plan._device_ready_plan = device_ready_only and overdue not in cold_ready
             plan._cold_ready_pids = set(cold_ready.values())
             if diagnostic_kind != "lookahead_prefetch_driven" or plan.selected_work_ids:
                 ready_count = None
@@ -3366,6 +3383,7 @@ class Decoding(ABC):
                 required = set()
                 unavailable = set()
                 capacity_skips = 0
+                residency_skips = 0
                 growth = 0
                 with cache_lock:
                     per_token = cache_bytes_per_token()
@@ -3375,6 +3393,15 @@ class Decoding(ABC):
                         and (allow_reclaim_wait or h1_prefetch.driver.ready(ticket))
                     }
                     prefetch_spare = h1_prefetch.max_bytes - h1_prefetch.reserved_bytes + sum(reclaimable.values())
+                    # Live admission can pick a subset of the forecast. Do not
+                    # evict for an impossible pair of full long-context batches.
+                    partial = fast_validate and session_lookahead and not paged
+                    if partial:
+                        tick = plan_sequence["tick"]
+                        held = protected | residency.protected_snapshot()
+                        fixed = residency_manager.non_evictable_bytes(tick, held)
+                        spare = (residency_manager.budget_bytes - fixed
+                                 - budget_extra_for(current_rows, count_pending=True) + sum(reclaimable.values()))
                     for sl in slices:
                         pid = sl.proc_id
                         record = residency_manager.get(pid)
@@ -3386,7 +3413,7 @@ class Decoding(ABC):
                                 length = record.valid_len if record is not None else 0
                                 growth += (paged_pool.rounded_bytes(length + sl.forward_token_count)
                                            - paged_pool.rounded_bytes(length))
-                        else:
+                        elif not partial:
                             growth += sl.forward_token_count * per_token
                         # A projected continuation of an in-flight row will
                         # inherit that row's GPU KV once its forward completes.
@@ -3401,8 +3428,18 @@ class Decoding(ABC):
                         elif size > prefetch_spare:
                             capacity_skips += 1
                         elif size:
+                            if partial:
+                                # Reserve growth only for selected restores. Other
+                                # rows are re-budgeted before every real forward.
+                                increase = sl.forward_token_count * per_token
+                                if size + increase > spare:
+                                    residency_skips += 1
+                                    continue
+                                spare -= size + increase
+                                growth += increase
                             candidates[pid] = (source, size)
                             prefetch_spare -= size
+                scheduler_metrics["prefetch_skipped_residency"] += residency_skips
                 scheduler_metrics["prefetch_skipped_no_memory"] += capacity_skips
                 if not required and not session_hints:
                     return False
@@ -3416,7 +3453,9 @@ class Decoding(ABC):
                 evicted = 0
                 submitted = []
                 outcome = "complete"
-                if unavailable:
+                if partial and not candidates and (capacity_skips or residency_skips or unavailable):
+                    outcome = "no_admissible_copy"
+                elif unavailable and not partial:
                     outcome = "source_unavailable"
                 elif candidates:
                     extra = extra_bytes()
@@ -3478,8 +3517,8 @@ class Decoding(ABC):
                     if window_round or DIAG.final_dir:
                         DIAG.emit("window_kv_activity", reason="prefetch_budget_check", duration_ms=elapsed_ms,
                                   plan_id=getattr(plan, "_diag_id", None), outcome=outcome,
-                                  required_copies=len(required), capacity_skips=capacity_skips,
-                                  reused_copies=len(required) - len(candidates) - len(unavailable) - capacity_skips,
+                                  required_copies=len(required), capacity_skips=capacity_skips, residency_skips=residency_skips,
+                                  reused_copies=len(required) - len(candidates) - len(unavailable) - capacity_skips - residency_skips,
                                   submitted_copies=len(submitted), required_proc_ids=sorted(required),
                                   submitted_proc_ids=submitted, unavailable_proc_ids=sorted(unavailable),
                                   restore_bytes=restore_bytes, extra_bytes=extra, residual_deficit_bytes=residual,
@@ -3508,7 +3547,7 @@ class Decoding(ABC):
                         if source is None or not 0 < size <= spare:
                             continue
                         reserved_before = h1_prefetch.reserved_bytes
-                        if h1_prefetch.prepare(pid, budget_source=source):
+                        if h1_prefetch.prepare(pid, budget_source=source, session_hint=True):
                             hinted_copies.append(pid)
                         # A failed submission can retain a destination while DMA drains.
                         spare -= max(0, h1_prefetch.reserved_bytes - reserved_before)
@@ -3597,9 +3636,11 @@ class Decoding(ABC):
                 excluded.update(eos_releases)
                 forecast = residency_manager.predict_sessions(
                     first_lookahead.max_num_seqs - first_lookahead.slots_consumed,
-                    now=now, next_forward_at=planning_time, in_flight=job.reserved_pids, exclude=excluded)
+                    now=now, next_forward_at=planning_time, in_flight=job.reserved_pids, exclude=excluded,
+                    cpu_only=fast_validate)
                 session_hints = [pid for pid in forecast if pid not in job.reserved_pids
                                  and residency_manager.state_of(pid) == CPU_RESIDENT]
+                scheduler_metrics["prefetch_session_predictions"] += len(session_hints)
                 forecast_size = first_lookahead.slots_consumed + len(forecast)
                 scheduler_metrics["prefetch_session_forecast_peak"] = max(
                     scheduler_metrics.get("prefetch_session_forecast_peak", 0), forecast_size)

@@ -41,6 +41,7 @@ class H1Ticket:
     fenced: bool = False
     wait_on_consume: bool = False
     submitted_bytes: int = 0
+    session_hint: bool = False
 
     def matches(self, snapshot):
         return matching_snapshot(self.snapshot, snapshot)
@@ -196,7 +197,7 @@ class H1Prefetcher:
         self.condition = threading.Condition()
         self.stopped = False
         self.thread = None
-        for name in ("prefetch_ready_hit", "prefetch_pending_hit", "prefetch_demand_miss",
+        for name in ("prefetch_ready_hit", "prefetch_pending_hit", "prefetch_demand_miss", "prefetch_session_hits",
                      "prefetch_skipped_no_memory", "prefetch_skipped_stale",
                      "prefetch_copy_ms", "prefetch_copy_count", "prefetch_lead_ms",
                      "prefetch_lead_count", "prefetch_bytes", "prefetch_candidates",
@@ -290,7 +291,7 @@ class H1Prefetcher:
             size = self.driver.describe(snapshot.cache)
             return (snapshot, size) if size > 0 else (None, 0)
 
-    def prepare(self, pid, *, wait_for_source=False, budget_source=None):
+    def prepare(self, pid, *, wait_for_source=False, budget_source=None, session_hint=False):
         with self.lock:
             if pid in self.tickets or pid in self.preparing or not self._eligible_locked(pid):
                 return False
@@ -342,6 +343,7 @@ class H1Prefetcher:
             else:
                 self.driver.submit(ticket)
             ticket.state = "copying"
+            ticket.session_hint = session_hint
             self.metrics["prefetch_bytes"] += ticket.submitted_bytes if isinstance(snapshot.cache, PagedHostCache) else size
             copied_accounted = True
             self.metrics["prefetch_candidates_created"] += 1
@@ -457,6 +459,8 @@ class H1Prefetcher:
             else:
                 self._report_locked(ticket)
                 self.metrics["prefetch_ready_hit"] += 1
+            if ticket.session_hint:
+                self.metrics["prefetch_session_hits"] += 1
             ticket.state = "claimed"
             return ticket
 

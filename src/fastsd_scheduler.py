@@ -612,6 +612,7 @@ def plan_iteration(
     admit_kv=None,
     validate_kv_budget: int = 0,
     backfill: bool = False,
+    oldest_first: bool = False,
 ) -> AdmissionPlan:
     """Build an admission plan without mutating queues or WorkItems.
 
@@ -651,7 +652,7 @@ def plan_iteration(
         budget_left = token_budget - used
         empty_batch = not selected
         visit_steps = 1
-        if selection_policy == "fifo":
+        if selection_policy == "fifo" or (empty_batch and oldest_first):
             category = "global"
             item = min(_all_candidates(state, selected, reserved),
                        key=lambda x: (x.request["server_enqueue_monotonic"], x.work_id),

@@ -364,6 +364,7 @@ class CacheTransferManager:
         self.metrics["kv_transfer_by_horizon"] = {}
         self.metrics["kv_transfer_recent_tickets"] = []
         self.metrics["kv_transfer_timing_basis"] = "host_first_submission_to_completion_observed"
+        self.metrics["configured_pinned_pool_bytes"] = int(pinned_pool_bytes)
         self.metrics["configured_chunk_bytes"] = int(chunk_bytes)
         self.metrics["configured_speculative_chunk_bytes"] = int(speculative_chunk_bytes)
         self.metrics["configured_rate_bytes_per_s"] = (
