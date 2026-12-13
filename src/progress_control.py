@@ -200,7 +200,10 @@ def specedge_draft_depth(cap, *, draft_s, verify_s, rtt_s):
 
 
 class AheadController:
-    def __init__(self, cooldown_rounds=4):
+    def __init__(self, cooldown_rounds=4, *, beta=0.2):
+        # None preserves the historical SpecEdge and separate-RPC controller.
+        self.beta = beta
+        self.wait_s = 0.0
         self.observations = deque(maxlen=32)
         # Start with a bounded probe.  A fresh process has no evidence that
         # the target wait window can amortize speculative draft work; allowing
@@ -210,6 +213,9 @@ class AheadController:
         self.cooldown_rounds = int(cooldown_rounds)
         self.remaining = 0
         self._round_allowed = None
+
+    def observe_decode_wait(self, seconds):
+        self.wait_s = 0.8 * self.wait_s + 0.2 * seconds if self.wait_s else seconds
 
     def begin_round(self, *, cap, expected_wait_s, draft_s):
         self._round_allowed = True
@@ -221,7 +227,9 @@ class AheadController:
             self.state = "probe"
         # Probe must include a bridge AND a candidate; a bridge-only attempt
         # cannot observe candidate reuse. Keep waiting for an adequate window.
-        if self.state == "probe" and (cap < 2 or
+        if self.beta is not None:
+            self._round_allowed = cap >= 2 and draft_s > 0 and 2 * draft_s <= 0.8 * expected_wait_s
+        elif self.state == "probe" and (cap < 2 or
                 (expected_wait_s > 0 and draft_s > 0 and 2 * draft_s > expected_wait_s)):
             self._round_allowed = False
 
@@ -233,6 +241,8 @@ class AheadController:
         limit = min(cap, 2) if self.state == "probe" else cap
         if steps >= limit:
             return False
+        if self.beta is not None:
+            return elapsed_s + max(1, 2 - steps) * draft_s <= 0.8 * expected_wait_s
         return not (expected_wait_s > 0 and draft_s > 0 and elapsed_s + draft_s > expected_wait_s)
 
     def observe(self, generated, reused, draft_s, response_stall_s):
@@ -240,11 +250,13 @@ class AheadController:
         if generated <= 0:
             return  # no invented zero-yield observation while paused
         value = (generated, reused, draft_s, response_stall_s)
+        # Discount only hidden competition; response stalls cost real time.
+        beta = 1.0 if self.beta is None else self.beta
         if self.state == "probe":
-            if reused * draft_s > (generated - reused) * draft_s + response_stall_s:
+            if reused * draft_s > beta * (generated - reused) * draft_s + response_stall_s:
                 self.state = "enabled"
                 self.observations.clear()
-            elif reused > 0 and response_stall_s <= draft_s:
+            elif self.beta is None and reused > 0 and response_stall_s <= draft_s:
                 # A minimal bridge+candidate probe has unavoidable bridge
                 # overhead. One real reuse with bounded stall earns a full trial.
                 self.state = "enabled"
@@ -254,6 +266,6 @@ class AheadController:
         self.observations.append(value)
         if self.state == "enabled" and len(self.observations) >= 4:
             saved = sum(r * c for g, r, c, s in self.observations)
-            waste = sum((g - r) * c + s for g, r, c, s in self.observations)
+            waste = sum(beta * (g - r) * c + s for g, r, c, s in self.observations)
             if saved <= waste:
                 self.state, self.remaining = "cooldown", self.cooldown_rounds

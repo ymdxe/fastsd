@@ -1075,6 +1075,30 @@ class SinglePlanExecutor:
 # ---------------------------------------------------------------------------
 # Control loop
 # ---------------------------------------------------------------------------
+class ValidateBatchWindow:
+    """Control-owner ETA book for FastSD-Validate; never wait for unknown sessions."""
+
+    def __init__(self, *, wait_ms, target, token_budget):
+        self.cap_s = wait_ms / 1000
+        self.target = target
+        self.token_budget = token_budget
+        self.expected = {}
+
+    def deadline(self, ready, now, batch_s):
+        if not 0 < len(ready) < self.target or not self.expected:
+            return 0.0
+        if sum(item.scheduling_tokens for item in ready) >= self.token_budget:
+            return 0.0
+        # Anchor every wakeup to the original enqueue, not the last arrival.
+        # Cheap batches justify less waiting; tolerate one cap of ETA jitter.
+        oldest = min(item.request["server_enqueue_monotonic"] for item in ready)
+        window = min(self.cap_s, max(0.4 * self.cap_s, 0.5 * batch_s))
+        deadline = oldest + window
+        if deadline > now and any(now - self.cap_s <= eta <= deadline for eta in self.expected.values()):
+            return deadline
+        return 0.0
+
+
 class TargetSchedulerRuntime:
     """Single-owner control loop around the executor and prefetcher.
 
@@ -1120,6 +1144,7 @@ class TargetSchedulerRuntime:
         wake_event: Optional[threading.Event] = None,
         maintenance: Optional[Callable[[], None]] = None,
         build_shutdown_plan: Optional[Callable[[], Any]] = None,
+        batch_deadline: Optional[Callable[[], float]] = None,
     ) -> None:
         self.executor = executor
         self.queues = queues
@@ -1136,6 +1161,7 @@ class TargetSchedulerRuntime:
         self._shutdown = False
         self._wake_event = wake_event
         self._maintenance = maintenance
+        self._batch_deadline = batch_deadline
 
     def run(self) -> None:
         try:
@@ -1153,13 +1179,12 @@ class TargetSchedulerRuntime:
                 # Clear before observing either queue. A racing producer then
                 # leaves the event set; no completion/ingress wakeup is lost.
                 self._wake_event.clear()
-            if self._maintenance is not None:
-                self._maintenance()
             outcome = self.executor.poll_result()
             if outcome is not None:
                 self._apply_outcome(outcome)
-                self._refresh_prefetch()
-                continue
+            # Reap EOS releases after commit, before admitting a successor RPC.
+            if self._maintenance is not None:
+                self._maintenance()
 
             if self.executor.busy():
                 # Forward in flight: keep accepting requests so the lookahead
@@ -1175,6 +1200,16 @@ class TargetSchedulerRuntime:
             # ingress queue becoming empty, otherwise a continuous stream of
             # requests can starve every model submission.
             self._poll_ingress(0)
+            if self._batch_deadline is not None:
+                deadline = self._batch_deadline()
+                started = time.monotonic()
+                if deadline > started:
+                    signaled = self._wake_event.wait(deadline - started)
+                    self.metrics["validate_batch_waits"] += 1
+                    self.metrics["validate_batch_wait_ms_total"] += (time.monotonic() - started) * 1000
+                    if signaled:
+                        continue  # Drain new work and reconsider the same absolute deadline.
+                    self.metrics["validate_batch_timeouts"] += 1
             plan = self._build_plan()
             if plan is not None and plan.selected_work_ids:
                 self._submit_plan(plan)

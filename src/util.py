@@ -195,7 +195,11 @@ def parse_arguments(*, target_tokenizer_only=False):
         help='speculative verification rule; rejection preserves target sampling distribution',
     )
     parser.add_argument('--validate_chain', action='store_true',
-                        help='single-chain /validate: cache-only prompt, then bridge + drafts')
+                        help='single-chain /validate: prompt, bridge and drafts')
+    parser.add_argument('--validate_batch_wait_ms', type=float, default=24.0,
+                        help='FastSD-Validate oldest-ready wait cap in ms (0 disables)')
+    parser.add_argument('--validate_min_batch_size', type=int, default=8,
+                        help='FastSD-Validate wait target, capped by batch_size (1 disables)')
     parser.add_argument(
         '--draft_top_k',
         type=int,
@@ -427,8 +431,10 @@ def parse_arguments(*, target_tokenizer_only=False):
     )
     parser.add_argument("--session_idle_timeout", type=float, default=0.0,
                         help="release inactive sessions after this many seconds; 0 disables expiry")
-    parser.add_argument("--ahead_max_tokens", type=int, default=4,
-                        help="independent proactive token cap, including the bridge token")
+    parser.add_argument("--ahead_max_tokens", type=int,
+                        help="cap including bridge (FastSD-Validate: 0/omitted follows gamma+1; otherwise 4)")
+    parser.add_argument("--ahead_beta", type=float, default=0.2,
+                        help="FastSD-Validate cost weight for unused work hidden by the RPC")
     parser.add_argument("--kv_headroom_mb", type=float, default=512.0,
                         help="free CUDA memory reserve for prefetch and pressure diagnostics; "
                              "emergency KV eviction uses a separate fixed 256 MiB threshold")
@@ -523,6 +529,13 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("--prefill_chunk_quantum must be positive")
     if args.server_sched_mode in {"standard_sd", "prefetch_driven"} and args.token_budget < 2:
         parser.error(f"{args.server_sched_mode} requires --token_budget >= 2 for a bridge and a draft token")
+    fast_validate = args.validate_chain and args.server_sched_mode == 'fastsd'
+    if args.ahead_max_tokens is None:
+        args.ahead_max_tokens = 0 if fast_validate else 4
+    if not 0 <= args.ahead_beta <= 1:
+        parser.error("--ahead_beta must be in [0, 1]")
+    if not 0 <= args.validate_batch_wait_ms <= 1000 or args.validate_min_batch_size < 1:
+        parser.error("Validate batch wait must be in [0, 1000] ms and minimum batch size positive")
     if args.session_idle_timeout < 0 or args.ahead_max_tokens < 0:
         parser.error("session timeout and ahead limit must be non-negative")
     for name in ("session_idle_timeout", "kv_headroom_mb", "scheduler_max_wait_s", "kv_transfer_gbps", "kv_overlap_max_slowdown"):

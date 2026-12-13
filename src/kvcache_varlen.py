@@ -119,6 +119,7 @@ def _varlen_generate(
     sample_next: bool = True,
     return_results: bool = True,
     cache_only: bool = False,
+    logit_lengths: Sequence[int] | None = None,
 ):
     """Padding-free forward for one mixed batch.
 
@@ -357,19 +358,25 @@ def _varlen_generate(
     if cache_only:
         return []
 
-    hidden_states = model.model.norm(hidden_states)
     # Normalize and retain probabilities in FP32 even when the model runs in
     # BF16/FP16; this is the representation used by rejection residual math.
     # Prefill needs only the final boundary distribution for each sequence.
     # Avoid materializing total_prompt_tokens x vocabulary FP32 logits.
     prefill_rows = [is_prefill] * len(proc_ids) if isinstance(is_prefill, bool) else is_prefill
-    head_ranges = [(e - 1 if prefill and kv_manager.bounded_probabilities else s, e)
-                   for (s, e, _), prefill in zip(seq_ranges, prefill_rows, strict=True)]
-    head_lengths = [end - start for start, end in head_ranges]
-    head_input = hidden_states
-    if sum(head_lengths) < hidden_states.shape[0]:
-        positions = [pos for start, end in head_ranges for pos in range(start, end)]
-        head_input = hidden_states[positions]
+    if kv_manager.bounded_probabilities and logit_lengths is not None:
+        # Only fused Validate slices before the final norm as well as the head.
+        head_lengths = list(logit_lengths)
+        if sum(head_lengths) < hidden_states.shape[0]:
+            hidden_states = torch.cat([hidden_states[e - n:e]
+                                       for (_, e, _), n in zip(seq_ranges, head_lengths, strict=True)])
+        head_input = model.model.norm(hidden_states)
+    else:
+        head_input = model.model.norm(hidden_states)
+        head_lengths = [1 if prefill and kv_manager.bounded_probabilities else e - s
+                        for (s, e, _), prefill in zip(seq_ranges, prefill_rows, strict=True)]
+        if sum(head_lengths) < hidden_states.shape[0]:
+            positions = [pos for (_, e, _), n in zip(seq_ranges, head_lengths) for pos in range(e - n, e)]
+            head_input = head_input[positions]
     logits = model.lm_head(head_input)
     greedy_ar = (kv_manager.bounded_probabilities and all(prefill_rows) and not sample_next
                  and getattr(kv_manager, 'greedy_ar', False))
@@ -409,12 +416,12 @@ def _varlen_generate(
 @torch.no_grad()
 def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                     is_prefill=False, input_lens=None, sample_next=True, return_results=True,
-                    cache_only=False):
+                    cache_only=False, logit_lengths=None):
     # The executor owns a manager exclusively. Fence even a partially failed
     # forward before scratch can be reused or released on another stream.
     try:
         return _varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
-                                is_prefill, input_lens, sample_next, return_results, cache_only)
+                                is_prefill, input_lens, sample_next, return_results, cache_only, logit_lengths)
     finally:
         paged_caches = getattr(kv_manager, '_paged_in_use', ())
         if paged_caches:

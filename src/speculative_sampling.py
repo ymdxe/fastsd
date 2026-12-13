@@ -105,9 +105,9 @@ def _validate_rows(ids: torch.Tensor, probs: torch.Tensor, vocab_size: int | Non
         raise ValueError("sparse probabilities must be finite and non-negative")
     if (ids < 0).any() or (vocab_size is not None and (ids >= int(vocab_size)).any()):
         raise ValueError("sparse token id is outside the model vocabulary")
-    for row_ids in ids.detach().cpu().tolist():
-        if len(set(int(value) for value in row_ids)) != len(row_ids):
-            raise ValueError("sparse probability block contains duplicate token ids")
+    ordered = ids.sort(dim=-1).values
+    if (ordered[:, 1:] == ordered[:, :-1]).any():
+        raise ValueError("sparse probability block contains duplicate token ids")
     sums = probs.float().sum(dim=-1)
     if not torch.allclose(sums, torch.ones_like(sums), atol=_NORMALIZATION_TOL, rtol=0.0):
         raise ValueError("each sparse probability row must be normalized")
@@ -148,10 +148,10 @@ def decode_sparse_block(encoded: str, *, device: torch.device | str = "cpu", voc
     ids = torch.tensor(struct.unpack_from("<" + "i" * count, raw, offset), dtype=torch.long)
     offset += count * 4
     probs = torch.tensor(struct.unpack_from("<" + "f" * count, raw, offset), dtype=torch.float32)
-    ids = ids.reshape(rows, width).to(device=device)
-    probs = probs.reshape(rows, width).to(device=device)
+    ids = ids.reshape(rows, width)
+    probs = probs.reshape(rows, width)
     _validate_rows(ids, probs, vocab_size=vocab_size)
-    return ids, probs
+    return ids.to(device=device), probs.to(device=device)
 
 
 def slice_sparse_block(encoded: str, start: int, count: int) -> str:
@@ -165,19 +165,12 @@ def slice_sparse_block(encoded: str, start: int, count: int) -> str:
     return encode_sparse_block(ids[start:start + count], probs[start:start + count])
 
 
-def _candidate_probability(ids: torch.Tensor, probs: torch.Tensor, row: int, token: int) -> torch.Tensor:
-    matches = torch.nonzero(ids[row] == int(token), as_tuple=False).flatten()
-    if matches.numel() == 0:
-        return probs.new_zeros(())
-    return probs[row, int(matches[0].item())]
-
-
 def validate_candidate_support(
     draft_tokens: torch.Tensor | Iterable[int],
     sparse_ids: torch.Tensor,
     sparse_probs: torch.Tensor,
-) -> None:
-    """Require every transmitted draft token to have positive sparse mass."""
+) -> torch.Tensor:
+    """Check token support on validated sparse rows and retain q(x) for Verify."""
 
     if isinstance(draft_tokens, torch.Tensor):
         tokens = draft_tokens.reshape(-1).to(device=sparse_ids.device, dtype=torch.long)
@@ -187,13 +180,12 @@ def validate_candidate_support(
     sparse_probs = sparse_probs.to(device=tokens.device, dtype=torch.float32)
     if sparse_ids.shape[0] != tokens.numel():
         raise ValueError("sparse probability rows must match draft token count")
-    _validate_rows(sparse_ids, sparse_probs)
-    for index, token in enumerate(tokens.tolist()):
-        q = _candidate_probability(sparse_ids, sparse_probs, index, int(token))
-        if not torch.isfinite(q) or float(q.item()) <= 0.0:
-            raise ValueError(
-                f"draft token at row {index} is absent from the positive sparse support"
-            )
+    # IDs are unique within each row, so exactly one nonzero term can contribute.
+    q = sparse_probs.masked_fill(sparse_ids != tokens[:, None], 0).sum(dim=1)
+    if not (q > 0).all():
+        index = int((q <= 0).nonzero()[0, 0])
+        raise ValueError(f"draft token at row {index} is absent from the positive sparse support")
+    return q
 
 
 def _random_uniform(device: torch.device, generator: torch.Generator | None) -> torch.Tensor:
@@ -234,6 +226,7 @@ def rejection_sample(
     generator: torch.Generator | None = None,
     uniforms: Iterable[float] | None = None,
     sample_correction: bool = True,
+    validated_q: torch.Tensor | None = None,
 ) -> tuple[int, torch.Tensor | None]:
     """Accept a draft prefix and sample the exact target correction token."""
 
@@ -253,25 +246,28 @@ def rejection_sample(
     sparse_probs = sparse_probs.to(device=target_prob_rows.device, dtype=torch.float32)
     if sparse_ids.shape[0] != gamma:
         raise ValueError("sparse probability rows must match draft token count")
-    _validate_rows(sparse_ids, sparse_probs, vocab_size=target_prob_rows.shape[-1])
-    validate_candidate_support(tokens, sparse_ids, sparse_probs)
-    if not torch.isfinite(target_prob_rows).all() or (target_prob_rows < 0).any():
-        raise ValueError("target probabilities must be finite and non-negative")
-    target_sums = target_prob_rows.sum(dim=-1)
-    if not torch.allclose(target_sums, torch.ones_like(target_sums), atol=_NORMALIZATION_TOL, rtol=0.0):
-        raise ValueError("target probability rows must be normalized")
+    if validated_q is None:
+        _validate_rows(sparse_ids, sparse_probs, vocab_size=target_prob_rows.shape[-1])
+        validated_q = validate_candidate_support(tokens, sparse_ids, sparse_probs)
+        # Public callers may supply arbitrary target rows. The internal Validate
+        # path owns the normalized rows and already checked the entire wire block.
+        if not torch.isfinite(target_prob_rows).all() or (target_prob_rows < 0).any():
+            raise ValueError("target probabilities must be finite and non-negative")
+        target_sums = target_prob_rows.sum(dim=-1)
+        if not torch.allclose(target_sums, torch.ones_like(target_sums), atol=_NORMALIZATION_TOL, rtol=0.0):
+            raise ValueError("target probability rows must be normalized")
 
+    # One batched gather/transfer, not a nonzero + several synchronizations per
+    # proposal. Keep scalar draws in order: zero mass and suffixes after the
+    # first rejection must not advance the generator (including on NPU).
+    p = target_prob_rows[:-1].gather(1, tokens[:, None]).flatten()
+    ratios = p / validated_q.to(device=p.device)
     uniform_values = iter(uniforms) if uniforms is not None else None
-    for index in range(gamma):
-        token = int(tokens[index].item())
-        if token < 0 or token >= target_prob_rows.shape[-1]:
-            raise ValueError("draft token is outside the target model vocabulary")
-        p = target_prob_rows[index, token]
-        q = _candidate_probability(sparse_ids, sparse_probs, index, token)
-        if not torch.isfinite(p) or float(p.item()) <= 0.0:
+    for index, (mass, ratio) in enumerate(torch.stack((p, ratios), dim=1).tolist()):
+        if mass <= 0.0:
             accepted = False
         else:
-            ratio = min(1.0, max(0.0, float((p / q).item())))
+            ratio = min(1.0, max(0.0, ratio))
             if uniform_values is None:
                 u = float(_random_uniform(target_prob_rows.device, generator).item())
             else:
@@ -292,12 +288,9 @@ def rejection_sample(
         q_dense.scatter_(0, sparse_ids[index], sparse_probs[index])
         residual = torch.clamp(target_prob_rows[index] - q_dense, min=0.0)
         residual_mass = residual.sum()
-        if not torch.isfinite(residual_mass) or float(residual_mass.item()) <= 0.0:
-            # Equal distributions have no rejection mass. A numerical or
-            # deterministic boundary rejection still needs a target token.
-            token_out = sample_with_generator(target_prob_rows[index], generator=generator)
-            return index, token_out.reshape(1)
-        residual = residual / residual_mass
+        # A boundary rejection with equal distributions has no residual mass.
+        positive = residual_mass > 0
+        residual = torch.where(positive, residual, target_prob_rows[index]) / torch.where(positive, residual_mass, 1.)
         token_out = sample_with_generator(residual, generator=generator)
         return index, token_out.reshape(1)
 

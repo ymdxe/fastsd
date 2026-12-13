@@ -39,6 +39,7 @@ class H1Ticket:
     reported: bool = False
     submitted: bool = False
     fenced: bool = False
+    wait_on_consume: bool = False
     submitted_bytes: int = 0
 
     def matches(self, snapshot):
@@ -147,7 +148,7 @@ class CudaH1Copy:
         return ticket.copy_start.elapsed_time(ticket.copy_done)
 
     def consume(self, ticket, compute_stream):
-        # query() already proved completion on every device.
+        # Either host-ready, or the single consumer stream already waits on copy_done.
         record_cache_consumer(ticket.destination_cache, self.runtime, compute_stream)
         return ticket.destination_cache
 
@@ -415,7 +416,7 @@ class H1Prefetcher:
         notify = False
         with self.lock:
             for ticket in list(self.tickets.values()):
-                if ticket.state == "claimed" or not self.driver.ready(ticket):
+                if ticket.state in {"claimed", "reclaiming"} or not self.driver.ready(ticket):
                     continue
                 newly_ready = not ticket.reported
                 self._report_locked(ticket)
@@ -430,7 +431,7 @@ class H1Prefetcher:
         if notify and self.on_ready is not None:
             self.on_ready()
 
-    def claim(self, pid, snapshot):
+    def claim(self, pid, snapshot, *, stream_wait=False):
         with self.lock:
             ticket = self.residency.candidates.pop(pid, None)
             self._gauge_locked()
@@ -449,11 +450,14 @@ class H1Prefetcher:
                 return None
             if not self.driver.ready(ticket):
                 self.metrics["prefetch_pending_hit"] += 1
-                self.retire(ticket)
-                return None
-            self._report_locked(ticket)
+                if not stream_wait or not ticket.fenced:
+                    self.retire(ticket)
+                    return None
+                ticket.wait_on_consume = True
+            else:
+                self._report_locked(ticket)
+                self.metrics["prefetch_ready_hit"] += 1
             ticket.state = "claimed"
-            self.metrics["prefetch_ready_hit"] += 1
             return ticket
 
     def wait_for_candidate(self, pid):
@@ -468,6 +472,9 @@ class H1Prefetcher:
         return False
 
     def consume(self, ticket, compute_stream):
+        if ticket.wait_on_consume:
+            # A claimed pending ticket retains the pinned source until retire/collect.
+            compute_stream.wait_event(ticket.copy_done)
         return self.driver.consume(ticket, compute_stream)
 
     def retire(self, ticket):
@@ -481,21 +488,28 @@ class H1Prefetcher:
                 # Retain destination, event and pinned source until DMA ends.
                 ticket.state = "draining"
 
+    def _discard(self, pid, *, wait):
+        with self.lock:
+            ticket = self.tickets.get(pid)
+            if ticket is None or ticket.state in {"claimed", "reclaiming"}:
+                return 0, False
+            if self.residency.candidates.get(pid) is ticket:
+                self.residency.candidates.pop(pid)
+            # Own this unpublished ticket until retire. Concurrent collect must
+            # neither release its fence nor return its bytes during finish().
+            ticket.state = "reclaiming"
+            self._gauge_locked()
+        waited = wait and not self.driver.ready(ticket)
+        if waited:
+            self.driver.finish(ticket)
+        self.retire(ticket)
+        return ticket.nbytes, waited
+
     def discard_candidates(self, pids, *, wait=False, max_bytes=None):
         """Unpublish unused copies and keep their storage fenced until DMA ends."""
         discarded = 0
         for pid in dict.fromkeys(pids):
-            with self.lock:
-                ticket = self.tickets.get(pid)
-                if ticket is None or ticket.state == "claimed":
-                    continue
-                if self.residency.candidates.get(pid) is ticket:
-                    self.residency.candidates.pop(pid)
-                size = ticket.nbytes
-                if wait and not self.driver.ready(ticket):
-                    self.driver.finish(ticket)
-                self.retire(ticket)
-                self._gauge_locked()
+            size, _ = self._discard(pid, wait=wait)
             discarded += size
             if max_bytes is not None and discarded >= max_bytes:
                 break
@@ -506,15 +520,13 @@ class H1Prefetcher:
         protected = set(protected)
         waited = False
         with self.lock:
-            for ticket in list(self.tickets.values()):
-                if pool.available_bytes() >= demand:
-                    break
-                if ticket.pid in protected or ticket.state == "claimed":
-                    continue
-                if not self.driver.ready(ticket):
-                    self.driver.finish(ticket)
-                    waited = True
-                self.retire(ticket)
+            pids = list(self.tickets)
+        for pid in pids:
+            if pool.available_bytes() >= demand:
+                break
+            if pid not in protected:
+                _, synced = self._discard(pid, wait=True)
+                waited |= synced
         return waited
 
     def close(self):

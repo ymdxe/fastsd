@@ -2191,7 +2191,8 @@ class EdgeRunner(Decoding):
         # draft process.  Reinitializing it for every task prevented the
         # cooldown/probe policy from learning that a workload's overlap was
         # consistently wasted, so every task paid the cold-start probe again.
-        ahead_controller = AheadController()
+        fast_validate = validate_chain and self.args.server_sched_mode == "fastsd"
+        ahead_controller = AheadController(beta=self.args.ahead_beta if fast_validate else None)
         for idx, (global_idx, sample) in enumerate(indexed_samples):
             dataset = sample.get("dataset", self.args.dataset)
             request = sample.get("online_request") if online_work is not None else None
@@ -2263,11 +2264,13 @@ class EdgeRunner(Decoding):
                 defer_token_record = token_recorder is not None and self.args.stop_policy == "dataset"
                 pipeline_enabled = bool(getattr(self.args, "enable_pipeline", True))
                 proactive_enabled = bool(getattr(self.args, "enable_proactive_draft", True))
-                ahead_cap = worker_gamma + 1 if specedge else int(getattr(self.args, "ahead_max_tokens", 4))
+                ahead_cap = worker_gamma + 1 if specedge else self.args.ahead_max_tokens
+                probe_generator = None
                 if validate_chain and proactive_enabled:
-                    # The speculative bonus guess is never a proposal. Give it
-                    # a separate stream; only the following gamma rows can be reused.
-                    probe_generator = make_generator(sampling_seed ^ 0x37A9B1D2, sampling_device)
+                    if fast_validate and ahead_cap == 0:
+                        ahead_cap = worker_gamma + 1
+                    if not fast_validate:
+                        probe_generator = make_generator(sampling_seed ^ 0x37A9B1D2, sampling_device)
                     ahead_cap = min(ahead_cap, worker_gamma + 1)
                 overlap_prefill_first_draft = not validate_chain and (
                     timing_protocol or getattr(self.args, "overlap_prefill_first_draft", False))
@@ -2380,7 +2383,7 @@ class EdgeRunner(Decoding):
                 ahead_forward_per_token_s = 0.0
                 draft_step_s = 0.0
                 effective_depths = {}
-                previous_verify_wait_s = 0.0
+                previous_verify_wait_s = ahead_control.wait_s if fast_validate else 0.0
                 reuse_hit_rounds = 0
                 reuse_miss_rounds = 0
                 reuse_miss_not_full_accept_rounds = 0
@@ -2555,6 +2558,14 @@ class EdgeRunner(Decoding):
                             3,
                         )
 
+                    # The first Validate includes prompt prefill. KV victim costs
+                    # and the scheduler need a decode round, not that one-off cost.
+                    if fast_validate and rounds == 0:
+                        draft_lag = local_decode_per_token_s * req_gamma if fresh_decode_tokens else 0.0
+                    elif first_round_draft_ms > 0 and rounds == 0:
+                        draft_lag = draft_elapsed
+                    else:
+                        draft_lag = max(0.0, time.monotonic() - round_start)
                     verify_future = _submit_http_call(
                         verify_executor,
                         _verify_with_ready_time,
@@ -2563,11 +2574,7 @@ class EdgeRunner(Decoding):
                         task_id=task_id,
                         draft_output=payload_tokens,
                         prefix_len=prefix_len,
-                        # For the overlapped first round, this is draft compute only;
-                        # any wait for Prefill happened before Verify submission.
-                        lag=draft_elapsed if first_round_draft_ms > 0 and rounds == 0 else max(
-                            0.0, time.monotonic() - round_start
-                        ),
+                        lag=draft_lag,
                         current_time=time.time(),
                         gamma=req_gamma,
                         transport_rtt=last_transport_rtt,
@@ -2635,7 +2642,10 @@ class EdgeRunner(Decoding):
                                     ahead_rng_state = draft_generator.get_state()
                                 overlap_prefix, overlap_rows = approx_model_cache.generate_with_probs(
                                     overlap_prefix, 1,
-                                    generator=probe_generator if validate_chain and not overlap_tokens else None,
+                                    # Only the branch guess is greedy. Reusable proposals
+                                    # always consume the normal draft RNG and carry q.
+                                    sample_next=not (fast_validate and not overlap_tokens),
+                                    generator=probe_generator if not overlap_tokens else None,
                                 )
                                 overlap_prob_rows.append(overlap_rows[0].detach().float())
                             else:
@@ -2678,7 +2688,12 @@ class EdgeRunner(Decoding):
                     response_delay = max(0.0, response_consumed_at - verify_resp.get("_response_ready_monotonic", response_consumed_at))
                     response_consumption_delay_s += response_delay
                     DIAG.emit("verify_consumed", task_id=task_id, prefix_len=prefix_len, round=rounds, ready_s=verify_resp.get("_response_ready_monotonic"), consumed_s=response_consumed_at, delay_s=response_delay, ahead_steps=len(overlap_tokens))
-                    previous_verify_wait_s = measured_http_total
+                    if fast_validate:
+                        if rounds > 0:
+                            ahead_control.observe_decode_wait(measured_http_total)
+                            previous_verify_wait_s = ahead_control.wait_s
+                    else:
+                        previous_verify_wait_s = measured_http_total
                     ahead_generated_tokens += len(overlap_tokens)
                     if timing_protocol and "cloud_send_time_ns" not in verify_resp:
                         raise RuntimeError("FastSD Verify response omitted cloud_send_time_ns")
@@ -3085,6 +3100,8 @@ class EdgeRunner(Decoding):
                         "TCP/IP, and SSH encapsulation"
                     ),
                 }
+                if fast_validate:
+                    per_task.update(ahead_beta=self.args.ahead_beta)
                 if validate_chain:
                     per_task.update(method=f"{self.args.server_sched_mode}_validate", draft_structure="single_chain",
                                     prefill_protocol="validate_chain", verify_gamma_histogram=effective_depths)

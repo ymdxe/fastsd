@@ -44,7 +44,7 @@ class CudaTPService:
                 raise
 
     def forward(self, manager, model, residuals, proc_ids, pad_token_id,
-                *, is_prefill=False, sample_next=True, prefetched=None, cache_only=False):
+                *, is_prefill=False, sample_next=True, prefetched=None, cache_only=False, logit_lengths=None):
         lengths = [res.numel() for res in residuals]
         if any(length <= 0 for length in lengths):
             raise ValueError("CUDA TP requires nonempty forward residuals")
@@ -53,12 +53,12 @@ class CudaTPService:
         rows = [(pid, length, int(caches[pid].get_seq_length()) if pid in caches else 0,
                  prefetched.get(pid)) for pid, length in zip(proc_ids, lengths, strict=True)]
         tokens = torch.cat([res.to(device=self.device, dtype=torch.long).reshape(-1) for res in residuals])
-        self.send("forward", rows, is_prefill, cache_only)
+        self.send("forward", rows, is_prefill, cache_only, logit_lengths)
         try:
             dist.broadcast(tokens, src=0)
             result = varlen_generate(manager, model, list(tokens.split(lengths)), proc_ids,
                                      pad_token_id, is_prefill=is_prefill, sample_next=sample_next,
-                                     cache_only=cache_only)
+                                     cache_only=cache_only, logit_lengths=logit_lengths)
             self.forwards += 1
             return result
         except BaseException:
@@ -143,7 +143,7 @@ class CudaTPService:
                 if candidate is not None and candidate.tp_ticket_id == ticket_id:
                     retire(pid)
             elif operation == "forward":
-                rows, is_prefill, cache_only = payload
+                rows, is_prefill, cache_only, logit_lengths = payload
                 proc_ids, lengths, positions, ticket_ids = zip(*rows)
                 tokens = torch.empty(sum(lengths), dtype=torch.long, device=self.device)
                 dist.broadcast(tokens, src=0)
@@ -171,7 +171,7 @@ class CudaTPService:
                         caches[pid] = cache
                     varlen_generate(manager, self.model, list(tokens.split(lengths)), proc_ids,
                                     None, is_prefill=is_prefill, sample_next=False, return_results=False,
-                                    cache_only=cache_only)
+                                    cache_only=cache_only, logit_lengths=logit_lengths)
                     self.forwards += 1
                 finally:
                     for lease in leases:

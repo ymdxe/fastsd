@@ -110,6 +110,7 @@ from .scheduler_runtime import (
     ShutdownRequested,
     SinglePlanExecutor,
     TargetSchedulerRuntime,
+    ValidateBatchWindow,
     cancel_prefill_work_items,
     commit_admission_progress,
     make_forward_batch_runner,
@@ -1539,6 +1540,7 @@ class Decoding(ABC):
         if sched_mode not in {"fastsd", "prefetch_driven", "standard_sd", "specedge", "pipeline", "vanilla"}:
             raise ValueError(f"unknown server scheduler: {sched_mode}")
         validate_chain = getattr(self.args, "validate_chain", False)
+        fast_validate = validate_chain and sched_mode == "fastsd"
         specedge_inbox = WorkerInbox() if sched_mode == "specedge" else None
         self.color_print(f"Loading target model: {self.args.target_model}", 3)
         target_model = self._load_target_model_for_service(
@@ -1781,6 +1783,9 @@ class Decoding(ABC):
                            and (not prefetch_driven or is_accelerator(target_model.device)))
         # Distributed CUDA H1 submits copies through the rank coordinator.
         inline_budget_prefetch = use_h1_prefetch and cuda_tp is None and not prefetch_driven
+        # A single non-paged consumer stream can depend directly on the H1 fence.
+        # Paged reclaim and TP need host-visible completion on every shard.
+        stream_wait_h1 = fast_validate and inline_budget_prefetch and tp_size == 1 and not paged and compute_stream is not None
         session_lookahead_requested = bool(getattr(self.args, "prefetch_session_lookahead", False))
         session_lookahead = session_lookahead_requested and inline_budget_prefetch and residency_manager.active
         scheduler_metrics.update(prefetch_session_lookahead_requested=session_lookahead_requested,
@@ -1801,8 +1806,14 @@ class Decoding(ABC):
         active_pids = residency.active
         in_flight = {"plan": None, "job": None}
         eos_releases = set()
+        batch_window = None
+        if fast_validate and self.args.validate_batch_wait_ms and self.args.validate_min_batch_size > 1:
+            batch_window = ValidateBatchWindow(wait_ms=self.args.validate_batch_wait_ms,
+                target=min(self.args.validate_min_batch_size, self.args.batch_size), token_budget=self.args.token_budget)
 
         def cancel_session(pid):
+            if batch_window is not None:
+                batch_window.expected.pop(pid, None)
             removed = set()
             for work_id, item in list(work_items.items()):
                 if item.proc_id != pid or item.finished:
@@ -2070,10 +2081,15 @@ class Decoding(ABC):
             record = residency_manager.get(pid)
             if h1_prefetch is not None and (req.get("task_type") == "verify" or req.get("_planned_h1")):
                 pending_before = scheduler_metrics["prefetch_pending_hit"]
-                ticket = h1_prefetch.claim(pid, snapshot)
+                ticket = h1_prefetch.claim(pid, snapshot, stream_wait=stream_wait_h1)
+                if scheduler_metrics["prefetch_pending_hit"] > pending_before:
+                    kind = req["task_type"]
+                    scheduler_metrics[f"prefetch_{kind}_pending_hit"] += 1
+                    horizon_key = ("prefetch_pending_by_horizon" if kind == "verify"
+                                   else "prefetch_prefill_pending_by_horizon")
+                    bucket = scheduler_metrics[horizon_key].setdefault("1", {"pending": 0})
+                    bucket["pending"] += 1
                 if ticket is not None:
-                    # Completed DMA only: consume records allocation lifetime,
-                    # never inserts a stream wait for a speculative copy.
                     ready_cache = h1_prefetch.consume(ticket, compute_stream)
                     phase_prefetch_tickets.append(ticket)
                     if getattr(ticket, "_trace_id", None) is not None:
@@ -2091,6 +2107,9 @@ class Decoding(ABC):
                     if window_round:
                         DIAG.emit("window_kv_activity", restores=1)
                     residency_manager.counters["prefetch_claimed"] += 1
+                    if ticket.wait_on_consume:
+                        scheduler_metrics["validate_stream_waits"] += 1
+                        return ready_cache
                     kind = req["task_type"]
                     key = f"prefetch_{kind}_ready_hit"
                     scheduler_metrics[key] += 1
@@ -2099,13 +2118,6 @@ class Decoding(ABC):
                     bucket = scheduler_metrics[horizon_key].setdefault("1", {"ready": 0})
                     bucket["ready"] += 1
                     return ready_cache
-                if scheduler_metrics["prefetch_pending_hit"] > pending_before:
-                    kind = req["task_type"]
-                    scheduler_metrics[f"prefetch_{kind}_pending_hit"] += 1
-                    horizon_key = ("prefetch_pending_by_horizon" if kind == "verify"
-                                   else "prefetch_prefill_pending_by_horizon")
-                    bucket = scheduler_metrics[horizon_key].setdefault("1", {"pending": 0})
-                    bucket["pending"] += 1
             if ticket is not None and not ticket.matches(snapshot):
                 transfers.retire(ticket)
                 ticket = None
@@ -2321,8 +2333,15 @@ class Decoding(ABC):
                 # does not appear older than every previously used session.
                 residency_manager.note_used(pid, plan_sequence["tick"])
                 if residency_manager.victim_policy != "lru" and req.get("task_type") in {"prefill", "verify"}:
+                    # Older Validate clients included prefill in lag. Only an
+                    # explicit per-token decode observation is usable at round 0.
+                    if fast_validate and req["prompt"] is not None:
+                        draft_cost = (draft_seconds_per_token(req) * req["gamma"]
+                                      if req.get("local_decode_per_token_s") is not None else 0.0)
+                    else:
+                        draft_cost = req.get("lag", 0.0)
                     residency_manager.note_request_cost(
-                        pid, draft_total_time=req.get("lag", 0.0),
+                        pid, draft_total_time=draft_cost,
                         transport_rtt=req.get("transport_rtt", 0.0))
                 if is_accelerator(target_model.device):
                     preloaded_gpu_pids.add(pid)
@@ -2496,14 +2515,14 @@ class Decoding(ABC):
                         cache = kv_cache_manager._past_key_values.get(pid)
                         if cache is not None:
                             ticket = h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
-                            if ticket is not None and (count_pending or h1_prefetch.driver.ready(ticket)):
+                            if ticket is not None and (count_pending or stream_wait_h1 or h1_prefetch.driver.ready(ticket)):
                                 covered = ticket.nbytes
                     extra += max(0, peak - covered)
                 return extra
 
         def discard_conflicting_prefetch(batch, extra, guard_free):
             """Give live work priority over destinations predicted for other sessions."""
-            if not session_lookahead or not h1_prefetch.reserved_bytes:
+            if not (session_lookahead or fast_validate) or h1_prefetch is None or not h1_prefetch.reserved_bytes:
                 return extra
             deficit = budget_deficit(extra, guard_free)
             if paged:
@@ -2563,7 +2582,7 @@ class Decoding(ABC):
                 # Evict before touching this batch: victims are chosen outside
                 # the active/reserved set and never include a batch pid.
                 if (h1_prefetch is not None and residency_manager.active and (paged or inline_budget_prefetch)
-                        and not batch[0].get("_device_ready_plan")):
+                        and not stream_wait_h1 and not batch[0].get("_device_ready_plan")):
                     for pid in proc_ids:
                         wait_ns = time.time_ns()
                         if h1_prefetch.wait_for_candidate(pid):
@@ -2592,7 +2611,7 @@ class Decoding(ABC):
                     with budget_reclaim_lock:
                         lock_wait_ms = (time.perf_counter() - lock_started) * 1000
                         extra = budget_extra_for(batch)
-                        if session_lookahead and h1_prefetch.reserved_bytes:
+                        if (session_lookahead or fast_validate) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
                             extra = discard_conflicting_prefetch(batch, extra, target_free_memory())
                         with cache_lock:
                             required_free = prefetch_reclaim["required_free"]
@@ -2706,6 +2725,13 @@ class Decoding(ABC):
                     continue
                 pid = req["proc_id"]
                 committed_prefix_tokens[pid] = req["prompt"].copy()
+                if fast_validate and req["validate_tokens"] <= chunk:
+                    # Keep the wire tail intact for rejection and committed-token accounting.
+                    req["_fused_input"] = torch.cat((
+                        req["draft_output"].new_tensor(req["prompt"][:-1]).view(1, -1), req["draft_output"]), dim=1)
+                    continue
+                if fast_validate:
+                    scheduler_metrics["validate_chunked_prompts"] += 1
                 prefix = torch.tensor(req["prompt"][:-1], dtype=torch.long, device=target_model.device)
                 for offset in range(0, prefix.numel(), chunk):
                     part = prefix[offset:offset + chunk]
@@ -2718,6 +2744,8 @@ class Decoding(ABC):
                                   cache_only=True)
                     scheduler_metrics["prefill_forwards"] += 1
                     scheduler_metrics["query_tokens"] += part.numel()
+                    scheduler_metrics["max_validate_query_tokens"] = max(
+                        scheduler_metrics["max_validate_query_tokens"], part.numel())
                 req["_cached_context"] = req["prefix_len"] - 1
             current_batch[:] = batch
 
@@ -2734,6 +2762,9 @@ class Decoding(ABC):
                         transfers.release_cache(owner=pid)
 
             if validate_chain:
+                scheduler_metrics["max_validate_batch_size"] = max(scheduler_metrics["max_validate_batch_size"], len(batch))
+                scheduler_metrics["max_validate_kv_bytes"] = max(
+                    scheduler_metrics["max_validate_kv_bytes"], sum(r["validate_kv_bytes"] for r in batch))
                 prefill_validate_prompts(batch)
             residuals = []
             for req, prefill, reset in zip(batch, prefill_rows, fresh):
@@ -2742,7 +2773,7 @@ class Decoding(ABC):
                     cached_len = req["_cached_context"]
                 else:
                     cached_len = 0 if reset else int(acquire_cache(req).get_seq_length())
-                tokens = req["draft_output"]
+                tokens = req.get("_fused_input", req["draft_output"])
                 if prefill:
                     tokens = tokens[:, cached_len:req["prefix_len"]]
                 elif not req.get("tail_only", False):
@@ -2750,29 +2781,31 @@ class Decoding(ABC):
                 residuals.append(tokens.to(target_model.device))
 
             verify_start = time.perf_counter()
-            gpu_start = gpu_end = None
-            if not all(prefill_rows) and is_accelerator(target_model.device):
-                gpu_start, gpu_end = target_runtime.Event(enable_timing=True), target_runtime.Event(enable_timing=True)
-                gpu_start.record()
             if requested_kv_batch_mode == "varlen":
+                projection = {}
+                if fast_validate:
+                    projection["logit_lengths"] = [req["gamma"] + 1 for req in batch]
                 timed_forward(varlen_generate, kv_cache_manager, target_model, residuals, proc_ids,
-                              tokenizer.pad_token_id, is_prefill=prefill_rows, sample_next=False)
+                              tokenizer.pad_token_id, is_prefill=prefill_rows, sample_next=False, **projection)
             else:
                 timed_forward(kv_cache_manager.forward_residuals, residuals, proc_ids,
                               tokenizer.pad_token_id, prefill_rows, sample_next=False)
-            verify_gpu_ms = None
-            if gpu_end is not None:
-                gpu_end.record()
-                gpu_end.synchronize()
-                verify_gpu_ms = gpu_start.elapsed_time(gpu_end)
+            # timed_forward already measures this exact call when --measure_forward_gpu is set.
+            verify_gpu_ms = forward_measurements[-1] if forward_measurements and not all(prefill_rows) else None
             verify_elapsed = time.perf_counter() - verify_start
             if validate_chain:
                 scheduler_metrics["verify_forwards"] += 1
                 scheduler_metrics["verify_rows"] += len(batch)
-                scheduler_metrics["query_tokens"] += sum(row.numel() for row in residuals)
+                query_tokens = sum(row.numel() for row in residuals)
+                scheduler_metrics["query_tokens"] += query_tokens
+                scheduler_metrics["max_validate_query_tokens"] = max(scheduler_metrics["max_validate_query_tokens"], query_tokens)
+                fused = sum("_fused_input" in req for req in batch)
+                if fused:
+                    scheduler_metrics["fused_validate_forwards"] += 1
+                    scheduler_metrics["fused_validate_rows"] += fused
 
             # ---------- 逐样本接受 / 采样 ---------------------------------
-            for req, residual in zip(batch, residuals):
+            for req in batch:
                 pid = req["proc_id"]
                 prefix_len = req["prefix_len"]
                 if req["task_type"] == "prefill":
@@ -2783,7 +2816,8 @@ class Decoding(ABC):
                     continue
 
                 tail_only = req.get("tail_only", False) or req.get("_chunked_internal", False)
-                x = residual if tail_only else req["draft_output"].to(target_model.device)
+                # Inspect the original wire tokens, not a fused residual with a prompt prefix.
+                x = req["draft_output"]
                 has_bridge_token = req.get("has_bridge_token", False)
                 req_gamma = min(
                     int(getattr(self.args, "max_tokens", 400) or 400),
@@ -2825,7 +2859,7 @@ class Decoding(ABC):
                     )
                 if verify_method == "rejection":
                     if validate_chain:
-                        sparse_ids, sparse_probs = req["_draft_distribution"]
+                        sparse_ids, sparse_probs, validated_q = req["_draft_distribution"]
                     else:
                         sparse_ids, sparse_probs = decode_sparse_block(
                             req.get("draft_prob_block"), device=target_model.device, vocab_size=self.vocab_size,
@@ -2839,6 +2873,7 @@ class Decoding(ABC):
                             pid, req.get("sampling_seed", getattr(self, "seed", 0))
                         ),
                         sample_correction=not bool(req.get("_internal_chunk_nonfinal", False)),
+                        validated_q=validated_q if validate_chain else None,
                     )
                     if accepted_cnt < req_gamma:
                         mismatch_pos = prefix_len + accepted_cnt
@@ -2880,29 +2915,27 @@ class Decoding(ABC):
                     accept_stats[pid][0] += accepted_len - prefix_len
                     accept_stats[pid][1] += req_gamma
                     accept_stats_version[0] += 1
+                final_token = int(new_token.item()) if new_token is not None else None
                 if pid in committed_prefix_tokens:
                     if tail_only:
                         req_tokens = x[0].tolist()
                         draft_start_idx = 1 if has_bridge_token else 0
                         accepted_draft_tokens = req_tokens[draft_start_idx:draft_start_idx + accepted_cnt]
                         committed_prefix_tokens[pid].extend(accepted_draft_tokens)
-                    if new_token is not None:
-                        committed_prefix_tokens[pid].append(int(new_token.item()))
                 else:
                     committed_prefix_tokens[pid] = x[0, :accepted_len].tolist()
-                    if new_token is not None:
-                        committed_prefix_tokens[pid].append(int(new_token.item()))
+                if final_token is not None:
+                    committed_prefix_tokens[pid].append(final_token)
                 if debug_enabled:
                     accepted_cnt = accepted_len - prefix_len
                     mismatch_info = mismatch_pos if mismatch_pos is not None else "none"
                     self.color_print(
                         f"[VERIFY][pid={pid}] prefix_len={prefix_len} accepted={accepted_cnt}/{req_gamma} "
                         f"accepted_len={accepted_len} mismatch_pos={mismatch_info} "
-                        f"new_token={token_repr(int(new_token.item())) if new_token is not None else '<deferred>'}",
+                        f"new_token={token_repr(final_token) if final_token is not None else '<deferred>'}",
                         2,
                     )
 
-                final_token = int(new_token.item()) if new_token is not None else None
                 response_payload = {
                     "accepted": accepted_len,
                     "final_token": final_token,
@@ -3246,7 +3279,8 @@ class Decoding(ABC):
                 max_wait_s=float(getattr(self.args, "scheduler_max_wait_s", 1.0)))
             if device_ready_only:
                 kwargs["backfill"] = True
-            if getattr(self.args, "validate_chain", False):
+            if validate_chain:
+                kwargs["backfill"] = True
                 kwargs["validate_kv_budget"] = validate_kv_budget
             elif getattr(self.args, "target_attention_backend", "sdpa_per_sequence").endswith("_paged"):
                 kwargs["admit_kv"] = paged_admission()
@@ -3296,9 +3330,7 @@ class Decoding(ABC):
         # Earliest predicted horizon for each pid; used to label ready/pending
         # claims with 1/3/5/10-step prefetch lead time.
         prediction_horizon_by_pid = {}
-        # Learned duration of one admitted plan.  Used only to move the
-        # lookahead's priority clock to the expected start of the next plan;
-        # it does not change the scheduler's scoring formula.
+        # Service EWMA drives lookahead timing and FastSD-Validate batch waits.
         forward_time_state = {"seconds": None, "samples": 0}
         prediction_state = {"batch": None}
 
@@ -4002,6 +4034,11 @@ class Decoding(ABC):
                     if target_eos:
                         eos_releases.add(item.proc_id)
                         lifecycle.release(item.proc_id)
+                    elif batch_window is not None:
+                        decode_s = draft_seconds_per_token(item.request) * item.original_gamma
+                        if decode_s > 0:
+                            rtt = _safe_float(item.request.get("transport_rtt"))
+                            batch_window.expected[item.proc_id] = time.monotonic() + decode_s + rtt
                     response_queues[item.response_key or item.proc_id].put(response)
                 else:
                     # An all-accepted internal chunk is still one logical
@@ -4167,9 +4204,9 @@ class Decoding(ABC):
                         draft_tokens = draft_output[:, offset:offset + gamma]
                     else:
                         draft_tokens = draft_output[:, req["prefix_len"]:req["prefix_len"] + gamma]
-                    validate_candidate_support(draft_tokens, sparse_ids, sparse_probs)
+                    q = validate_candidate_support(draft_tokens, sparse_ids, sparse_probs)
                     if validate_chain:
-                        req["_draft_distribution"] = sparse_ids, sparse_probs
+                        req["_draft_distribution"] = sparse_ids, sparse_probs, q
                 return req
             except (TypeError, ValueError, KeyError) as exc:
                 response_key = req.get("response_key", req.get("proc_id")) if isinstance(req, dict) else None
@@ -4225,6 +4262,9 @@ class Decoding(ABC):
             # token upload.  Keep that timestamp as the scheduler wait origin;
             # falling back to worker ingress preserves the legacy request path.
             arrival_monotonic = req.get("arrival_monotonic_s")
+            if fast_validate and "_diag_http_queue_mono_ns" in req:
+                # Include ingress and sparse decoding time in the oldest-ready cap.
+                arrival_monotonic = req["_diag_http_queue_mono_ns"] / 1e9
             try:
                 arrival_monotonic = float(arrival_monotonic)
             except (TypeError, ValueError, OverflowError):
@@ -4232,6 +4272,8 @@ class Decoding(ABC):
             if arrival_monotonic is None or not math.isfinite(arrival_monotonic):
                 arrival_monotonic = time.monotonic()
             req["server_enqueue_monotonic"] = arrival_monotonic
+            if batch_window is not None:
+                batch_window.expected.pop(req["proc_id"], None)
             # Priority scores use wall-clock ``current_time``; keep the
             # monotonic timestamp separately for queue latency diagnostics.
             req["current_time"] = time.time()
@@ -4337,6 +4379,24 @@ class Decoding(ABC):
                         scheduler_metrics["packed_attention_by_device"] = dict(zip(map(str, tp_devices), shards))
                 self.persist_target_metrics(status)
 
+        def batch_deadline():
+            ready = [item for item in task_queues.iter_items() if item.state == "ready" and not item.finished]
+            deadline = batch_window.deadline(ready, time.monotonic(), forward_time_state["seconds"] or 0.0)
+            if (deadline and h1_prefetch is not None and residency_manager.active
+                    and transfers.enabled and transfers.mode == "overlap"):
+                # Only queue a worker intent. No lookahead, reclamation or copy waits
+                # on the scheduler thread while the accelerator is idle.
+                spare = validate_kv_budget - residency_manager.used_bytes() - h1_prefetch.reserved_bytes
+                cold = []
+                for item in ready:
+                    record = residency_manager.get(item.proc_id)
+                    if record is not None and record.state == CPU_RESIDENT and record.nbytes <= spare:
+                        cold.append(item.proc_id)
+                        spare -= record.nbytes
+                if cold and h1_prefetch.submit(cold):
+                    scheduler_metrics["validate_wait_prefetch_intents"] += 1
+            return deadline
+
         def maintain_scheduler():
             flush_session_releases()
             snapshot_scheduler()
@@ -4354,12 +4414,22 @@ class Decoding(ABC):
             if validate_chain:
                 validate_config = dict(method=f"{sched_mode}_validate", verify_method="rejection",
                     scheduler="dynamic_fifo" if specedge_inbox is not None else "wrr",
-                    prefill_protocol="validate_chain", phase_order="serial_cache_only_then_batched_verify",
+                    prefill_protocol="validate_chain",
+                    phase_order="fused_validate" if fast_validate else "serial_cache_only_then_batched_verify",
                     admission_limit="batch_tokens_kv", effective_token_budget=self.args.token_budget,
+                    validate_kv_budget_bytes=validate_kv_budget,
                     batch_size=self.args.batch_size, enable_latency_priority=self.args.enable_latency_priority,
                     gamma_adaptation=False, draft_structure="single_chain")
-                scheduler_metrics.update(validate_config, prefill_forwards=0,
+                scheduler_metrics.update(validate_config, prefill_forwards=0, max_validate_batch_size=0,
+                                         max_validate_query_tokens=0, max_validate_kv_bytes=0,
                                          verify_forwards=0, verify_rows=0, query_tokens=0)
+                if fast_validate:
+                    scheduler_metrics.update(fused_validate_forwards=0, fused_validate_rows=0,
+                                             validate_chunked_prompts=0, validate_batch_waits=0,
+                                             validate_batch_timeouts=0, validate_batch_wait_ms_total=0.0,
+                                             validate_wait_prefetch_intents=0, validate_stream_waits=0,
+                                             validate_batch_wait_ms=self.args.validate_batch_wait_ms,
+                                             validate_min_batch_size=self.args.validate_min_batch_size)
             if residency_manager.active and not prefetch_driven:
                 scheduler_metrics["kv_offload_policy"] = "budget"
             if inline_budget_prefetch:
@@ -4569,6 +4639,7 @@ class Decoding(ABC):
                 terminate_unrunnable=terminate_pending_work,
                 wake_event=wake_event,
                 maintenance=maintain_scheduler,
+                batch_deadline=batch_deadline if batch_window is not None else None,
                 build_shutdown_plan=(lambda: None if snapshot_stop_requested() else
                                      build_plan())
                 if session_lookahead else None,

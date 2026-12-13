@@ -164,11 +164,13 @@ class KVCacheModel():
 
     @torch.no_grad()
     def generate_with_probs(
-        self, input: torch.Tensor, gamma: int, *, generator: torch.Generator | None = None
+        self, input: torch.Tensor, gamma: int, *, generator: torch.Generator | None = None,
+        sample_next: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate draft tokens and return the exact q row used for each one."""
 
-        output, rows = self._generate_with_kvcache(input, gamma, return_prob_rows=True, generator=generator)
+        output, rows = self._generate_with_kvcache(input, gamma, return_prob_rows=True,
+                                                 generator=generator, sample_next=sample_next)
         return output, rows
     
     @torch.no_grad()

@@ -148,6 +148,7 @@ tests/*
 !tests/test_scheduler_runtime.py
 !tests/test_specedge_scheduler*.py
 !tests/test_speculative_sampling.py
+!tests/test_validate_fused.py
 docs/*
 !docs/SPECEDGE_SCHEDULER_BASELINE.md
 !docs/fastsd_final_experiments.md

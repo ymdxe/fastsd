@@ -708,6 +708,9 @@ def plan_iteration(
             peak = item.request["validate_kv_bytes"]
             if used_kv + peak > validate_kv_budget:
                 seal_reason = "kv_budget"
+                if backfill:
+                    reserved.add(item.work_id)
+                    continue
                 break
             used_kv += peak
         if admit_kv is not None and not admit_kv(item, sl):
