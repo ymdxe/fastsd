@@ -355,7 +355,7 @@ class ResidencyManager:
         with self.lock:
             return sum(1 for r in self.records.values() if r.state == CPU_RESIDENT)
 
-    def predict_sessions(self, limit, *, now, next_forward_at, in_flight=(), exclude=(), cpu_only=False):
+    def predict_sessions(self, limit, *, now, next_forward_at, in_flight=(), exclude=(), cpu_only=False, fifo=False):
         """Rank known sessions by when their next proposal might reach target."""
         if limit <= 0:
             return []
@@ -369,7 +369,10 @@ class ResidencyManager:
                     continue
                 last_response = next_forward_at if record.pid in in_flight else record.last_used_time
                 expected_arrival = last_response + record.draft_total_time + record.transport_rtt
-                candidates.append((max(now, expected_arrival), -record.last_used_time, record.pid))
+                if fifo:
+                    candidates.append((expected_arrival, record.pid, record.pid))
+                else:
+                    candidates.append((max(now, expected_arrival), -record.last_used_time, record.pid))
         candidates.sort(key=lambda candidate: candidate[:2])
         return [pid for _, _, pid in candidates[:limit]]
 

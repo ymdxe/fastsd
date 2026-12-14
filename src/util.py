@@ -583,8 +583,9 @@ def parse_arguments(*, target_tokenizer_only=False):
             parser.error("--validate_chain token budget must fit the bridge and all draft tokens")
         if args.server_sched_mode == "fastsd" and args.kv_prefetch and args.kv_prefetch_implementation != "h1":
             parser.error("FastSD-Validate requires H1 when prefetch is enabled")
-        if args.batch_planner or args.freeze_prefetch_batch or args.scheduler_policy != "legacy":
-            parser.error("--validate_chain uses the native FastSD WRR or SpecEdge FIFO planner")
+        fifo_ablation = fast_validate and args.scheduler_policy == "fifo" and args.kv_prefetch
+        if args.batch_planner or args.freeze_prefetch_batch or not (args.scheduler_policy == "legacy" or fifo_ablation):
+            parser.error("--validate_chain requires native WRR/SpecEdge or FastSD FIFO with H1")
         args.pipeline_gamma_adapt = False
     if args.server_sched_mode == "specedge":
         if args.kv_residency_budget_mb and args.kv_residency_activation == "bypass":
@@ -603,7 +604,7 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("--freeze_prefetch_batch requires the FastSD scheduler with prefetch enabled")
     if args.prefetch_session_lookahead and (args.server_sched_mode != "fastsd" or not args.kv_prefetch
                                           or args.freeze_prefetch_batch or args.batch_planner):
-        parser.error("--prefetch_session_lookahead requires live Robin admission with KV prefetch enabled")
+        parser.error("--prefetch_session_lookahead requires live FastSD admission with KV prefetch enabled")
     if args.batch_planner and (args.server_sched_mode != "fastsd" or args.freeze_prefetch_batch):
         parser.error("--batch_planner standard_sd_fifo requires FastSD without frozen batches")
     if args.server_sched_mode == "prefetch_driven":

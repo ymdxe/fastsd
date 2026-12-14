@@ -1768,11 +1768,13 @@ class Decoding(ABC):
         if prefetch_driven and not residency_manager.active:
             raise ValueError("prefetch_driven requires a positive residency budget and KV offloading")
         plan_sequence = {"tick": 0}
+        validate_fifo = fast_validate and self.args.scheduler_policy == "fifo"
+        decision_samples = {"plan_ms": [], "lookahead_ms": []}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
         fastsd_prefetch = (sched_mode == "fastsd" or prefetch_driven) and prefetch_requested
         scheduler_metrics["kv_prefetch_requested"] = prefetch_requested
         if fifo_planner or sched_mode == "fastsd":
-            scheduler_metrics["batch_planner"] = "standard_sd_fifo" if fifo_planner else "robin"
+            scheduler_metrics["batch_planner"] = "standard_sd_fifo" if fifo_planner else ("fifo" if validate_fifo else "robin")
         if not prefetch_requested:
             scheduler_metrics.update(kv_prefetch_effective_mode="disabled", predictive_kv_prefetch=False)
         prefetch_implementation = (
@@ -3306,7 +3308,11 @@ class Decoding(ABC):
             else:
                 plan = plan_iteration(queues, now=planning_time, **kwargs)
             metric = "lookahead_ms" if DIAG.context.plan_kind.startswith("lookahead") else "plan_ms"
-            value = (time.perf_counter() - started) * 1000.0
+            # Time queue sort, snapshot, projection and selection, never KV boundary I/O.
+            value = (time.perf_counter() - boundary_done) * 1000.0
+            if fast_validate:
+                decision_samples[metric].append((time.time_ns(), value, in_flight["job"] is not None,
+                                                 len(plan.selected_work_ids)))
             scheduler_metrics[metric + "_total"] = scheduler_metrics.get(metric + "_total", 0) + value
             scheduler_metrics[metric + "_count"] = scheduler_metrics.get(metric + "_count", 0) + 1
             scheduler_metrics[metric + "_max"] = max(scheduler_metrics.get(metric + "_max", 0), value)
@@ -3631,13 +3637,13 @@ class Decoding(ABC):
                 # slots for likely future proposals from known sessions.
                 excluded = {item.proc_id for item in first_lookahead._all_items}
                 excluded.update(item.proc_id for item in task_queues.iter_items()
-                                if item.task_type == "prefill" and not item.finished)
+                                if (validate_fifo or item.task_type == "prefill") and not item.finished)
                 excluded.update(lifecycle.pending)
                 excluded.update(eos_releases)
                 forecast = residency_manager.predict_sessions(
                     first_lookahead.max_num_seqs - first_lookahead.slots_consumed,
                     now=now, next_forward_at=planning_time, in_flight=job.reserved_pids, exclude=excluded,
-                    cpu_only=fast_validate)
+                    cpu_only=fast_validate, fifo=validate_fifo)
                 session_hints = [pid for pid in forecast if pid not in job.reserved_pids
                                  and residency_manager.state_of(pid) == CPU_RESIDENT]
                 scheduler_metrics["prefetch_session_predictions"] += len(session_hints)
@@ -4454,7 +4460,8 @@ class Decoding(ABC):
             scheduler_metrics["kv_eos_releases"] = 0
             if validate_chain:
                 validate_config = dict(method=f"{sched_mode}_validate", verify_method="rejection",
-                    scheduler="dynamic_fifo" if specedge_inbox is not None else "wrr",
+                    scheduler="dynamic_fifo" if specedge_inbox is not None else ("fifo" if validate_fifo else "wrr"),
+                    prediction_policy=self.args.scheduler_policy if fastsd_prefetch else "disabled",
                     prefill_protocol="validate_chain",
                     phase_order="fused_validate" if fast_validate else "serial_cache_only_then_batched_verify",
                     admission_limit="batch_tokens_kv", effective_token_budget=self.args.token_budget,
@@ -4466,6 +4473,8 @@ class Decoding(ABC):
                                          verify_forwards=0, verify_rows=0, query_tokens=0)
                 if fast_validate:
                     scheduler_metrics.update(fused_validate_forwards=0, fused_validate_rows=0,
+                                             plan_ms_total=0.0, plan_ms_count=0, plan_ms_max=0.0,
+                                             lookahead_ms_total=0.0, lookahead_ms_count=0, lookahead_ms_max=0.0,
                                              validate_chunked_prompts=0, validate_batch_waits=0,
                                              validate_batch_timeouts=0, validate_batch_wait_ms_total=0.0,
                                              validate_wait_prefetch_intents=0, validate_stream_waits=0,
@@ -4662,9 +4671,10 @@ class Decoding(ABC):
                 admission_planner = build_prefetch_driven_plan
                 prefetch_callback = predict_prefetch_driven_batch
             else:
+                # FIFO must not let a hot row overtake a cold head.
                 admission_planner = (build_standard_sd_plan if fifo_planner else
                                      build_prefetch_driven_plan if freeze_prefetch_batch else
-                                     build_device_ready_plan if session_lookahead else build_plan)
+                                     build_device_ready_plan if session_lookahead and not validate_fifo else build_plan)
                 prefetch_callback = refresh_prefetch
             # The KV prefetch thread is started lazily by the residency
             # manager, on the first BYPASS -> ACTIVE transition.
@@ -4734,6 +4744,13 @@ class Decoding(ABC):
             if specedge_inbox is not None:
                 scheduler_metrics["prefetch_bytes"] = transfers.metrics["speculative_submitted_bytes"]
                 scheduler_metrics["demand_restore_bytes"] = transfers.metrics["h2d_bytes"]
+            if fast_validate:
+                # Sort once at shutdown. Raw samples permit exact window/drain separation.
+                scheduler_metrics["decision_samples"] = decision_samples
+                scheduler_metrics["decision_fields"] = ["end_ns", "ms", "in_flight", "selected"]
+                for metric, samples in decision_samples.items():
+                    durations = sorted(row[1] for row in samples)
+                    scheduler_metrics[metric + "_p95"] = durations[(95 * len(durations) - 1) // 100] if durations else None
             scheduler_metrics["cache_transfers"] = dict(transfers.metrics)
             scheduler_metrics["prefetch_bytes_by_horizon"] = dict(transfers.metrics["prefetch_bytes_by_horizon"])
             scheduler_metrics["kv_residency"] = residency_manager.stats()

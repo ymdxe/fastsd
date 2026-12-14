@@ -1146,6 +1146,9 @@ class CacheTransferManager:
         if completed and ticket.ready_observed_at is None:
             ticket.ready_observed_at = ticket.completed_at
         if completed:
+            if elapsed:
+                key = "kv_transfer_" + ticket.direction + "_peak_bytes_per_s"
+                self.metrics[key] = max(self.metrics.get(key, 0), ticket.transfer_rate_bytes_per_s)
             self.metrics["kv_transfer_samples"] += 1
             self.metrics["kv_transfer_total_s"] += elapsed
             self.metrics["kv_transfer_avg_s"] = self.metrics["kv_transfer_total_s"] / self.metrics["kv_transfer_samples"]

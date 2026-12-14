@@ -399,7 +399,11 @@ class H1Prefetcher:
                           copy_sizes_bytes=getattr(ticket, "copy_sizes_bytes", None),
                           destination_identity=id(ticket.destination_cache), **fields)
                 DIAG.gpu_span("kv_copy", ticket.copy_start, ticket.copy_done, **fields)
-            self.metrics["prefetch_copy_ms"] += self.driver.copy_ms(ticket)
+            elapsed_ms = self.driver.copy_ms(ticket)
+            if elapsed_ms:
+                self.metrics["prefetch_peak_bytes_per_s"] = max(
+                    self.metrics.get("prefetch_peak_bytes_per_s", 0), ticket.submitted_bytes * 1000 / elapsed_ms)
+            self.metrics["prefetch_copy_ms"] += elapsed_ms
             self.metrics["prefetch_copy_count"] += 1
             self.metrics["prefetch_async_completed"] = self.metrics.get("prefetch_async_completed", 0) + 1
             ticket.reported = True
