@@ -33,6 +33,7 @@ from transformers.cache_utils import DynamicCache
 from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from .util import norm_logits, sample
+from .speculative_sampling import sample_with_generator
 from .cache_views import dynamic_cache_from_views, reusable_cache_buffers
 from .attention_backend import (
     PACKED_BACKENDS, PAGED_BACKENDS, PackedAttentionWorkspace, PagedAttentionWorkspace,
@@ -116,10 +117,11 @@ def _varlen_generate(
     pad_token_id,   # signature parity with KVCacheModel_batching.generate; unused
     is_prefill: bool | Sequence[bool] = False,
     input_lens=None,  # signature parity; unused (no padding in this path)
-    sample_next: bool = True,
+    sample_next: bool | Sequence[bool] = True,
     return_results: bool = True,
     cache_only: bool = False,
     logit_lengths: Sequence[int] | None = None,
+    generators: Sequence[torch.Generator | None] | None = None,
 ):
     """Padding-free forward for one mixed batch.
 
@@ -139,6 +141,18 @@ def _varlen_generate(
         raise ValueError("proc_ids must be unique within a varlen batch")
     if any(res.numel() == 0 for res in residuals):
         raise ValueError("each varlen residual must contain at least one token")
+    if isinstance(sample_next, bool):
+        sample_flags = [sample_next] * len(proc_ids)
+    else:
+        sample_flags = [bool(flag) for flag in sample_next]
+        if len(sample_flags) != len(proc_ids):
+            raise ValueError("sample_next must match proc_ids length")
+    if generators is None:
+        row_generators = [None] * len(proc_ids)
+    else:
+        row_generators = list(generators)
+        if len(row_generators) != len(proc_ids):
+            raise ValueError("generators must match proc_ids length")
 
     vocab_size = kv_manager.vocab_size
     temperature = kv_manager._temperature
@@ -378,7 +392,7 @@ def _varlen_generate(
             positions = [pos for (_, e, _), n in zip(seq_ranges, head_lengths) for pos in range(e - n, e)]
             head_input = head_input[positions]
     logits = model.lm_head(head_input)
-    greedy_ar = (kv_manager.bounded_probabilities and all(prefill_rows) and not sample_next
+    greedy_ar = (kv_manager.bounded_probabilities and all(prefill_rows) and not any(sample_flags)
                  and getattr(kv_manager, 'greedy_ar', False))
     if not return_results:
         # Peer ranks participate in the LM head collective and retain KV only.
@@ -391,6 +405,7 @@ def _varlen_generate(
         logits_by_row = logits.split(head_lengths)
 
     # ---- 3. write back per-proc probability history -----------------------
+    exact_top_k = bool(getattr(kv_manager, "_exact_top_k", False))
     new_x = []
     for i, pid in enumerate(proc_ids):
         s, e, cached_len = seq_ranges[i]
@@ -398,15 +413,21 @@ def _varlen_generate(
         if greedy_ar:
             new_x.append(torch.cat([flat_parts[i], next_tokens[i:i + 1]], dim=0))
             continue
-        logits_i = norm_logits(logits_by_row[i], temperature, top_k, top_p).unsqueeze(0)
+        logits_i = norm_logits(
+            logits_by_row[i], temperature, top_k, top_p, exact_top_k=exact_top_k
+        ).unsqueeze(0)
         row_start = cached_len + seq_len - head_lengths[i]
         kv_manager.store_probabilities(pid, logits_i, row_start, prefill=prefill_rows[i])
 
-        sampled = (
-            sample(logits_i[0, -1:, :])
-            if sample_next
-            else torch.argmax(logits_i[0, -1:, :], dim=-1, keepdim=True)
-        )
+        if sample_flags[i]:
+            gen = row_generators[i]
+            sampled = (
+                sample_with_generator(logits_i[0, -1:, :], generator=gen)
+                if gen is not None
+                else sample(logits_i[0, -1:, :])
+            )
+        else:
+            sampled = torch.argmax(logits_i[0, -1:, :], dim=-1, keepdim=True)
         next_tokens_1d = sampled.reshape(-1)
         new_x.append(torch.cat([flat_parts[i], next_tokens_1d], dim=0))
 
@@ -416,12 +437,13 @@ def _varlen_generate(
 @torch.no_grad()
 def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                     is_prefill=False, input_lens=None, sample_next=True, return_results=True,
-                    cache_only=False, logit_lengths=None):
+                    cache_only=False, logit_lengths=None, generators=None):
     # The executor owns a manager exclusively. Fence even a partially failed
     # forward before scratch can be reused or released on another stream.
     try:
         return _varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
-                                is_prefill, input_lens, sample_next, return_results, cache_only, logit_lengths)
+                                is_prefill, input_lens, sample_next, return_results, cache_only,
+                                logit_lengths, generators=generators)
     finally:
         paged_caches = getattr(kv_manager, '_paged_in_use', ())
         if paged_caches:

@@ -1,16 +1,19 @@
+from collections.abc import Sequence
 import torch
 from .util import norm_logits, sample
 from .cache_views import dynamic_cache_from_views
 from .probability_window import append_rows, select_rows, crop_rows
 from .attention_backend import validate_attention_backend
+from .speculative_sampling import sample_with_generator
 
 class KVCacheModel_batching():
     def __init__(self, model: torch.nn.Module, temperature: float = 1, top_k: int = 0, top_p: float = 0,
-                 *, attention_backend: str = 'sdpa_per_sequence') -> None:
+                 *, attention_backend: str = 'sdpa_per_sequence', exact_top_k: bool = False) -> None:
         self._model = model
         self._temperature = temperature
         self._top_k = top_k
         self._top_p = top_p
+        self._exact_top_k = bool(exact_top_k)
 
         # KV cache and prob history indexed by proc_id
         self._past_key_values = {}
@@ -38,7 +41,11 @@ class KVCacheModel_batching():
     def probability_rows(self, pid, start, end):
         return select_rows(self._prob_history.get(pid), self._prob_start.get(pid, 0), start, end)
 
-    def reset(self, proc_id: int):
+    def cached_length(self, proc_id) -> int:
+        cache = self._past_key_values.get(proc_id)
+        return 0 if cache is None else int(cache.get_seq_length())
+
+    def reset(self, proc_id):
         self._past_key_values.pop(proc_id, None)
         self._prob_history.pop(proc_id, None)
         self._prob_start.pop(proc_id, None)
@@ -74,8 +81,10 @@ class KVCacheModel_batching():
                 for row, length, token in zip(input_ids, input_lens, next_tokens)]
 
     @torch.no_grad()
-    def rollback(self, proc_id: int, end_pos: int):
-        self._past_key_values[proc_id].crop(end_pos)
+    def rollback(self, proc_id, end_pos: int):
+        cache = self._past_key_values.get(proc_id)
+        if cache is not None:
+            cache.crop(end_pos)
         self._prob_history[proc_id], self._prob_start[proc_id] = crop_rows(
             self._prob_history.get(proc_id), self._prob_start.get(proc_id, 0), end_pos,
             boundary_only=self.bounded_probabilities,
@@ -113,8 +122,31 @@ class KVCacheModel_batching():
         return [next_tokens[i] for i in continued], [residuals[i].numel() for i in continued]
 
     @torch.no_grad()
-    def forward_residuals(self, residuals, proc_ids, pad_token_id, prefill_rows, sample_next):
+    def forward_residuals(
+        self,
+        residuals,
+        proc_ids,
+        pad_token_id,
+        prefill_rows,
+        sample_next: bool | Sequence[bool],
+        *,
+        generators: Sequence[torch.Generator | None] | None = None,
+    ):
         """Run one padded forward with an independent prefix and query length per row."""
+        if not residuals:
+            return []
+        if isinstance(sample_next, bool):
+            sample_flags = [sample_next] * len(proc_ids)
+        else:
+            sample_flags = [bool(flag) for flag in sample_next]
+            if len(sample_flags) != len(proc_ids):
+                raise ValueError("sample_next must match proc_ids length")
+        if generators is None:
+            row_generators = [None] * len(proc_ids)
+        else:
+            row_generators = list(generators)
+            if len(row_generators) != len(proc_ids):
+                raise ValueError("generators must match proc_ids length")
         inputs = torch.nn.utils.rnn.pad_sequence(
             [row.reshape(-1) for row in residuals], batch_first=True, padding_value=pad_token_id)
         lengths = [row.numel() for row in residuals]
@@ -161,8 +193,16 @@ class KVCacheModel_batching():
             self._past_key_values[pid] = dynamic_cache_from_views(layers)
             first = length - 1 if prefill and self.bounded_probabilities else 0
             logits = output.logits[i, first:length, :self.vocab_size].float()
-            probs = norm_logits(logits, self._temperature, self._top_k, self._top_p)
+            probs = norm_logits(
+                logits, self._temperature, self._top_k, self._top_p,
+                exact_top_k=self._exact_top_k,
+            )
             self.store_probabilities(pid, probs.unsqueeze(0), cached + first, prefill=prefill)
             last = probs[-1:]
-            next_tokens.append(sample(last) if sample_next else last.argmax(dim=-1, keepdim=True))
+            if sample_flags[i]:
+                gen = row_generators[i]
+                next_tok = sample_with_generator(last, generator=gen) if gen is not None else sample(last)
+            else:
+                next_tok = last.argmax(dim=-1, keepdim=True)
+            next_tokens.append(next_tok)
         return next_tokens

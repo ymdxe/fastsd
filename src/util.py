@@ -264,6 +264,36 @@ def parse_arguments(*, target_tokenizer_only=False):
         help='in-process CPU draft thread count; use 32 for latency or 8 for each 4x8 worker',
     )
     parser.add_argument(
+        '--edge_batch_size',
+        type=int,
+        default=1,
+        help='micro-batch size for shared edge draft engine; 1 keeps legacy per-process workers',
+    )
+    parser.add_argument(
+        '--edge_batch_wait_ms',
+        type=float,
+        default=5.0,
+        help='max coalesce wait in ms before dispatching a partial edge draft batch (work-conserving)',
+    )
+    parser.add_argument(
+        '--edge_batch_workers',
+        type=int,
+        default=0,
+        help='number of shared edge draft engine processes when --edge_batch_size > 1 (0 uses 1)',
+    )
+    parser.add_argument(
+        '--edge_batch_token_budget',
+        type=int,
+        default=2048,
+        help='maximum total residual tokens per batched edge draft forward',
+    )
+    parser.add_argument(
+        '--edge_max_inflight_per_slot',
+        type=int,
+        default=1,
+        help='maximum concurrent in-flight requests per logical edge slot (requires --edge_batch_size > 1 when > 1)',
+    )
+    parser.add_argument(
         '--stop_policy',
         type=str,
         default='dataset',
