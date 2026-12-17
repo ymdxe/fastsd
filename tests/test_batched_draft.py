@@ -795,6 +795,72 @@ class BatchedDraftTests(unittest.TestCase):
                 info_wide = pin_worker_numa(0, 4, 32, node_root=root)
                 self.assertEqual(info_wide["cpu_count"], 40)
 
+    def test_sigterm_flushes_stats_without_failing_live_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(sys, "argv", [
+                "test", "--exp_name", temp, "--edge_use_cpu", "--edge_threads", "1",
+                "--edge_batch_size", "4", "--edge_batch_wait_ms", "0", "--num_drafts", "1",
+                "--verify_method", "rejection", "--temp", "0.7", "--top_p", "0", "--top_k", "4",
+                "--draft_top_k", "4",
+            ]):
+                args = parse_arguments()
+            args.vocab_size = 32
+            draft_model = _tiny_llama(seed=73)
+            slot_started = threading.Event()
+            release_slot = threading.Event()
+            slot_errors: list[BaseException] = []
+
+            class _SigtermExit(BaseException):
+                pass
+
+            runner = object.__new__(EdgeRunner)
+            runner.args = args
+            runner.color_print = lambda *_a, **_kw: None
+            runner._load_draft_model = lambda *_a, **_kw: draft_model
+
+            def fake_slot(_tok, _pid, *_a, draft_engine=None, **_kw):
+                slot_started.set()
+                try:
+                    fut = draft_engine.submit_round("s0", torch.tensor([[1, 2, 3]]), 2)
+                    fut.result(timeout=5.0)
+                    release_slot.wait(timeout=5.0)
+                except BaseException as exc:
+                    slot_errors.append(exc)
+
+            runner.run_draft_process_http = fake_slot
+            captured_handlers: dict[int, object] = {}
+
+            def fake_signal(sig, handler):
+                prev = captured_handlers.get(sig, lambda *_a: None)
+                captured_handlers[sig] = handler
+                return prev
+
+            def trigger_sigterm():
+                self.assertTrue(slot_started.wait(timeout=5.0))
+                time.sleep(0.05)
+                handler = captured_handlers.get(getattr(sys.modules["signal"], "SIGTERM", 15))
+                if callable(handler):
+                    handler(15, None)
+
+            t = threading.Thread(target=trigger_sigterm, daemon=True)
+            t.start()
+            with (
+                patch("edge.edge.configure_torch_threads"),
+                patch("edge.edge.signal.getsignal", return_value=lambda *_a: None),
+                patch("edge.edge.signal.signal", side_effect=fake_signal),
+                patch("edge.edge.os._exit", side_effect=_SigtermExit),
+            ):
+                with self.assertRaises(_SigtermExit):
+                    runner.run_draft_engine_process(None, 0, [0])
+            release_slot.set()
+            t.join(timeout=5.0)
+
+            stats = json.loads((Path(temp) / "edge_batch_stats_worker0.json").read_text(encoding="utf-8"))
+            self.assertTrue(stats["terminated_by_signal"])
+            self.assertGreaterEqual(stats["rounds_run"], 1)
+            self.assertEqual(slot_errors, [])
+            self.assertEqual(list(Path(temp).glob("failed_requests_proc*.jsonl")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

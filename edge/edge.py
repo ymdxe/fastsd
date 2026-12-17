@@ -2341,12 +2341,20 @@ class EdgeRunner(Decoding):
         finally:
             terminated = term_event.is_set()
             _flush_stats(timeout=1.5 if terminated else None, terminated=terminated)
-            engine.close(timeout=2.0 if terminated else 30.0)
+            if terminated:
+                # Exit immediately after flushing stats without closing the
+                # engine or triggering Python ThreadPoolExecutor teardown;
+                # otherwise live daemon slot threads wake up with shutdown
+                # RuntimeErrors and append spurious post-cutoff failure rows.
+                for stream in (sys.stdout, sys.stderr):
+                    try:
+                        stream.flush()
+                    except Exception:
+                        pass
+                os._exit(0)
+            engine.close(timeout=30.0)
             if install_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
-
-        if term_event.is_set():
-            return
 
         if errors:
             pid, exc = errors[0]
