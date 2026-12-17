@@ -294,6 +294,12 @@ def parse_arguments(*, target_tokenizer_only=False):
         help='maximum concurrent in-flight requests per logical edge slot (requires --edge_batch_size > 1 when > 1)',
     )
     parser.add_argument(
+        '--edge_pin_numa',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='pin each shared CPU edge draft engine process to a local NUMA node before loading weights (Linux only)',
+    )
+    parser.add_argument(
         '--stop_policy',
         type=str,
         default='dataset',
@@ -321,20 +327,38 @@ def parse_arguments(*, target_tokenizer_only=False):
         "--arrival_distribution",
         type=str,
         default="immediate",
-        choices=["immediate", "poisson"],
+        choices=["immediate", "poisson", "staggered_rr", "staggered_poisson"],
         help="dataset request arrival process at the edge",
     )
     parser.add_argument(
         "--arrival_rate",
         type=float,
         default=1.0,
-        help="aggregate Poisson arrival rate in requests/second across all draft GPUs",
+        help="aggregate arrival rate in requests/second across all draft workers",
     )
     parser.add_argument(
         "--arrival_seed",
         type=int,
         default=1234,
-        help="seed for the global Poisson arrival timeline",
+        help="seed for the global arrival timeline",
+    )
+    parser.add_argument(
+        "--arrival_min_gap_s",
+        type=float,
+        default=0.0,
+        help="minimum global gap in seconds between consecutive paced arrivals",
+    )
+    parser.add_argument(
+        "--arrival_min_gap_ratio",
+        type=float,
+        default=None,
+        help="minimum global gap as a fraction of 1/arrival_rate (default depends on paced mode)",
+    )
+    parser.add_argument(
+        "--arrival_jitter_ratio",
+        type=float,
+        default=0.0,
+        help="bounded uniform jitter fraction in [0, 0.25] for staggered_rr arrivals",
     )
     parser.add_argument(
         "--measure_energy",
@@ -731,13 +755,17 @@ def norm_logits(
     if exact_top_k and top_k > 0:
         k = min(int(top_k), logits.shape[-1])
         values, indices = torch.topk(logits, k=k, dim=-1)
+        # Rejection-mode draft distributions deliberately omit top-p.  Running
+        # softmax only over the k surviving entries avoids exponentiating tens
+        # of thousands of -inf positions on CPU.
+        if top_p == 0.0:
+            top_probs = F.softmax(values.float(), dim=-1).to(dtype=logits.dtype)
+            probs = torch.zeros_like(logits)
+            probs.scatter_(1, indices, top_probs)
+            return probs
         exact = torch.full_like(logits, float("-inf"))
         exact.scatter_(1, indices, values)
-        logits = exact
-        # Rejection-mode draft distributions deliberately omit top-p.  The
-        # caller still controls target top-p through the legacy filter.
-        if top_p > 0.0:
-            logits = top_k_top_p_filter(logits, top_k=0, top_p=top_p)
+        logits = top_k_top_p_filter(exact, top_k=0, top_p=top_p)
     else:
         logits = top_k_top_p_filter(logits, top_k=top_k, top_p=top_p)
     probs = F.softmax(logits, dim=1)

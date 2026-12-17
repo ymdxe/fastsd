@@ -15,7 +15,9 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 import concurrent.futures
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -51,6 +53,55 @@ class _StepRequest:
     future: concurrent.futures.Future
     enqueued_at: float
     started: bool = False
+    continuing: bool = False
+
+    @property
+    def step_enqueued_at(self) -> float:
+        return self.enqueued_at
+
+    @property
+    def seq_len(self) -> int:
+        return int(self.input_ids.shape[1])
+
+    def residual_from(self, cached_len: int) -> torch.Tensor:
+        residual = self.input_ids[:, cached_len:]
+        return residual.unsqueeze(0) if residual.dim() == 1 else residual
+
+
+@dataclass
+class _ActiveRound:
+    """Multi-token draft round retained inside the engine across all gamma steps."""
+
+    slot_key: Any
+    prefix_ids: torch.Tensor
+    seq_len: int
+    remaining: int
+    sample_next: bool
+    generator: torch.Generator | None
+    est_tokens: int
+    future: concurrent.futures.Future
+    enqueued_at: float
+    step_enqueued_at: float
+    proactive: bool = False
+    started: bool = False
+    continuing: bool = False
+    generated: list[torch.Tensor] = field(default_factory=list)
+    q_rows: list[torch.Tensor] = field(default_factory=list)
+    ran_tokens: int = 0
+    forward_wall_s: float = 0.0
+    forward_cpu_s: float = 0.0
+    queue_wait_s: float = 0.0
+    batch_steps: int = 0
+    batch_size_sum: int = 0
+
+    def residual_from(self, cached_len: int) -> torch.Tensor:
+        if not self.generated:
+            residual = self.prefix_ids[:, cached_len:]
+        elif cached_len == self.seq_len - 1:
+            residual = self.generated[-1]
+        else:
+            residual = torch.cat([self.prefix_ids, *self.generated], dim=1)[:, cached_len:]
+        return residual.unsqueeze(0) if residual.dim() == 1 else residual
 
 
 class BatchedDraftEngine:
@@ -118,6 +169,8 @@ class BatchedDraftEngine:
 
         self._batches_run = 0
         self._steps_run = 0
+        self._rounds_run = 0
+        self._rounds_steps_sum = 0
         self._cache_hits = 0
         self._prefill_steps_run = 0
         self._proactive_steps_run = 0
@@ -125,6 +178,11 @@ class BatchedDraftEngine:
         self._tokens_run = 0
         self._forward_wall_s = 0.0
         self._queue_wait_s = 0.0
+        self._idle_wait_s = 0.0
+        self._pre_work_idle_s = 0.0
+        self._coalesce_wait_s = 0.0
+        self._first_work_at: float | None = None
+        self._closed_at: float | None = None
         self._max_observed_batch = 0
 
         self._thread = threading.Thread(
@@ -203,12 +261,66 @@ class BatchedDraftEngine:
             if self._stopped:
                 fut.set_exception(RuntimeError("batched draft engine is stopped"))
                 return fut
+            if self._first_work_at is None:
+                self._first_work_at = req.enqueued_at
             if proactive:
                 self._proactive.append(req)
             elif est_tokens <= 1 and cached_len_hint > 0:
                 self._normal_decode.append(req)
             else:
                 self._normal_prefill.append(req)
+            self._cv.notify_all()
+        return fut
+
+    def submit_round(
+        self,
+        slot_key: Any,
+        input_ids: torch.Tensor,
+        gamma: int,
+        *,
+        cached_len_hint: int = 0,
+        sample_next: bool = True,
+        generator: torch.Generator | None = None,
+    ) -> concurrent.futures.Future:
+        """Submit an entire ``gamma``-token non-proactive round without per-token thread hops.
+
+        The round stays resident inside the engine across iterations so
+        consecutive tokens execute back-to-back while newly arriving rounds
+        join at iteration boundaries (continuous batching).
+        """
+        steps = int(gamma)
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        if steps <= 0:
+            fut.set_result((input_ids, [], max(0, int(cached_len_hint)), 0, 0.0, 0.0, 0.0, 0, 0))
+            return fut
+        seq_len = int(input_ids.shape[1])
+        est_tokens = max(1, seq_len - max(0, int(cached_len_hint)))
+        now = time.monotonic()
+        rnd = _ActiveRound(
+            slot_key=slot_key,
+            prefix_ids=input_ids,
+            seq_len=seq_len,
+            remaining=steps,
+            sample_next=bool(sample_next),
+            generator=generator,
+            est_tokens=est_tokens,
+            future=fut,
+            enqueued_at=now,
+            step_enqueued_at=now,
+        )
+        with self._cv:
+            if self._fatal is not None:
+                fut.set_exception(self._fatal)
+                return fut
+            if self._stopped:
+                fut.set_exception(RuntimeError("batched draft engine is stopped"))
+                return fut
+            if self._first_work_at is None:
+                self._first_work_at = now
+            if est_tokens <= 1 and cached_len_hint > 0:
+                self._normal_decode.append(rnd)
+            else:
+                self._normal_prefill.append(rnd)
             self._cv.notify_all()
         return fut
 
@@ -235,10 +347,26 @@ class BatchedDraftEngine:
         if fut is not None:
             fut.result()
 
-    def stats(self) -> dict[str, Any]:
-        with self._cv:
+    def stats(self, *, timeout: float | None = None) -> dict[str, Any] | None:
+        if timeout is not None:
+            if not self._cv.acquire(timeout=float(timeout)):
+                return None
+        else:
+            self._cv.acquire()
+        try:
             batches = self._batches_run
             steps = self._steps_run
+            rounds = self._rounds_run
+            fwd = self._forward_wall_s
+            idle = self._idle_wait_s
+            coalesce = self._coalesce_wait_s
+            denom = fwd + idle + coalesce
+            if self._first_work_at is None:
+                active_span_s = 0.0
+            else:
+                end_t = self._closed_at if self._closed_at is not None else time.monotonic()
+                active_span_s = max(0.0, end_t - self._first_work_at)
+            overhead = max(0.0, active_span_s - denom)
             return {
                 "use_varlen": self._use_varlen,
                 "max_batch_size": self.max_batch_size,
@@ -246,6 +374,8 @@ class BatchedDraftEngine:
                 "token_budget": self.token_budget,
                 "batches_run": batches,
                 "steps_run": steps,
+                "rounds_run": rounds,
+                "avg_round_steps": (self._rounds_steps_sum / rounds) if rounds else 0.0,
                 "cache_hits": self._cache_hits,
                 "avg_batch_size": (steps / batches) if batches else 0.0,
                 "max_observed_batch": self._max_observed_batch,
@@ -253,18 +383,28 @@ class BatchedDraftEngine:
                 "proactive_steps_run": self._proactive_steps_run,
                 "proactive_cancelled": self._proactive_cancelled,
                 "tokens_run": self._tokens_run,
-                "forward_wall_s": self._forward_wall_s,
+                "forward_wall_s": fwd,
+                "idle_wait_s": idle,
+                "pre_work_idle_s": self._pre_work_idle_s,
+                "coalesce_wait_s": coalesce,
+                "overhead_wall_s": overhead,
+                "active_span_s": active_span_s,
+                "busy_ratio": (fwd / denom) if denom > 0.0 else 0.0,
+                "wall_busy_ratio": (fwd / active_span_s) if active_span_s > 0.0 else 0.0,
                 "avg_queue_wait_ms": (self._queue_wait_s * 1000.0 / steps) if steps else 0.0,
             }
+        finally:
+            self._cv.release()
 
-    def close(self) -> None:
+    def close(self, *, timeout: float = 30.0) -> None:
         with self._cv:
             if self._stopped:
                 return
             self._stopped = True
+            self._closed_at = time.monotonic()
             self._cv.notify_all()
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=30.0)
+            self._thread.join(timeout=float(timeout))
         with self._cv:
             self._fail_pending_locked(RuntimeError("batched draft engine stopped"))
 
@@ -308,12 +448,12 @@ class BatchedDraftEngine:
     def _earliest_normal_locked(self) -> float:
         times = []
         if self._normal_decode:
-            times.append(self._normal_decode[0].enqueued_at)
+            times.append(self._normal_decode[0].step_enqueued_at)
         if self._normal_prefill:
-            times.append(self._normal_prefill[0].enqueued_at)
+            times.append(self._normal_prefill[0].step_enqueued_at)
         return min(times)
 
-    def _collect_locked(self) -> tuple[list[tuple[Any, ...]], list[_StepRequest]]:
+    def _collect_locked(self) -> tuple[list[tuple[Any, ...]], list[Any]]:
         while True:
             self._prune_cancelled_locked()
             if self._control_ops:
@@ -327,10 +467,20 @@ class BatchedDraftEngine:
                 break
             if self._stopped:
                 return [], []
+            wait_started = time.monotonic()
+            had_work = self._first_work_at is not None
             self._cv.wait()
+            waited = max(0.0, time.monotonic() - wait_started)
+            if had_work:
+                self._idle_wait_s += waited
+            else:
+                self._pre_work_idle_s += waited
 
         has_normal = bool(self._normal_decode or self._normal_prefill)
-        if self.wait_s > 0.0:
+        has_continuing = any(r.continuing for r in self._normal_decode) or any(
+            r.continuing for r in self._normal_prefill
+        )
+        if self.wait_s > 0.0 and not has_continuing:
             if has_normal:
                 deadline = self._earliest_normal_locked() + self.wait_s
                 while not self._stopped and not self._control_ops:
@@ -344,7 +494,9 @@ class BatchedDraftEngine:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
+                    cw_started = time.monotonic()
                     self._cv.wait(timeout=remaining)
+                    self._coalesce_wait_s += max(0.0, time.monotonic() - cw_started)
             elif self._proactive:
                 deadline = self._proactive[0].enqueued_at + min(self.wait_s, 0.002)
                 while not self._stopped and not self._control_ops and not (
@@ -359,7 +511,9 @@ class BatchedDraftEngine:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
+                    cw_started = time.monotonic()
                     self._cv.wait(timeout=remaining)
+                    self._coalesce_wait_s += max(0.0, time.monotonic() - cw_started)
             if self._control_ops:
                 controls = list(self._control_ops)
                 self._control_ops.clear()
@@ -475,20 +629,72 @@ class BatchedDraftEngine:
         if not batch:
             return
 
-        to_run: list[_StepRequest] = []
+        to_run: list[Any] = []
         residuals: list[torch.Tensor] = []
         slot_keys: list[Any] = []
         prefills: list[bool] = []
         sample_flags: list[bool] = []
         generators: list[torch.Generator | None] = []
         seq_lens: list[int] = []
+        continuing: list[_ActiveRound] = []
+        finished_rounds = 0
+        finished_round_steps = 0
         cache_hits = 0
 
+        def finish_or_continue_round(
+            req: _ActiveRound,
+            tok: torch.Tensor,
+            q_row: torch.Tensor,
+            cached_after: int,
+            ran_tokens: int,
+            elapsed_s: float,
+            wait_s: float,
+            batch_size: int,
+            now_t: float,
+        ) -> None:
+            nonlocal finished_rounds, finished_round_steps
+            if ran_tokens > 0:
+                req.ran_tokens += ran_tokens
+                req.forward_wall_s += elapsed_s
+                req.forward_cpu_s += elapsed_s / max(1, batch_size)
+                req.queue_wait_s += wait_s
+                req.batch_steps += 1
+                req.batch_size_sum += batch_size
+            req.generated.append(tok)
+            req.q_rows.append(q_row)
+            req.seq_len += 1
+            req.remaining -= 1
+            if req.remaining <= 0:
+                full_x = torch.cat([req.prefix_ids, *req.generated], dim=1)
+                finished_rounds += 1
+                finished_round_steps += len(req.generated)
+                if not req.future.done():
+                    req.future.set_result(
+                        (
+                            full_x,
+                            req.q_rows,
+                            cached_after,
+                            req.ran_tokens,
+                            req.forward_wall_s,
+                            req.forward_cpu_s,
+                            req.queue_wait_s,
+                            req.batch_steps,
+                            req.batch_size_sum,
+                        )
+                    )
+            else:
+                req.continuing = True
+                req.est_tokens = 1
+                req.step_enqueued_at = now_t
+                continuing.append(req)
+
+        now_pre = time.monotonic()
         for req in batch:
             if req.future.cancelled():
                 continue
             cached_len = self._kv.cached_length(req.slot_key)
-            seq_len = int(req.input_ids.shape[1])
+            seq_len = req.seq_len
+            ref_tensor = req.prefix_ids if isinstance(req, _ActiveRound) else req.input_ids
             if cached_len > seq_len:
                 req.future.set_exception(
                     ValueError("draft KV extends beyond input; crop unused ahead tokens first")
@@ -510,19 +716,19 @@ class BatchedDraftEngine:
                         )
                     else:
                         tok = torch.argmax(q_row, dim=-1, keepdim=True)
-                    tok = tok.reshape(1, 1).to(device=req.input_ids.device, dtype=req.input_ids.dtype)
+                    tok = tok.reshape(1, 1).to(device=ref_tensor.device, dtype=ref_tensor.dtype)
                 except BaseException as exc:
                     if not req.future.done():
                         req.future.set_exception(exc)
                 else:
                     cache_hits += 1
-                    if not req.future.done():
+                    if isinstance(req, _ActiveRound):
+                        finish_or_continue_round(req, tok, q_row, seq_len, 0, 0.0, 0.0, 1, now_pre)
+                    elif not req.future.done():
                         req.future.set_result((tok, q_row, seq_len, 0, 0.0, 0.0, 1))
                 continue
 
-            residual = req.input_ids[:, cached_len:]
-            if residual.dim() == 1:
-                residual = residual.unsqueeze(0)
+            residual = req.residual_from(cached_len)
             to_run.append(req)
             residuals.append(residual)
             slot_keys.append(req.slot_key)
@@ -531,11 +737,14 @@ class BatchedDraftEngine:
             generators.append(req.generator)
             seq_lens.append(seq_len)
 
-        if cache_hits:
-            with self._cv:
-                self._cache_hits += cache_hits
-
         if not to_run:
+            if cache_hits or continuing or finished_rounds:
+                with self._cv:
+                    self._cache_hits += cache_hits
+                    self._rounds_run += finished_rounds
+                    self._rounds_steps_sum += finished_round_steps
+                    for req in reversed(continuing):
+                        self._normal_decode.appendleft(req)
             return
 
         started = time.monotonic()
@@ -566,18 +775,27 @@ class BatchedDraftEngine:
             for req in to_run:
                 if not req.future.done():
                     req.future.set_exception(exc)
+            if continuing or cache_hits or finished_rounds:
+                with self._cv:
+                    self._cache_hits += cache_hits
+                    self._rounds_run += finished_rounds
+                    self._rounds_steps_sum += finished_round_steps
+                    for req in reversed(continuing):
+                        self._normal_decode.appendleft(req)
             return
 
-        elapsed_s = max(0.0, time.monotonic() - started)
+        finished_t = time.monotonic()
+        elapsed_s = max(0.0, finished_t - started)
         batch_wait_s = 0.0
         for req, out, residual, slot_key, seq_len in zip(
             to_run, outputs, residuals, slot_keys, seq_lens, strict=True
         ):
-            wait_s = max(0.0, started - req.enqueued_at)
+            wait_s = max(0.0, started - req.step_enqueued_at)
             batch_wait_s += wait_s
+            ref_tensor = req.prefix_ids if isinstance(req, _ActiveRound) else req.input_ids
             try:
                 tok_raw = out[-1:] if self._use_varlen else out
-                tok = tok_raw.reshape(1, 1).to(device=req.input_ids.device, dtype=req.input_ids.dtype)
+                tok = tok_raw.reshape(1, 1).to(device=ref_tensor.device, dtype=ref_tensor.dtype)
                 q_row = (
                     self._kv.probability_rows(slot_key, seq_len - 1, seq_len)[:, 0, :]
                     .detach()
@@ -588,14 +806,21 @@ class BatchedDraftEngine:
                 if not req.future.done():
                     req.future.set_exception(exc)
             else:
-                if not req.future.done():
+                if isinstance(req, _ActiveRound):
+                    finish_or_continue_round(
+                        req, tok, q_row, seq_len, int(residual.numel()), elapsed_s, wait_s, batch_size, finished_t
+                    )
+                elif not req.future.done():
                     req.future.set_result(
                         (tok, q_row, seq_len, int(residual.numel()), elapsed_s, wait_s, batch_size)
                     )
 
         with self._cv:
+            self._cache_hits += cache_hits
             self._batches_run += 1
             self._steps_run += batch_size
+            self._rounds_run += finished_rounds
+            self._rounds_steps_sum += finished_round_steps
             self._prefill_steps_run += sum(prefills)
             self._proactive_steps_run += sum(r.proactive for r in to_run)
             self._tokens_run += total_tokens
@@ -603,6 +828,8 @@ class BatchedDraftEngine:
             self._queue_wait_s += batch_wait_s
             if batch_size > self._max_observed_batch:
                 self._max_observed_batch = batch_size
+            for req in reversed(continuing):
+                self._normal_decode.appendleft(req)
 
 
 class _ProxyPastKV:
@@ -695,11 +922,57 @@ class BatchedKVCacheProxy:
         proactive: bool = False,
         cancel_check: Callable[[], bool] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        steps = int(gamma)
+        if steps <= 0:
+            if return_prob_rows:
+                return prefix, torch.empty((0, self.vocab_size), device=prefix.device, dtype=torch.float32)
+            return prefix
+        active_gen = self._generator if generator is None else generator
+        if not proactive and cancel_check is None:
+            with self.draft_round(proactive=False):
+                fut = self._engine.submit_round(
+                    self._slot_key,
+                    prefix,
+                    steps,
+                    cached_len_hint=self._cached_len,
+                    sample_next=sample_next,
+                    generator=active_gen,
+                )
+                (
+                    x,
+                    q_rows,
+                    new_cached_len,
+                    ran_tokens,
+                    wall_s,
+                    cpu_s,
+                    wait_s,
+                    b_steps,
+                    b_sum,
+                ) = fut.result()
+            self._cached_len = int(new_cached_len)
+            if ran_tokens > 0:
+                self.forward_tokens += int(ran_tokens)
+                self.forward_wall_s += float(wall_s)
+                self.forward_cpu_s += float(cpu_s)
+                self.queue_wait_s += float(wait_s)
+                self.batch_steps += int(b_steps)
+                self.batch_size_sum += int(b_sum)
+            base_pos = int(prefix.shape[1]) - 1
+            for offset, q_row in enumerate(q_rows):
+                self._store_row(base_pos + offset, q_row)
+            if return_prob_rows:
+                rows = (
+                    torch.cat(q_rows, dim=0)
+                    if q_rows
+                    else torch.empty((0, self.vocab_size), device=x.device, dtype=torch.float32)
+                )
+                return x, rows
+            return x
+
         x = prefix
         sampled_rows: list[torch.Tensor] = []
-        active_gen = self._generator if generator is None else generator
         with self.draft_round(proactive=proactive):
-            for _ in range(int(gamma)):
+            for _ in range(steps):
                 fut = self._engine.submit_step(
                     self._slot_key,
                     x,
@@ -828,3 +1101,96 @@ def partition_proc_ids(num_drafts: int, num_workers: int) -> list[list[int]]:
         slices.append(list(range(start, start + size)))
         start += size
     return slices
+
+
+def parse_cpulist(spec: str) -> list[int]:
+    """Parse a Linux sysfs cpulist such as ``'0-19,40-59'`` into sorted CPU IDs."""
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f"invalid cpulist range: {token!r}")
+            cpus.update(range(lo, hi + 1))
+        else:
+            cpus.add(int(token))
+    return sorted(cpus)
+
+
+def pin_worker_numa(
+    worker_idx: int,
+    num_workers: int,
+    num_threads: int = 0,
+    *,
+    node_root: str | os.PathLike[str] = "/sys/devices/system/node",
+) -> dict[str, Any]:
+    """Pin the current process to a local NUMA node before allocating model weights.
+
+    Respects the inherited ``sched_getaffinity`` mask.  When a single worker
+    maps to a NUMA node, it keeps the full node mask so the OS can dodge busy
+    cores from co-located jobs while still guaranteeing local DRAM placement.
+    When multiple sibling workers share one node, the node's CPUs are split
+    into disjoint slices whenever each slice covers ``num_threads``.
+    """
+    if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
+        return {"pinned": False, "reason": "unsupported_os"}
+    try:
+        allowed_list = sorted(os.sched_getaffinity(0))
+    except OSError as exc:
+        return {"pinned": False, "reason": str(exc)}
+    if not allowed_list:
+        return {"pinned": False, "reason": "empty_affinity"}
+    allowed = set(allowed_list)
+
+    nodes: list[tuple[int, list[int]]] = []
+    root = Path(node_root)
+    if root.is_dir():
+        for entry in root.iterdir():
+            name = entry.name
+            if not name.startswith("node") or not name[4:].isdigit():
+                continue
+            cpulist_path = entry / "cpulist"
+            if not cpulist_path.is_file():
+                continue
+            try:
+                node_cpus = [c for c in parse_cpulist(cpulist_path.read_text(encoding="utf-8")) if c in allowed]
+            except (OSError, ValueError):
+                continue
+            if node_cpus:
+                nodes.append((int(name[4:]), node_cpus))
+        nodes.sort(key=lambda item: item[0])
+    if not nodes:
+        nodes = [(0, allowed_list)]
+
+    total_workers = max(1, int(num_workers))
+    w_idx = max(0, int(worker_idx))
+    node_pos = w_idx % len(nodes)
+    node_id, node_cpus = nodes[node_pos]
+    peers = [w for w in range(total_workers) if w % len(nodes) == node_pos]
+    peer_count = max(1, len(peers))
+    target_cpus = node_cpus
+    if peer_count > 1:
+        rank = peers.index(w_idx) if w_idx in peers else (w_idx % peer_count)
+        base, extra = divmod(len(node_cpus), peer_count)
+        start = rank * base + min(rank, extra)
+        size = base + (1 if rank < extra else 0)
+        sliced = node_cpus[start : start + size]
+        if sliced and (int(num_threads) <= 0 or len(sliced) >= int(num_threads)):
+            target_cpus = sliced
+
+    try:
+        os.sched_setaffinity(0, set(target_cpus))
+    except OSError as exc:
+        return {"pinned": False, "numa_node": node_id, "reason": str(exc)}
+    return {
+        "pinned": True,
+        "numa_node": node_id,
+        "cpus": target_cpus,
+        "cpu_count": len(target_cpus),
+        "node_cpu_count": len(node_cpus),
+        "peers_on_node": peer_count,
+    }

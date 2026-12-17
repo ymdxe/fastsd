@@ -6,6 +6,7 @@ import json
 import multiprocessing as mp
 import os
 import re
+import signal
 import statistics
 import sys
 import threading
@@ -21,6 +22,11 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from src.arrival import poisson_arrival_offsets, replica_request_id, shard_samples, source_sample_id
+try:
+    from src.arrival import PACED_ARRIVAL_DISTRIBUTIONS, paced_series_offsets
+except ImportError:  # lightweight entrypoint tests stub src.arrival
+    PACED_ARRIVAL_DISTRIBUTIONS = ("staggered_rr", "staggered_poisson")
+    paced_series_offsets = None
 from src.engine import Decoding
 from src.experiment_gamma import worker_gammas
 from src.kvcache import KVCacheModel
@@ -62,12 +68,14 @@ try:
         BatchedKVCacheProxy,
         SharedSlotStream,
         partition_proc_ids,
+        pin_worker_numa,
     )
 except ImportError:  # entrypoint tests replace the src package with stubs
     BatchedDraftEngine = None
     BatchedKVCacheProxy = None
     SharedSlotStream = None
     partition_proc_ids = None
+    pin_worker_numa = None
 
 
 def _verify_with_ready_time(verify_call, **kwargs):
@@ -370,9 +378,16 @@ def _timed_local_draft_generate(approx_model_cache: Any, prefix: Any, gamma: int
         if gamma > 1:
             synchronize(device)
             decode_started = time.monotonic_ns()
-            for _ in range(gamma - 1):
-                output = approx_model_cache.generate(output, 1)
+            if hasattr(approx_model_cache, "draft_round"):
+                # Keep the remaining gamma-1 decode tokens inside the batched
+                # engine as a single continuous round instead of bouncing across
+                # condition variables once per token.
+                output = approx_model_cache.generate(output, gamma - 1)
                 synchronize(device)
+            else:
+                for _ in range(gamma - 1):
+                    output = approx_model_cache.generate(output, 1)
+                    synchronize(device)
             decode_s = max(0.0, (time.monotonic_ns() - decode_started) / 1_000_000_000.0)
             decode_s /= float(gamma - 1)
     return output, {
@@ -1745,9 +1760,27 @@ class EdgeRunner(Decoding):
             if len(schedule) != len(samples):
                 raise ValueError(f"dataset and arrival plan disagree: {schedule_file}")
         else:
-            offsets = (poisson_arrival_offsets(len(samples), float(self.args.arrival_rate) / workers,
-                                               int(self.args.arrival_seed) + proc_id)
-                       if self.args.arrival_distribution == "poisson" else [0.0] * len(samples))
+            dist = getattr(self.args, "arrival_distribution", "immediate")
+            if dist == "poisson":
+                offsets = poisson_arrival_offsets(
+                    len(samples), float(self.args.arrival_rate) / workers, int(self.args.arrival_seed) + proc_id
+                )
+            elif dist in PACED_ARRIVAL_DISTRIBUTIONS:
+                if paced_series_offsets is None:
+                    raise RuntimeError("src.arrival.paced_series_offsets is required for paced arrival modes")
+                all_offsets = paced_series_offsets(
+                    len(samples) * workers,
+                    float(self.args.arrival_rate),
+                    mode=dist,
+                    seed=int(self.args.arrival_seed),
+                    num_drafts=workers,
+                    min_gap_s=float(getattr(self.args, "arrival_min_gap_s", 0.0) or 0.0),
+                    min_gap_ratio=getattr(self.args, "arrival_min_gap_ratio", None),
+                    jitter_ratio=float(getattr(self.args, "arrival_jitter_ratio", 0.0) or 0.0),
+                )
+                offsets = all_offsets[proc_id::workers]
+            else:
+                offsets = [0.0] * len(samples)
             schedule = enumerate(offsets, start=proc_id * len(samples))
         node = os.environ.get("FASTSD_FINAL_NODE", "node1")
         assigned = []
@@ -1760,13 +1793,33 @@ class EdgeRunner(Decoding):
                                      "campaign_index": campaign_index, "scheduled_arrival_s": offset}))
         return assigned
 
+    def _uses_timed_arrivals(self) -> bool:
+        return getattr(self.args, "arrival_distribution", "immediate") in (
+            "poisson",
+            *PACED_ARRIVAL_DISTRIBUTIONS,
+        )
+
     def _scheduled_offsets(self, samples, assigned):
-        if getattr(self.args, "arrival_distribution", "immediate") != "poisson":
+        dist = getattr(self.args, "arrival_distribution", "immediate")
+        if dist not in ("poisson", *PACED_ARRIVAL_DISTRIBUTIONS):
             return None
         rows = ([sample for _, sample in assigned]
                 if getattr(self.args, "dataset_assignment", "shard") in {"replicate", "assign"} else samples)
         if rows and all("scheduled_arrival_s" in sample for sample in rows):
             return [float(sample["scheduled_arrival_s"]) for sample in rows]
+        if dist in PACED_ARRIVAL_DISTRIBUTIONS:
+            if paced_series_offsets is None:
+                raise RuntimeError("src.arrival.paced_series_offsets is required for paced arrival modes")
+            return paced_series_offsets(
+                len(rows),
+                float(self.args.arrival_rate),
+                mode=dist,
+                seed=int(self.args.arrival_seed),
+                num_drafts=max(1, int(getattr(self.args, "num_drafts", 1))),
+                min_gap_s=float(getattr(self.args, "arrival_min_gap_s", 0.0) or 0.0),
+                min_gap_ratio=getattr(self.args, "arrival_min_gap_ratio", None),
+                jitter_ratio=float(getattr(self.args, "arrival_jitter_ratio", 0.0) or 0.0),
+            )
         return poisson_arrival_offsets(len(rows), self.args.arrival_rate, self.args.arrival_seed)
 
     def _claim_samples(self, client, samples, proc_id, origin):
@@ -1992,7 +2045,7 @@ class EdgeRunner(Decoding):
         num_workers = max(1, int(getattr(self.args, "num_drafts", 1)))
         run_started_epoch = time.time()
         run_started = time.monotonic()
-        arrival_origin = run_started if getattr(self.args, "arrival_distribution", "immediate") == "poisson" else None
+        arrival_origin = run_started if self._uses_timed_arrivals() else None
         final_run = os.environ.get("FASTSD_FINAL_METRICS") == "1"
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
             if final_run:
@@ -2073,7 +2126,7 @@ class EdgeRunner(Decoding):
         arrival_barrier = None
         arrival_start_time = None
         ctx = mp.get_context("spawn")
-        if self.args.arrival_distribution == "poisson" and self.args.num_drafts > 1:
+        if self._uses_timed_arrivals() and self.args.num_drafts > 1:
             arrival_barrier = ctx.Barrier(self.args.num_drafts)
             arrival_start_time = ctx.Value("d", 0.0)
         edge_batch_size = int(getattr(self.args, "edge_batch_size", 1))
@@ -2175,6 +2228,14 @@ class EdgeRunner(Decoding):
             accelerator_runtime(device).set_device(device)
         if device == "cpu" or device.startswith("npu:"):
             configure_torch_threads(getattr(self.args, "edge_threads", None))
+        pin_info: dict[str, Any] | None = None
+        if device == "cpu" and bool(getattr(self.args, "edge_pin_numa", False)) and pin_worker_numa is not None:
+            pin_info = pin_worker_numa(
+                worker_idx,
+                self._effective_edge_batch_workers(),
+                int(getattr(self.args, "edge_threads", 0) or 0),
+            )
+            self.color_print(f"[EdgeEngine {worker_idx}] NUMA pin: {pin_info}", 3)
         self.color_print(
             f"[EdgeEngine {worker_idx}] loading shared draft model on {device} for slots {proc_ids[0]}..{proc_ids[-1]}",
             3,
@@ -2215,31 +2276,77 @@ class EdgeRunner(Decoding):
                 with error_lock:
                     errors.append((pid, exc))
 
+        term_event = threading.Event()
+        prev_sigterm = None
+        install_sigterm = (
+            hasattr(signal, "SIGTERM")
+            and threading.current_thread() is threading.main_thread()
+        )
+        if install_sigterm:
+            def _handle_sigterm(_signum, _frame) -> None:
+                term_event.set()
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        def _flush_stats(*, timeout: float | None = 1.0, terminated: bool = False) -> None:
+            exp_dir = getattr(self.args, "exp_name", None)
+            if not exp_dir or not os.path.isdir(exp_dir):
+                return
+            stats = engine.stats(timeout=timeout)
+            if stats is None:
+                return
+            stats.update(
+                worker_idx=int(worker_idx),
+                pid=os.getpid(),
+                device=device,
+                threads=int(torch.get_num_threads()),
+                proc_ids=list(proc_ids),
+                max_inflight_per_slot=int(getattr(self.args, "edge_max_inflight_per_slot", 1)),
+                pin_numa=bool(getattr(self.args, "edge_pin_numa", False)),
+                pin_info=pin_info,
+                terminated_by_signal=bool(terminated),
+                updated_epoch_s=time.time(),
+            )
+            stats_path = os.path.join(exp_dir, f"edge_batch_stats_worker{worker_idx}.json")
+            tmp_path = f"{stats_path}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as handle:
+                    json.dump(stats, handle, ensure_ascii=True)
+                os.replace(tmp_path, stats_path)
+            except OSError:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+
         try:
             for pid in proc_ids:
-                thread = threading.Thread(target=run_slot, args=(pid,), name=f"draft-slot-{pid}")
+                thread = threading.Thread(
+                    target=run_slot, args=(pid,), name=f"draft-slot-{pid}", daemon=True
+                )
                 thread.start()
                 threads.append(thread)
-            for thread in threads:
-                thread.join()
+            last_flush = time.monotonic()
+            while any(t.is_alive() for t in threads):
+                if term_event.wait(timeout=0.5):
+                    break
+                now = time.monotonic()
+                if now - last_flush >= 15.0:
+                    _flush_stats(timeout=0.5, terminated=False)
+                    last_flush = now
+            if not term_event.is_set():
+                for thread in threads:
+                    thread.join()
         finally:
-            try:
-                stats = engine.stats()
-                stats.update(
-                    worker_idx=int(worker_idx),
-                    pid=os.getpid(),
-                    device=device,
-                    threads=int(torch.get_num_threads()),
-                    proc_ids=list(proc_ids),
-                    max_inflight_per_slot=int(getattr(self.args, "edge_max_inflight_per_slot", 1)),
-                )
-                if getattr(self.args, "exp_name", None) and os.path.isdir(self.args.exp_name):
-                    stats_path = os.path.join(self.args.exp_name, f"edge_batch_stats_worker{worker_idx}.json")
-                    with open(stats_path, "w", encoding="utf-8") as handle:
-                        json.dump(stats, handle, ensure_ascii=True)
-            except OSError:
-                pass
-            engine.close()
+            terminated = term_event.is_set()
+            _flush_stats(timeout=1.5 if terminated else None, terminated=terminated)
+            engine.close(timeout=2.0 if terminated else 30.0)
+            if install_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+        if term_event.is_set():
+            return
 
         if errors:
             pid, exc = errors[0]
@@ -2499,7 +2606,7 @@ class EdgeRunner(Decoding):
 
             for sib_lane in range(1, max_inflight):
                 thread = threading.Thread(
-                    target=run_sibling, args=(sib_lane,), name=f"draft-slot-{proc_id}-lane-{sib_lane}"
+                    target=run_sibling, args=(sib_lane,), name=f"draft-slot-{proc_id}-lane-{sib_lane}", daemon=True
                 )
                 thread.start()
                 sibling_threads.append(thread)

@@ -28,21 +28,30 @@ except ImportError:  # older transformers without Qwen3
 
 from cloud.cloud_service import CloudTargetWorker
 from edge.edge import EdgeRunner, _timed_local_draft_generate
+from src.arrival import (
+    effective_min_gap_s,
+    interleaved_slot_order,
+    paced_arrival_schedule,
+    paced_series_offsets,
+)
 from src.batched_draft import (
     BatchedDraftEngine,
     BatchedKVCacheProxy,
     SharedSlotStream,
+    parse_cpulist,
     partition_proc_ids,
+    pin_worker_numa,
 )
 from src.kvcache import KVCacheModel
 from src.kvcache_varlen import supports_varlen_model
 from src.speculative_sampling import (
+    draft_distribution,
     encode_sparse_block,
     make_generator,
     sparse_block_from_dense,
     validate_candidate_support,
 )
-from src.util import parse_arguments
+from src.util import norm_logits, parse_arguments
 
 
 def _tiny_llama(seed: int = 7) -> LlamaForCausalLM:
@@ -589,7 +598,202 @@ class BatchedDraftTests(unittest.TestCase):
             stats = json.loads((Path(temp) / "edge_batch_stats_worker0.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(stats["max_observed_batch"], 2)
             self.assertGreater(stats["batches_run"], 0)
+            self.assertGreater(stats["rounds_run"], 0)
+            self.assertGreaterEqual(stats["busy_ratio"], 0.0)
+            self.assertLessEqual(stats["busy_ratio"], 1.0)
             self.assertEqual(stats["max_inflight_per_slot"], 2)
+
+    def test_submit_round_mid_round_continuous_join_and_cache_hit(self) -> None:
+        model = _tiny_llama(seed=61)
+        p_a = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+        p_b = torch.tensor([[5, 6, 7]], dtype=torch.long)
+
+        ref_a = KVCacheModel(model, 0.85, 4, 0.0, generator=make_generator(111, "cpu"), exact_top_k=True, bounded_probabilities=True)
+        ref_b = KVCacheModel(model, 0.85, 4, 0.0, generator=make_generator(222, "cpu"), exact_top_k=True, bounded_probabilities=True)
+        ref_a.vocab_size = ref_b.vocab_size = 32
+        ref_out_a, ref_rows_a = ref_a.generate_with_probs(p_a.clone(), 4)
+        ref_out_b, ref_rows_b = ref_b.generate_with_probs(p_b.clone(), 2)
+        # Cached boundary multi-token round: cached_len == 7 == len(ref_out_a[:, :7]), generate 3 tokens.
+        ref_a_hit, ref_a_hit_rows = ref_a.generate_with_probs(ref_out_a[:, :7].clone(), 3)
+
+        in_step0 = threading.Event()
+        release_step0 = threading.Event()
+        calls = {"n": 0}
+
+        def hook(_mod, _inp, out):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                in_step0.set()
+                release_step0.wait(timeout=5.0)
+            return out
+
+        handle = model.lm_head.register_forward_hook(hook)
+        try:
+            with BatchedDraftEngine(
+                model, vocab_size=32, temperature=0.85, top_k=4, top_p=0.0,
+                exact_top_k=True, max_batch_size=4, wait_ms=0.0, token_budget=256,
+            ) as engine:
+                proxy_a = BatchedKVCacheProxy(engine, "a", generator=make_generator(111, "cpu"))
+                proxy_b = BatchedKVCacheProxy(engine, "b", generator=make_generator(222, "cpu"))
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    fa = pool.submit(proxy_a.generate_with_probs, p_a.clone(), 4)
+                    self.assertTrue(in_step0.wait(timeout=5.0))
+                    # Submit B while A is inside step 0 of its 4-token round.
+                    fb = pool.submit(proxy_b.generate_with_probs, p_b.clone(), 2)
+                    # Wait briefly until B is queued inside the engine.
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if engine.has_pending_normal():
+                            break
+                        time.sleep(0.005)
+                    release_step0.set()
+                    got_out_a, got_rows_a = fa.result(timeout=10.0)
+                    got_out_b, got_rows_b = fb.result(timeout=10.0)
+
+                self.assertEqual(got_out_a.tolist(), ref_out_a.tolist())
+                self.assertEqual(got_out_b.tolist(), ref_out_b.tolist())
+                torch.testing.assert_close(got_rows_a, ref_rows_a, atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(got_rows_b, ref_rows_b, atol=1e-4, rtol=1e-4)
+
+                stats_mid = engine.stats(timeout=1.0)
+                self.assertIsNotNone(stats_mid)
+                # 4 steps for A + 2 steps for B = 6 steps across <= 5 batches means B joined mid-round.
+                self.assertEqual(stats_mid["steps_run"], 6)
+                self.assertEqual(stats_mid["rounds_run"], 2)
+                self.assertLessEqual(stats_mid["batches_run"], 5)
+                self.assertGreaterEqual(stats_mid["max_observed_batch"], 2)
+                self.assertEqual(stats_mid["coalesce_wait_s"], 0.0)
+
+                # Multi-token round beginning on a cached boundary (cached_len == seq_len == 7).
+                hits_before = engine.stats()["cache_hits"]
+                got_hit, got_hit_rows = proxy_a.generate_with_probs(got_out_a[:, :7].clone(), 3)
+                self.assertEqual(engine.stats()["cache_hits"], hits_before + 1)
+                self.assertEqual(got_hit.tolist(), ref_a_hit.tolist())
+                torch.testing.assert_close(got_hit_rows, ref_a_hit_rows, atol=1e-4, rtol=1e-4)
+
+                # gamma == 0 is a no-op.
+                same_x, empty_rows = proxy_b.generate_with_probs(got_out_b, 0)
+                self.assertEqual(same_x.tolist(), got_out_b.tolist())
+                self.assertEqual(empty_rows.shape, (0, 32))
+                proxy_a.reset()
+                proxy_b.reset()
+        finally:
+            handle.remove()
+
+    def test_exact_top_k_fast_norm_logits_matches_draft_distribution(self) -> None:
+        torch.manual_seed(99)
+        logits = torch.randn(4, 257, dtype=torch.float32)
+        got = norm_logits(logits.clone(), temperature=0.7, top_k=8, top_p=0.0, exact_top_k=True)
+        ref = draft_distribution(logits.clone(), temperature=0.7, top_k=8)
+        self.assertEqual(got.dtype, torch.float32)
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+        self.assertTrue(((got > 0).sum(dim=-1) == 8).all())
+
+        # bfloat16 preserves dtype and stays close to fp32 reference.
+        logits_bf16 = logits.to(torch.bfloat16)
+        got_bf16 = norm_logits(logits_bf16.clone(), temperature=0.7, top_k=8, top_p=0.0, exact_top_k=True)
+        ref_bf16 = draft_distribution(logits_bf16.float(), temperature=0.7, top_k=8)
+        self.assertEqual(got_bf16.dtype, torch.bfloat16)
+        torch.testing.assert_close(got_bf16.float(), ref_bf16, atol=2e-2, rtol=2e-2)
+
+    def test_arrival_interleaving_and_pacing(self) -> None:
+        groups = [1, 1, 2, 2, 3, 3, 3, 3]
+        rates = [0.02] * 8  # global_rps = 0.16, dt = 6.25 s
+        order = interleaved_slot_order(rates, 64, slot_groups=groups)
+        node_seq = [groups[s] for s in order]
+        # No two adjacent arrivals hit the same node for a 2/2/4 split.
+        self.assertTrue(all(a != b for a, b in zip(node_seq, node_seq[1:])), node_seq[:24])
+        # Every 8-arrival cycle visits all 8 distinct slots.
+        self.assertEqual(sorted(order[:8]), list(range(8)))
+        self.assertEqual(node_seq.count(1), 16)
+        self.assertEqual(node_seq.count(2), 16)
+        self.assertEqual(node_seq.count(3), 32)
+
+        rr = paced_arrival_schedule(rates, 900.0, mode="staggered_rr", seed=1234, slot_groups=groups)
+        self.assertEqual(len(rr), 144)  # 900 * 0.16 = 144 in [0, 900)
+        self.assertEqual(rr[0][0], 0.0)
+        self.assertLess(rr[-1][0], 900.0)
+        gaps = [b[0] - a[0] for a, b in zip(rr, rr[1:])]
+        self.assertTrue(all(abs(g - 6.25) < 1e-9 for g in gaps))
+        # Per-slot sequence numbers are strictly 0, 1, 2, ...
+        per_slot: dict[int, list[int]] = defaultdict(list)
+        for _t, slot, seq in rr:
+            per_slot[slot].append(seq)
+        for slot in range(8):
+            self.assertEqual(per_slot[slot], list(range(18)))
+
+        # staggered_rr with jitter respects effective_min_gap_s.
+        rr_j = paced_arrival_schedule(
+            rates, 300.0, mode="staggered_rr", seed=7, slot_groups=groups, jitter_ratio=0.2
+        )
+        eff_rr_j = effective_min_gap_s(0.16, mode="staggered_rr", jitter_ratio=0.2)
+        self.assertAlmostEqual(eff_rr_j, 0.6 / 0.16)
+        self.assertTrue(all(b[0] - a[0] >= eff_rr_j - 1e-9 for a, b in zip(rr_j, rr_j[1:])))
+
+        # staggered_poisson enforces global anti-burst gap, starts at 0, deterministic.
+        sp1 = paced_arrival_schedule(rates, 900.0, mode="staggered_poisson", seed=1234, slot_groups=groups)
+        sp2 = paced_arrival_schedule(rates, 900.0, mode="staggered_poisson", seed=1234, slot_groups=groups)
+        self.assertEqual(sp1, sp2)
+        self.assertEqual(sp1[0][0], 0.0)
+        self.assertLess(sp1[-1][0], 900.0)
+        eff_sp = effective_min_gap_s(0.16, mode="staggered_poisson")
+        self.assertAlmostEqual(eff_sp, 3.125)
+        self.assertTrue(all(b[0] - a[0] >= eff_sp - 1e-9 for a, b in zip(sp1, sp1[1:])))
+
+        # Standalone series helper & EdgeRunner CLI wiring.
+        series = paced_series_offsets(20, 2.0, mode="staggered_poisson", seed=42, num_drafts=4, min_gap_ratio=0.5)
+        self.assertEqual(len(series), 20)
+        self.assertTrue(all(b - a >= 0.25 - 1e-9 for a, b in zip(series, series[1:])))
+        with patch.object(sys, "argv", [
+            "test", "--arrival_distribution", "staggered_rr", "--arrival_rate", "4.0",
+            "--arrival_seed", "9", "--num_drafts", "4", "--arrival_min_gap_s", "0.2", "--edge_pin_numa",
+        ]):
+            args = parse_arguments()
+        self.assertTrue(args.edge_pin_numa)
+        runner = object.__new__(EdgeRunner)
+        runner.args = args
+        self.assertTrue(runner._uses_timed_arrivals())
+        samples = [{"prompt": f"p{i}"} for i in range(8)]
+        offs = runner._scheduled_offsets(samples, list(enumerate(samples)))
+        self.assertEqual(offs, [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75])
+
+    def test_parse_cpulist_and_pin_worker_numa(self) -> None:
+        self.assertEqual(parse_cpulist("0-3,8,10-11"), [0, 1, 2, 3, 8, 10, 11])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "node0").mkdir(); (root / "node0" / "cpulist").write_text("0-19,40-59\n", encoding="utf-8")
+            (root / "node1").mkdir(); (root / "node1" / "cpulist").write_text("20-39,60-79\n", encoding="utf-8")
+            pinned_sets: list[set[int]] = []
+
+            def fake_set(pid: int, cpus: set[int]) -> None:
+                self.assertEqual(pid, 0)
+                pinned_sets.append(set(cpus))
+
+            allowed = set(range(80))
+            with (
+                patch.object(os, "sched_getaffinity", create=True, return_value=allowed),
+                patch.object(os, "sched_setaffinity", create=True, side_effect=fake_set),
+            ):
+                # 2 workers on 2 NUMA nodes -> 1 worker per node keeps full node mask.
+                info0 = pin_worker_numa(0, 2, 18, node_root=root)
+                info1 = pin_worker_numa(1, 2, 18, node_root=root)
+                self.assertTrue(info0["pinned"] and info1["pinned"])
+                self.assertEqual((info0["numa_node"], info1["numa_node"]), (0, 1))
+                self.assertEqual(info0["cpu_count"], 40)
+                self.assertEqual(info1["cpu_count"], 40)
+                self.assertTrue(pinned_sets[0].isdisjoint(pinned_sets[1]))
+
+                # 4 workers on 2 NUMA nodes with 16 threads -> disjoint 20-CPU slices on each node.
+                pinned_sets.clear()
+                infos = [pin_worker_numa(w, 4, 16, node_root=root) for w in range(4)]
+                self.assertEqual([i["cpu_count"] for i in infos], [20, 20, 20, 20])
+                self.assertTrue(pinned_sets[0].isdisjoint(pinned_sets[2]))
+                self.assertTrue(pinned_sets[1].isdisjoint(pinned_sets[3]))
+
+                # If num_threads > slice size, fall back to full node instead of oversubscribing.
+                info_wide = pin_worker_numa(0, 4, 32, node_root=root)
+                self.assertEqual(info_wide["cpu_count"], 40)
 
 
 if __name__ == "__main__":
