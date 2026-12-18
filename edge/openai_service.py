@@ -57,18 +57,30 @@ def build_app(runner):
                 continue
             yield item
 
-    def draft_worker(proc_id):
+    batched_cpu = args.edge_use_cpu and args.edge_batch_size > 1
+    if batched_cpu:
+        from src.batched_draft import partition_proc_ids
+
+        shards = partition_proc_ids(args.num_drafts, runner._effective_edge_batch_workers())
+    else:
+        shards = [[pid] for pid in range(args.num_drafts)]
+
+    def draft_worker(worker_idx, proc_ids):
         try:
-            runner.run_draft_process_http(tokenizer, proc_id, online_work=work)
+            if batched_cpu:
+                runner.run_draft_engine_process(tokenizer, worker_idx, proc_ids, online_work=work)
+            else:
+                runner.run_draft_process_http(tokenizer, proc_ids[0], online_work=work)
         except Exception:
-            logging.getLogger(__name__).exception("draft worker %d exited", proc_id)
+            logging.getLogger(__name__).exception("draft worker %d exited", worker_idx)
         finally:
-            ready[proc_id].clear()
+            for pid in proc_ids:
+                ready[pid].clear()
 
     @asynccontextmanager
     async def lifespan(_app):
-        for proc_id in range(args.num_drafts):
-            Thread(target=draft_worker, args=(proc_id,), daemon=True, name=f"draft-{proc_id}").start()
+        for idx, proc_ids in enumerate(shards):
+            Thread(target=draft_worker, args=(idx, proc_ids), daemon=True, name=f"draft-{idx}").start()
         try:
             yield
         finally:

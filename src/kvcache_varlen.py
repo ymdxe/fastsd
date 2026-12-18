@@ -122,6 +122,7 @@ def _varlen_generate(
     cache_only: bool = False,
     logit_lengths: Sequence[int] | None = None,
     generators: Sequence[torch.Generator | None] | None = None,
+    cpu_draft=None,
 ):
     """Padding-free forward for one mixed batch.
 
@@ -183,7 +184,7 @@ def _varlen_generate(
             if not isinstance(cache, PagedKVCache):
                 raise ValueError("paged attention requires device-resident KV pages")
             paged_caches.append(cache)
-        else:
+        elif cpu_draft is None:
             old_caches.append(cache.to_legacy_cache() if cache is not None else None)
             old_buffers.append(reusable_cache_buffers(cache))
         flat_parts.append(res.to(device).reshape(-1))
@@ -247,6 +248,8 @@ def _varlen_generate(
     new_kv_per_layer = []
     buffers_per_layer = []
     block_size = max(1, int(os.environ.get("FASTSD_KV_BLOCK_TOKENS", "128")))
+    if cpu_draft is not None:
+        cpu_draft.prepare(kv_manager._past_key_values, proc_ids, seq_ranges, positions, block_size)
     native_gqa = "enable_gqa" in (F.scaled_dot_product_attention.__doc__ or "")
     native_gqa = (native_gqa and hidden_states.device.type != "npu"
                   and os.environ.get("FASTSD_NATIVE_GQA", "1") != "0")
@@ -283,7 +286,14 @@ def _varlen_generate(
                 k.unsqueeze(0).transpose(1, 2), local_cos, local_sin,
             )
 
-            if paged:
+            if cpu_draft is not None:
+                keys, values = cpu_draft.layer(cache_index, k)
+            if cpu_draft is not None and cpu_draft.decode:
+                with timer.measure("attention", device=shard_device):
+                    attn_out = cpu_draft.attend(keys, values, q, k, v,
+                                                getattr(attn, "scaling", head_dim ** -0.5), native_gqa)
+                kv_manager.attention_calls += len(cpu_draft.groups)
+            elif paged:
                 attn_out = workspace.attend(q, k, v, cache_index, timer=timer,
                                             scale=getattr(attn, 'scaling', head_dim ** -0.5))
                 kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
@@ -297,9 +307,11 @@ def _varlen_generate(
                     ki = k[:, :, s:e, :]
                     vi = v[s:e].unsqueeze(0).transpose(1, 2)
                     required = cached_len + seq_len
-                    existing = old_buffers[i][cache_index] if old_buffers[i] is not None else None
-                    if existing is not None and existing[0].shape[-2] >= required:
-                        k_buffer, v_buffer = existing
+                    if cpu_draft is not None:
+                        row = cpu_draft.rows[i]
+                        k_buffer, v_buffer = keys[row:row + 1], values[row:row + 1]
+                    elif old_buffers[i] is not None and old_buffers[i][cache_index][0].shape[-2] >= required:
+                        k_buffer, v_buffer = old_buffers[i][cache_index]
                     else:
                         capacity = ((required + block_size - 1) // block_size) * block_size
                         shape = (1, n_kv_heads, capacity, head_dim)
@@ -343,7 +355,7 @@ def _varlen_generate(
                                                fresh_kv=fresh_kv)
                     kv_manager.attention_calls = getattr(kv_manager, 'attention_calls', 0) + 1
             contributions.append(attn.o_proj(attn_out))
-            if not paged:
+            if not paged and cpu_draft is None:
                 new_kv_per_layer.append(new_kv_layer)
                 buffers_per_layer.append(buffer_layer)
         hidden_states = hidden_states + (model.reduce(contributions) if parallel else contributions[0])
@@ -361,7 +373,9 @@ def _varlen_generate(
         s, e, cached_len = seq_ranges[i]
         seq_len = e - s
 
-        if paged:
+        if cpu_draft is not None:
+            kv_manager._past_key_values[pid].length = cached_len + seq_len
+        elif paged:
             paged_caches[i].length = cached_len + seq_len
             kv_manager._past_key_values[pid] = paged_caches[i]
         else:
@@ -402,6 +416,8 @@ def _varlen_generate(
         next_tokens = logits.argmax(dim=-1)
     else:
         logits = logits.float()
+        if cpu_draft is not None:
+            logits = norm_logits(logits, temperature, top_k, top_p, exact_top_k=kv_manager._exact_top_k)
         logits_by_row = logits.split(head_lengths)
 
     # ---- 3. write back per-proc probability history -----------------------
@@ -413,9 +429,10 @@ def _varlen_generate(
         if greedy_ar:
             new_x.append(torch.cat([flat_parts[i], next_tokens[i:i + 1]], dim=0))
             continue
-        logits_i = norm_logits(
-            logits_by_row[i], temperature, top_k, top_p, exact_top_k=exact_top_k
-        ).unsqueeze(0)
+        logits_i = logits_by_row[i]
+        if cpu_draft is None:
+            logits_i = norm_logits(logits_i, temperature, top_k, top_p, exact_top_k=exact_top_k)
+        logits_i = logits_i.unsqueeze(0)
         row_start = cached_len + seq_len - head_lengths[i]
         kv_manager.store_probabilities(pid, logits_i, row_start, prefill=prefill_rows[i])
 
@@ -437,13 +454,13 @@ def _varlen_generate(
 @torch.no_grad()
 def varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                     is_prefill=False, input_lens=None, sample_next=True, return_results=True,
-                    cache_only=False, logit_lengths=None, generators=None):
+                    cache_only=False, logit_lengths=None, generators=None, cpu_draft=None):
     # The executor owns a manager exclusively. Fence even a partially failed
     # forward before scratch can be reused or released on another stream.
     try:
         return _varlen_generate(kv_manager, model, residuals, proc_ids, pad_token_id,
                                 is_prefill, input_lens, sample_next, return_results, cache_only,
-                                logit_lengths, generators=generators)
+                                logit_lengths, generators=generators, cpu_draft=cpu_draft)
     finally:
         paged_caches = getattr(kv_manager, '_paged_in_use', ())
         if paged_caches:

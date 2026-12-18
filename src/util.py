@@ -260,20 +260,17 @@ def parse_arguments(*, target_tokenizer_only=False):
     parser.add_argument(
         '--edge_threads',
         type=int,
-        default=1,
-        help='in-process CPU draft thread count; use 32 for latency or 8 for each 4x8 worker',
+        help='CPU threads per engine; default divides the PyTorch thread budget between CPU engines',
     )
     parser.add_argument(
         '--edge_batch_size',
         type=int,
-        default=1,
-        help='micro-batch size for shared edge draft engine; 1 keeps legacy per-process workers',
+        help='shared draft micro-batch size (CPU: 16); 1 selects a legacy worker per slot',
     )
     parser.add_argument(
         '--edge_batch_wait_ms',
         type=float,
-        default=5.0,
-        help='max coalesce wait in ms before dispatching a partial edge draft batch (work-conserving)',
+        help='maximum coalescing delay in ms (CPU: 0, accelerator: 5)',
     )
     parser.add_argument(
         '--edge_batch_workers',
@@ -290,8 +287,7 @@ def parse_arguments(*, target_tokenizer_only=False):
     parser.add_argument(
         '--edge_max_inflight_per_slot',
         type=int,
-        default=1,
-        help='maximum concurrent in-flight requests per logical edge slot (requires --edge_batch_size > 1 when > 1)',
+        help='hard per-slot request limit (batched CPU: 4); lanes beyond two refill Verify stalls',
     )
     parser.add_argument(
         '--edge_pin_numa',
@@ -559,6 +555,17 @@ def parse_arguments(*, target_tokenizer_only=False):
                         help="paired-replay calibration JSON; unknown contexts pause compute-window DMA")
     parser.add_argument("--gamma_policy", choices=("legacy", "progress"), default="progress")
     args = parser.parse_args()
+    if args.edge_batch_size is None:
+        cpu_batch = args.edge_use_cpu and os.environ.get("FASTSD_COW_DRAFT") != "1" and not os.environ.get("FASTSD_WORKER_DEVICES")
+        args.edge_batch_size = 16 if cpu_batch else 1
+    batched_cpu = args.edge_use_cpu and args.edge_batch_size > 1
+    if args.edge_max_inflight_per_slot is None:
+        args.edge_max_inflight_per_slot = 4 if batched_cpu else 1
+    if args.edge_batch_wait_ms is None:
+        args.edge_batch_wait_ms = 0.0 if args.edge_use_cpu else 5.0
+    if args.edge_threads is None:
+        workers = max(1, min(args.num_drafts, args.edge_batch_workers))
+        args.edge_threads = max(1, torch.get_num_threads() // workers) if batched_cpu else 1
     if args.kv_prefetch_mb is None:
         args.kv_prefetch_mb = 1024 if args.kv_prefetch_implementation == "h1" else 64
     if args.gamma is None:

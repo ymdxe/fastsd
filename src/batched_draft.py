@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 
+from .cpu_draft_kv import CpuDraftKV
 from .kvcache_batching import KVCacheModel_batching
 from .kvcache_varlen import supports_varlen_model, varlen_generate
 from .speculative_sampling import sample_with_generator
@@ -124,7 +125,7 @@ class BatchedDraftEngine:
         top_p: float,
         exact_top_k: bool = False,
         max_batch_size: int = 16,
-        wait_ms: float = 5.0,
+        wait_ms: float = 0.0,
         token_budget: int = 2048,
         attention_backend: str = "sdpa_per_sequence",
         max_decode_only_streak: int = 4,
@@ -155,8 +156,11 @@ class BatchedDraftEngine:
         )
         self._kv.vocab_size = self.vocab_size
         self._kv.bounded_probabilities = True
+        cpu_sdpa = self._use_varlen and model.device.type == "cpu" and attention_backend == "sdpa_per_sequence"
+        self._cpu_kv = CpuDraftKV() if cpu_sdpa else None
 
         self._cv = threading.Condition()
+        self._streams: dict[int, SharedSlotStream] = {}
         self._control_ops: deque[tuple[Any, ...]] = deque()
         self._normal_decode: deque[_StepRequest] = deque()
         self._normal_prefill: deque[_StepRequest] = deque()
@@ -177,6 +181,7 @@ class BatchedDraftEngine:
         self._proactive_cancelled = 0
         self._tokens_run = 0
         self._forward_wall_s = 0.0
+        self._forward_process_s = 0.0
         self._queue_wait_s = 0.0
         self._idle_wait_s = 0.0
         self._pre_work_idle_s = 0.0
@@ -193,6 +198,12 @@ class BatchedDraftEngine:
     @property
     def use_varlen(self) -> bool:
         return self._use_varlen
+
+    def open_slot(self, proc_id: int, items: Iterable[tuple[int, dict[str, Any]]]) -> SharedSlotStream:
+        stream = SharedSlotStream(items)
+        with self._cv:
+            self._streams[proc_id] = stream
+        return stream
 
     def enter_draft(self, slot_key: Any, *, proactive: bool = False) -> None:
         with self._cv:
@@ -367,8 +378,13 @@ class BatchedDraftEngine:
                 end_t = self._closed_at if self._closed_at is not None else time.monotonic()
                 active_span_s = max(0.0, end_t - self._first_work_at)
             overhead = max(0.0, active_span_s - denom)
+            cpu_kv = self._cpu_kv
             return {
                 "use_varlen": self._use_varlen,
+                "cpu_decode_batches": cpu_kv.decode_batches if cpu_kv else 0,
+                "cpu_grouped_batches": cpu_kv.grouped_batches if cpu_kv else 0,
+                "cpu_decode_rows": cpu_kv.decode_rows if cpu_kv else 0,
+                "cpu_decode_groups": cpu_kv.decode_groups if cpu_kv else 0,
                 "max_batch_size": self.max_batch_size,
                 "wait_ms": self.wait_s * 1000.0,
                 "token_budget": self.token_budget,
@@ -382,8 +398,11 @@ class BatchedDraftEngine:
                 "prefill_steps_run": self._prefill_steps_run,
                 "proactive_steps_run": self._proactive_steps_run,
                 "proactive_cancelled": self._proactive_cancelled,
+                "refill_requests": sum(s.refill_requests for s in self._streams.values()),
+                "peak_inflight_per_slot": {pid: s.peak_inflight for pid, s in self._streams.items()},
                 "tokens_run": self._tokens_run,
                 "forward_wall_s": fwd,
+                "forward_process_s": self._forward_process_s,
                 "idle_wait_s": idle,
                 "pre_work_idle_s": self._pre_work_idle_s,
                 "coalesce_wait_s": coalesce,
@@ -586,6 +605,7 @@ class BatchedDraftEngine:
 
     def _run(self) -> None:
         try:
+            torch.init_num_threads()
             while True:
                 with self._cv:
                     controls, batch = self._collect_locked()
@@ -747,9 +767,10 @@ class BatchedDraftEngine:
                         self._normal_decode.appendleft(req)
             return
 
-        started = time.monotonic()
         batch_size = len(to_run)
         total_tokens = sum(int(res.numel()) for res in residuals)
+        started = time.monotonic()
+        process_start = time.process_time()
         try:
             if self._use_varlen:
                 outputs = varlen_generate(
@@ -761,6 +782,7 @@ class BatchedDraftEngine:
                     is_prefill=prefills,
                     sample_next=sample_flags,
                     generators=generators,
+                    cpu_draft=self._cpu_kv,
                 )
             else:
                 outputs = self._kv.forward_residuals(
@@ -784,6 +806,7 @@ class BatchedDraftEngine:
                         self._normal_decode.appendleft(req)
             return
 
+        process_s = time.process_time() - process_start
         finished_t = time.monotonic()
         elapsed_s = max(0.0, finished_t - started)
         batch_wait_s = 0.0
@@ -825,6 +848,7 @@ class BatchedDraftEngine:
             self._proactive_steps_run += sum(r.proactive for r in to_run)
             self._tokens_run += total_tokens
             self._forward_wall_s += elapsed_s
+            self._forward_process_s += process_s
             self._queue_wait_s += batch_wait_s
             if batch_size > self._max_observed_batch:
                 self._max_observed_batch = batch_size
@@ -1066,13 +1090,41 @@ class BatchedKVCacheProxy:
 
 
 class SharedSlotStream:
-    """Thread-safe pull iterator letting multiple in-flight lanes share one slot."""
+    """Two regular requests per slot, then one refill whenever all are waiting on Verify.
+
+    The lane count is the hard memory/session bound. A single reader stages
+    the next released item. Never hold the admission condition over input I/O:
+    the other lanes must still be able to finish Verify and release their KV.
+    """
 
     def __init__(self, items: Iterable[tuple[int, dict[str, Any]]]) -> None:
         self._iterator = iter(items)
         self._lock = threading.Lock()
+        self._cv = threading.Condition()
+        self._active = 0
+        self._waiting: set[concurrent.futures.Future] = set()
+        self.peak_inflight = 0
+        self.refill_requests = 0
         self.log_lock = threading.Lock()
         self.exhausted = False
+
+    def verify_result(self, future: concurrent.futures.Future):
+        if future.done():
+            return future.result()
+        with self._cv:
+            self._waiting.add(future)
+            if len(self._waiting) == self._active:
+                self._cv.notify()
+        try:
+            return future.result()
+        finally:
+            with self._cv:
+                self._waiting.remove(future)
+
+    def _can_admit(self) -> bool:
+        return self._active < 2 or (
+            len(self._waiting) == self._active and not any(f.done() for f in self._waiting)
+        )
 
     def __iter__(self) -> Iterator[tuple[int, dict[str, Any]]]:
         while True:
@@ -1084,7 +1136,19 @@ class SharedSlotStream:
                 except StopIteration:
                     self.exhausted = True
                     return
-            yield item
+                with self._cv:
+                    # Check *after* the blocking read: an RPC can finish while
+                    # waiting for the next scheduled arrival.
+                    self._cv.wait_for(self._can_admit)
+                    self.refill_requests += self._active >= 2
+                    self._active += 1
+                    self.peak_inflight = max(self.peak_inflight, self._active)
+            try:
+                yield item
+            finally:
+                with self._cv:
+                    self._active -= 1
+                    self._cv.notify()
 
 
 def partition_proc_ids(num_drafts: int, num_workers: int) -> list[list[int]]:

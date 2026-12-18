@@ -66,14 +66,12 @@ try:
     from src.batched_draft import (
         BatchedDraftEngine,
         BatchedKVCacheProxy,
-        SharedSlotStream,
         partition_proc_ids,
         pin_worker_numa,
     )
 except ImportError:  # entrypoint tests replace the src package with stubs
     BatchedDraftEngine = None
     BatchedKVCacheProxy = None
-    SharedSlotStream = None
     partition_proc_ids = None
     pin_worker_numa = None
 
@@ -2226,8 +2224,6 @@ class EdgeRunner(Decoding):
             from src.runtime import accelerator_runtime
 
             accelerator_runtime(device).set_device(device)
-        if device == "cpu" or device.startswith("npu:"):
-            configure_torch_threads(getattr(self.args, "edge_threads", None))
         pin_info: dict[str, Any] | None = None
         if device == "cpu" and bool(getattr(self.args, "edge_pin_numa", False)) and pin_worker_numa is not None:
             pin_info = pin_worker_numa(
@@ -2236,6 +2232,8 @@ class EdgeRunner(Decoding):
                 int(getattr(self.args, "edge_threads", 0) or 0),
             )
             self.color_print(f"[EdgeEngine {worker_idx}] NUMA pin: {pin_info}", 3)
+        if device == "cpu" or device.startswith("npu:"):
+            configure_torch_threads(self.args.edge_threads)
         self.color_print(
             f"[EdgeEngine {worker_idx}] loading shared draft model on {device} for slots {proc_ids[0]}..{proc_ids[-1]}",
             3,
@@ -2253,7 +2251,7 @@ class EdgeRunner(Decoding):
             top_p=draft_cache_top_p,
             exact_top_k=(verify_method == "rejection"),
             max_batch_size=int(getattr(self.args, "edge_batch_size", 1)),
-            wait_ms=float(getattr(self.args, "edge_batch_wait_ms", 5.0)),
+            wait_ms=self.args.edge_batch_wait_ms,
             token_budget=int(getattr(self.args, "edge_batch_token_budget", 2048)),
             attention_backend="sdpa_per_sequence",
         )
@@ -2582,10 +2580,22 @@ class EdgeRunner(Decoding):
                 seed_everything(42 + proc_id)
             log_lock = nullcontext()
         processing_origin = arrival_origin if arrival_origin is not None else time.monotonic()
+        if lane_id == 0 and (central or arrival_offsets is not None):
+            # Pace the source once per slot. Sleeping inside an admitted lane
+            # would count a future arrival as runnable work and block refills.
+            def released(items):
+                for i, row in items:
+                    offset = float(row["scheduled_arrival_s"] if central else arrival_offsets[i])
+                    if not final_metrics.window_arrival_allowed(arrival_origin, offset):
+                        return
+                    remaining_s = offset - (time.monotonic() - arrival_origin)
+                    if remaining_s > 0:
+                        time.sleep(remaining_s)
+                    yield i, row
+
+            indexed_samples = released(indexed_samples)
         if lane_id == 0 and draft_engine is not None and max_inflight > 1:
-            if SharedSlotStream is None:
-                raise RuntimeError("src.batched_draft.SharedSlotStream is required for edge_max_inflight_per_slot > 1")
-            slot_stream = SharedSlotStream(indexed_samples)
+            slot_stream = draft_engine.open_slot(proc_id, indexed_samples)
             indexed_samples = slot_stream
             log_lock = slot_stream.log_lock
             sibling_threads: list[threading.Thread] = []
@@ -2598,6 +2608,7 @@ class EdgeRunner(Decoding):
                     self.run_draft_process_http(
                         tokenizer,
                         proc_id,
+                        online_work=online_work,
                         draft_engine=draft_engine,
                         shared_draft_model=draft_model,
                         lane_id=sib_lane,
@@ -2636,11 +2647,6 @@ class EdgeRunner(Decoding):
             scheduled_arrival_s = 0.0
             if central or arrival_offsets is not None:
                 scheduled_arrival_s = float(sample["scheduled_arrival_s"] if central else arrival_offsets[global_idx])
-                if not final_metrics.window_arrival_allowed(arrival_origin, scheduled_arrival_s):
-                    break
-                remaining_s = scheduled_arrival_s - (time.monotonic() - arrival_origin)
-                if remaining_s > 0:
-                    time.sleep(remaining_s)
                 actual_arrival_s = max(0.0, time.monotonic() - arrival_origin)
             else:
                 actual_arrival_s = 0.0
@@ -3119,11 +3125,11 @@ class EdgeRunner(Decoding):
                                     f"verify_done={verify_future.done()}",
                                     3,
                                 )
-                    elif draft_engine is not None:
-                        concurrent.futures.wait((verify_future,))
+
+                    if draft_engine is not None and max_inflight > 1:
+                        verify_resp, measured_http_total = indexed_samples.verify_result(verify_future)
                     else:
-                        while not verify_future.done():
-                            time.sleep(0.0005)
+                        verify_resp, measured_http_total = verify_future.result()
 
                     if getattr(self.args, "debug_verify_tokens", False):
                         wait_ms = (time.monotonic() - wait_start) * 1000.0
@@ -3135,7 +3141,6 @@ class EdgeRunner(Decoding):
                             3,
                         )
 
-                    verify_resp, measured_http_total = verify_future.result()
                     target_eos = verify_resp.get("stop_reason") == "eos"
                     response_consumed_at = time.monotonic()
                     response_delay = max(0.0, response_consumed_at - verify_resp.get("_response_ready_monotonic", response_consumed_at))
