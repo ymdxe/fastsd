@@ -71,40 +71,79 @@ def pinned_buffer_like(tensor, device: Any):
     return torch.empty_like(tensor, device="cpu", pin_memory=True)
 
 
-def check_npu_kv_transport(device):
+def check_npu_kv_transport(device, *, primary_device=None):
+    from .cache_devices import kv_copy_group
+
     runtime = accelerator_runtime(device)
-    # Each NPU device owns a separate runtime context. The service keeps the
-    # thread on the primary shard, so probing a TP peer (e.g. npu:1) must
-    # switch the context before creating streams or launching kernels on that
-    # device; otherwise aclnn launch fails with "stream is not in current
-    # context".
-    previous_device = runtime.current_device()
-    runtime.set_device(device)
-    copy_stream = runtime.Stream(device=device)
-    compute_stream = runtime.Stream(device=device)
+    device = torch.device(device)
+    previous = runtime.current_device()
+    primary = (torch.device(primary_device) if primary_device is not None
+               else torch.device(device.type, previous))
+    peer = device.index is not None and device != primary
+    copy_stream = compute_stream = None
+    stage = "select primary"
     try:
+        runtime.set_device(primary)
+        copy_stream = runtime.Stream(device=primary)
+        compute_stream = runtime.Stream(device=primary)
+        if primary_device is not None:
+            print(f"[KV probe] shard={device} primary={primary} previous={previous} "
+                  f"current={runtime.current_device()} copy={copy_stream} "
+                  f"compute={compute_stream} shard_stream={runtime.current_stream(device)}", flush=True)
+        stage = "initialize source"
         with runtime.stream(copy_stream):
-            source = torch.ones(16, device=device)
-            host = pinned_buffer_like(source, device)
-            if not is_pinned_for(host, device):
+            # Known CPU pattern checks every element and avoids aclnnInplaceOne.
+            expected = torch.arange(1, 17, dtype=torch.float32, device="cpu")
+            seed = expected.to(primary)
+            source = seed.to(device, non_blocking=True) if peer else seed
+            if peer:
+                runtime.current_stream(device).synchronize()
+                copy_stream.synchronize()
+            host = pinned_buffer_like(source, primary)
+            if not is_pinned_for(host, primary):
                 raise RuntimeError("KV backing tensor is not pinned for NPU")
+            restored = torch.empty_like(source)
             start = runtime.Event(enable_timing=True)
             done = runtime.Event(enable_timing=True)
             start.record(copy_stream)
-            host.copy_(source, non_blocking=True)
-            restored = torch.empty_like(source)
-            restored.copy_(host, non_blocking=True)
+            with kv_copy_group(runtime, copy_stream, {}, dependency=start, sharded=peer) as copy:
+                stage = "D2H"
+                copy(source, host)
+                if peer:
+                    copy_stream.synchronize()
+                    torch.testing.assert_close(host, expected, rtol=0, atol=0)
+                stage = "H2D"
+                copy(host, restored)
             done.record(copy_stream)
+            if peer:
+                done.synchronize()
+        stage = "verify restored shard"
         with runtime.stream(compute_stream):
             compute_stream.wait_event(done)
-            restored.record_stream(compute_stream)
-            value = restored.sum().item()
-        if value != 16 or not done.query() or start.elapsed_time(done) < 0:
-            raise RuntimeError("NPU KV transfer probe failed value, fence or timing check")
+            if peer:
+                peer_stream = runtime.current_stream(device)
+                peer_stream.wait_event(done)
+                restored.record_stream(peer_stream)
+                result = restored.to(primary, non_blocking=True)
+                returned = runtime.Event()
+                returned.record(peer_stream)
+                compute_stream.wait_event(returned)
+            else:
+                restored.record_stream(compute_stream)
+                result = restored
+            torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        if not done.query() or start.elapsed_time(done) < 0:
+            raise RuntimeError("NPU KV transfer probe failed fence or timing check")
+    except Exception as exc:
+        raise RuntimeError(f"NPU KV probe failed: shard={device} primary={primary} stage={stage}") from exc
     finally:
-        compute_stream.synchronize()
-        copy_stream.synchronize()
-        runtime.set_device(previous_device)
+        try:
+            if compute_stream is not None:
+                compute_stream.synchronize()
+            if copy_stream is not None:
+                copy_stream.synchronize()
+        finally:
+            runtime.set_device(previous)
 
 
 def resolve_dtype(dtype: str | torch.dtype | None, device: Any) -> torch.dtype:

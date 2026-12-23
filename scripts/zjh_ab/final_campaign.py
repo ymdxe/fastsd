@@ -613,8 +613,8 @@ def main():
             parser.error("--token-budget must be an integer between 16 and 2**63 - 1")
         config["token_budget"] = args.token_budget
     if args.kv_budget_mb is not None:
-        if args.stage != "four_methods" or args.kv_budget_mb <= 0:
-            parser.error("--kv-budget-mb requires four_methods and a positive budget")
+        if args.stage != "four_methods" or args.kv_budget_mb < 0:
+            parser.error("--kv-budget-mb requires four_methods and a nonnegative budget")
         config["kv_budget_mib"]["low"] = args.kv_budget_mb
     default_controller = "npu" if os.access(ROOT / "run_npu_python.sh", os.X_OK) else "node1"
     config["runall_controller"] = os.environ.get("RUNALL_CONTROLLER") or default_controller

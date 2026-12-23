@@ -48,23 +48,17 @@ class NpuQwen3TensorParallel:
     def transfer(self, tensor, device):
         if tensor.device == device:
             return tensor
-        # Explicit fences keep peer copies ordered with the executor stream on
-        # the primary device and the current stream on the peer device.
-        producer = self.runtime.current_stream(tensor.device)
-        consumer = self.runtime.current_stream(device)
-        ready = self.runtime.Event()
-        ready.record(producer)
-        consumer.wait_event(ready)
-        result = tensor.to(device, non_blocking=True)
-        source_done = self.runtime.Event()
-        destination_done = self.runtime.Event()
-        source_done.record(producer)
-        destination_done.record(consumer)
-        # A peer copy can be enqueued on either stream. Retain the source and
-        # make the result visible only after both possible enqueue points.
-        consumer.wait_event(source_done)
-        producer.wait_event(destination_done)
-        tensor.record_stream(producer)
+        runtime = self.runtime
+        current_device = torch.device(f"npu:{runtime.current_device()}")
+        target_device = torch.device(device)
+        # Ensure the producer streams and the copy consumer are quiescent,
+        # then perform a host-synchronous peer copy.  Event-fence handshakes
+        # across the two streams deadlocked/raced on repeated TP2 forwards.
+        for stream_device in {current_device, tensor.device, target_device}:
+            runtime.current_stream(stream_device).synchronize()
+        result = tensor.to(target_device, non_blocking=False)
+        runtime.current_stream(target_device).synchronize()
+        runtime.current_stream(current_device).synchronize()
         return result
 
     def reduce(self, contributions):

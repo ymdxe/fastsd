@@ -114,6 +114,52 @@ class NPUAttentionContractTests(unittest.TestCase):
 
 
 class NPURuntimeTests(unittest.TestCase):
+    def test_probe_uses_explicit_primary_when_current_is_peer(self):
+        from src.runtime import check_npu_kv_transport
+
+        runtime = Mock()
+        runtime.current_device.return_value = 1
+        runtime.Stream.side_effect = RuntimeError("stop before device allocation")
+        # Use registered device names so this test runs without torch_npu.
+        with patch("src.runtime.accelerator_runtime", return_value=runtime):
+            with self.assertRaisesRegex(RuntimeError, "shard=cuda:1 primary=cuda:0"):
+                check_npu_kv_transport("cuda:1", primary_device="cuda:0")
+        runtime.Stream.assert_called_once_with(device=torch.device("cuda:0"))
+        self.assertEqual([c.args[0] for c in runtime.set_device.call_args_list],
+                         [torch.device("cuda:0"), 1])
+
+    def test_peer_host_dma_uses_primary_and_joins_peer(self):
+        from contextlib import nullcontext
+        from src.cache_devices import kv_copy_group, kv_copy_stream
+
+        primary = Mock()
+        peer = Mock()
+        # No torch_npu registration is required for this routing test.
+        primary.device = SimpleNamespace(type="npu", index=0)
+        peer.device = SimpleNamespace(type="npu", index=1)
+        runtime = Mock()
+        runtime.current_stream.return_value = peer
+        runtime.stream.side_effect = lambda stream: nullcontext()
+        shard = Mock(device=peer.device)
+        host = Mock(device=torch.device("cpu"))
+        staging = Mock(device=primary.device)
+        self.assertIs(kv_copy_stream(runtime, primary, {}, peer.device), primary)
+        with patch("src.cache_devices.torch.empty", return_value=staging) as allocate:
+            with kv_copy_group(runtime, primary, {}, sharded=True) as copy:
+                copy(shard, host)
+                copy(host, shard)
+        self.assertEqual(allocate.call_count, 2)
+        for call in allocate.call_args_list:
+            self.assertEqual(call.kwargs["device"], primary.device)
+        host.copy_.assert_called_once_with(staging, non_blocking=True)
+        shard.copy_.assert_called_once_with(staging, non_blocking=True)
+        self.assertEqual([c.args[0] for c in staging.copy_.call_args_list], [shard, host])
+        self.assertEqual(primary.wait_event.call_count, 2)
+        self.assertEqual(peer.wait_event.call_count, 2)
+        runtime.Stream.assert_not_called()
+        for call in runtime.stream.call_args_list:
+            self.assertIs(call.args[0], primary)
+
     def test_cpu_never_loads_accelerator_and_npu_dispatches_explicitly(self):
         backend = Mock()
         with patch("src.runtime.importlib.import_module") as load, patch.object(torch, "npu", backend, create=True):
@@ -238,6 +284,16 @@ class NPUHardwareTests(unittest.TestCase):
             torch.distributed.destroy_process_group()
 
     def test_valid_kv_demand_restore_and_h1_roundtrip(self):
+        self._roundtrip(())
+
+    @unittest.skipUnless(os.environ.get("TARGET_TP_SIZE") == "2", "requires two visible NPUs")
+    def test_tp2_kv_demand_restore_and_h1_roundtrip(self):
+        accelerator_runtime("npu:0").set_device("npu:0")
+        for enabled in (True, False):
+            with self.subTest(async_transfer=enabled):
+                self._roundtrip((torch.device("npu:0"), torch.device("npu:1")), enabled)
+
+    def _roundtrip(self, devices, enabled=True):
         from src.cache_protocol import CacheSnapshot
         from src.cache_transfer import CacheTransferManager
         from src.cache_views import dynamic_cache_from_views
@@ -248,31 +304,54 @@ class NPUHardwareTests(unittest.TestCase):
         backend = accelerator_runtime(device)
         backend.set_device(device)
         check_npu_kv_transport(device)
-        transfers = CacheTransferManager(device)
+        if devices:
+            check_npu_kv_transport(devices[1], primary_device=devices[0])
+        transfers = CacheTransferManager(device, enabled=enabled)
         stream = backend.Stream(device=device)
-        driver = CudaH1Copy(device)
+        driver = CudaH1Copy(device, devices=devices)
         try:
             with backend.stream(stream):
                 storage = torch.arange(128, device=device, dtype=torch.float32).reshape(1, 2, 16, 4)
                 valid = storage[:, :, :7, :]
-                cache = dynamic_cache_from_views([(valid, valid + 1)])
+                pairs = [(valid, valid + 1)]
+                if devices:
+                    peer = (storage + 10).to(devices[1])[:, :, :7, :]
+                    pairs.append((peer, (valid + 11).to(devices[1])))
+                cache = dynamic_cache_from_views(pairs, devices=devices)
                 transfers.mark_computed(cache, producer_stream=stream)
                 offload = transfers.submit_d2h(cache)
-                offload.copy_done.synchronize()
+                if enabled:
+                    offload.copy_done.synchronize()
                 demand = transfers.submit_h2d(offload.destination_cache)
                 lease = transfers.bind_to_consumer(demand, compute_stream=stream)
                 torch.testing.assert_close(lease.cache.to_legacy_cache()[0][0], valid)
+                if devices:
+                    key = lease.cache.to_legacy_cache()[1][0]
+                    self.assertEqual(key.device, devices[1])
+                    torch.testing.assert_close(key.to(device), valid + 10)
                 self.assertGreaterEqual(lease.io_stall_ms(wait=True), 0.0)
                 transfers.release_consumer(lease, compute_stream=stream)
+                if not enabled:
+                    self.assertEqual(transfers.metrics["d2h_bytes"], offload.bytes_reserved)
+                    self.assertEqual(transfers.metrics["h2d_bytes"], demand.bytes_reserved)
+                    transfers.retire(offload)
+                    return
                 cpu_cache = offload.destination_cache
                 size = driver.describe(cpu_cache)
-                self.assertEqual(size, 2 * valid.numel() * valid.element_size())
+                self.assertEqual(size, len(pairs) * 2 * valid.numel() * valid.element_size())
                 ticket = driver.allocate("session", CacheSnapshot.capture(cpu_cache), size, 0.0)
                 driver.submit(ticket)
                 driver.finish(ticket)
                 self.assertTrue(driver.ready(ticket))
                 restored = driver.consume(ticket, stream)
                 torch.testing.assert_close(restored.to_legacy_cache()[0][1], valid + 1)
+                if devices:
+                    value = restored.to_legacy_cache()[1][1]
+                    self.assertEqual(value.device, devices[1])
+                    torch.testing.assert_close(value.to(device), valid + 11)
+                    self.assertEqual(ticket.submitted_bytes, size)
+                    self.assertEqual(transfers.metrics["d2h_bytes"], size)
+                    self.assertEqual(transfers.metrics["h2d_bytes"], size)
                 driver.release(ticket)
                 transfers.retire(offload)
             self.assertEqual(offload.bytes_reserved, size)

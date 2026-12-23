@@ -764,7 +764,24 @@ class CacheTransferManager:
                 if ticket.producer_ready is not None:
                     ticket.producer_ready.synchronize()
                 sync_start = time.time_ns() if DIAG.kv_io_traced and self.runtime is not None else None
-                if paged_targets is not None:
+                if devices and self.device.type == "npu":
+                    # Synchronous mode must also avoid direct host DMA on peers.
+                    primary = self.runtime.current_stream(self.device)
+                    targets = paged_targets
+                    if targets is None:
+                        targets = [tuple(torch.empty_like(t, device=kv_layer_device(cache, i, device))
+                                         for t in pair) for i, pair in enumerate(legacy)]
+                        ticket.destination_cache = wrap_copies(targets)
+                    try:
+                        with kv_copy_group(self.runtime, primary, {}, sharded=True) as copy:
+                            for inputs, outputs in zip(legacy, targets, strict=True):
+                                for src, dst in zip(inputs, outputs, strict=True):
+                                    copy(src, dst)
+                    finally:
+                        primary.synchronize()
+                    ticket.submitted_bytes = size
+                    self.metrics[ticket.direction + "_bytes"] += size
+                elif paged_targets is not None:
                     for sources, targets in zip(legacy, paged_targets, strict=True):
                         for source, target in zip(sources, targets, strict=True):
                             target.copy_(source)

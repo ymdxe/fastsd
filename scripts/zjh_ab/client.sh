@@ -196,6 +196,9 @@ ARGS=(
   "${EXTRA[@]}"
   --exp_name "$EXP_DIR"
 )
+if [[ -n "${EDGE_BATCH_SIZE:-}" ]]; then
+  ARGS+=(--edge_batch_size "$EDGE_BATCH_SIZE")
+fi
 if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != vllm-ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
   ARGS+=(--draft_model "$DRAFT_MODEL")
   max_tasks=$(( (REQUESTS + INSTANCES - 1) / INSTANCES ))

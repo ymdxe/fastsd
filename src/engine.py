@@ -1617,7 +1617,12 @@ class Decoding(ABC):
                     probe_npu_fused_attention(**probe_args)
                 attention_info["target_attention_preflight_passed"] = True
             if device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
-                check_npu_kv_transport(device)
+                if tp_devices:
+                    # Peer preflight may leave the calling thread on the peer.
+                    check_npu_kv_transport(device, primary_device=target_model.device)
+                    target_runtime.set_device(target_model.device)
+                else:
+                    check_npu_kv_transport(device)
         paged_pool = make_paged_pool(target_model, self.args, tp_size=tp_size) if paged else None
         compile_mode = getattr(self.args, "target_compile", "eager")
         if compile_mode != "eager" and (requested_kv_batch_mode != "varlen" or cuda_tp is not None):

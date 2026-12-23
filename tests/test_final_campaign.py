@@ -450,6 +450,8 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
             self.assertEqual({(row["dataset"], row["max_tokens"], row["token_budget"]) for row in rows},
                              {("humaneval", 400, 4096)})
+            zero = subprocess.check_output(command + ["--method", "fastsd", "--kv-budget-mb", "0"], cwd=ROOT, env=env, text=True)
+            self.assertEqual(json.loads(zero)["kv_budget_mib"], 0)
             ar, _, specedge, _ = rows
             self.assertEqual(specedge["draft_structure"], "single_chain")
             self.assertEqual(specedge["specedge_max_context"], 1536)
@@ -477,7 +479,7 @@ class FinalCampaignTests(unittest.TestCase):
 
             for option, value, message in (("--specedge-max-context", "417", "SPECEDGE_MAX_CONTEXT"),
                                            ("--token-budget", "16", "bridge token"),
-                                           ("--kv-budget-mb", "0", "positive budget")):
+                                           ("--kv-budget-mb", "-1", "nonnegative budget")):
                 invalid = subprocess.run(command + ["--method", "specedge", option, value], cwd=ROOT, env=env,
                                          text=True, capture_output=True, timeout=15)
                 self.assertNotEqual(invalid.returncode, 0)

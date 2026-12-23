@@ -90,7 +90,7 @@ class CudaH1Copy:
 
     def allocate(self, pid, snapshot, nbytes, prepared_at):
         torch = self.torch
-        # No buffers/events are allocated after submit() starts the copy.
+        # Allocate destinations up front. NPU peer DMA also uses temporary primary storage.
         with self.runtime.stream(self._stream()):
             if isinstance(snapshot.cache, PagedHostCache):
                 destination = snapshot.cache.pool.create(snapshot.valid_len, speculative=True)
@@ -98,7 +98,7 @@ class CudaH1Copy:
                 pairs = []
                 for index, pair in enumerate(transfer_views(snapshot.cache)):
                     device = kv_layer_device(snapshot.cache, index, self.device)
-                    # Allocate on the stream that will write the KV shard.
+                    # NPU peers use the primary context for allocation and D2D submission.
                     stream = self.stream
                     if self.devices:
                         stream = kv_copy_stream(self.runtime, stream, self.peer_streams, device)
@@ -150,7 +150,8 @@ class CudaH1Copy:
 
     def consume(self, ticket, compute_stream):
         # Either host-ready, or the single consumer stream already waits on copy_done.
-        record_cache_consumer(ticket.destination_cache, self.runtime, compute_stream)
+        record_cache_consumer(ticket.destination_cache, self.runtime, compute_stream,
+                              ready=ticket.copy_done if self.devices else None)
         return ticket.destination_cache
 
     @staticmethod

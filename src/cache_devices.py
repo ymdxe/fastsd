@@ -1,6 +1,8 @@
 """Fence multi-device KV copies with the same logical ticket as single-device KV."""
 from contextlib import contextmanager
 
+import torch
+
 from .cache_views import transfer_views
 from .runtime import is_accelerator
 
@@ -32,11 +34,38 @@ def record_cache_consumer(cache, runtime, stream, *, ready=None):
 
 
 def kv_copy_stream(runtime, primary, peer_streams, device):
-    if device == primary.device:
+    if device == primary.device or device.type == "npu":
         return primary
     if device not in peer_streams:
         peer_streams[device] = runtime.Stream(device=device)
     return peer_streams[device]
+
+
+def _relay_npu(runtime, primary, source, target):
+    """Keep host DMA on the primary NPU, fencing both possible D2D streams."""
+    upload = source.device.type == "cpu"
+    shard = target if upload else source
+    peer = runtime.current_stream(shard.device)
+    # A contiguous primary buffer also handles sliced, non-contiguous KV views.
+    staging = torch.empty(shard.shape, dtype=shard.dtype, device=primary.device)
+    if upload:
+        staging.copy_(source, non_blocking=True)
+    ready = runtime.Event()
+    ready.record(primary)
+    peer.wait_event(ready)
+    try:
+        if upload:
+            target.copy_(staging, non_blocking=True)
+        else:
+            staging.copy_(source, non_blocking=True)
+    finally:
+        # Do not recycle staging or issue host DMA until the peer has joined.
+        done = runtime.Event()
+        done.record(peer)
+        primary.wait_event(done)
+        shard.record_stream(peer)
+    if not upload:
+        target.copy_(staging, non_blocking=True)
 
 
 @contextmanager
@@ -49,9 +78,9 @@ def kv_copy_group(runtime, primary, peer_streams, *, dependency=None, sharded=Fa
 
     def submit(source, target, stream):
         target.copy_(source, non_blocking=True)
-        if is_accelerator(source.device):
+        if is_accelerator(source.device) and source.device == stream.device:
             source.record_stream(stream)
-        if is_accelerator(target.device):
+        if is_accelerator(target.device) and target.device == stream.device:
             target.record_stream(stream)
 
     def copy(source, target):
@@ -59,6 +88,11 @@ def kv_copy_group(runtime, primary, peer_streams, *, dependency=None, sharded=Fa
             submit(source, target, primary)
             return
         device = target.device if target.device.type != "cpu" else source.device
+        if (device.type == "npu" and device != primary.device
+                and "cpu" in (source.device.type, target.device.type)):
+            with runtime.stream(primary):
+                _relay_npu(runtime, primary, source, target)
+            return
         stream = kv_copy_stream(runtime, primary, peer_streams, device)
         if device != primary.device and device not in active:
             stream.wait_event(dependency)
