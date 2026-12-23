@@ -73,6 +73,13 @@ def pinned_buffer_like(tensor, device: Any):
 
 def check_npu_kv_transport(device):
     runtime = accelerator_runtime(device)
+    # Each NPU device owns a separate runtime context. The service keeps the
+    # thread on the primary shard, so probing a TP peer (e.g. npu:1) must
+    # switch the context before creating streams or launching kernels on that
+    # device; otherwise aclnn launch fails with "stream is not in current
+    # context".
+    previous_device = runtime.current_device()
+    runtime.set_device(device)
     copy_stream = runtime.Stream(device=device)
     compute_stream = runtime.Stream(device=device)
     try:
@@ -97,6 +104,7 @@ def check_npu_kv_transport(device):
     finally:
         compute_stream.synchronize()
         copy_stream.synchronize()
+        runtime.set_device(previous_device)
 
 
 def resolve_dtype(dtype: str | torch.dtype | None, device: Any) -> torch.dtype:

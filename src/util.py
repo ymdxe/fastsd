@@ -498,6 +498,8 @@ def parse_arguments(*, target_tokenizer_only=False):
     parser.add_argument("--batch_planner", choices=("standard_sd_fifo",),
                         help="use Standard SD's FIFO batch admission for FastSD execution and lookahead")
     parser.add_argument("--scheduler_max_wait_s", type=float, default=1.0)
+    parser.add_argument("--predicted_pool", "--predicted-pool", action="store_true",
+                        help="FastSD continuous batching from per-phase pools with frozen priority scores")
     parser.add_argument("--freeze_prefetch_batch", action="store_true",
                         help="admit the FastSD lookahead batch without re-ranking after prediction")
     parser.add_argument("--prefetch_session_lookahead", action="store_true",
@@ -526,9 +528,9 @@ def parse_arguments(*, target_tokenizer_only=False):
                         help="reclaim just enough space for the upcoming KV")
     parser.add_argument(
         "--kv_residency_victim_policy",
-        choices=("lru", "cost_minus_idle_descending"),
-        default=os.environ.get("KV_RESIDENCY_VICTIM_POLICY", "cost_minus_idle_descending"),
-        help="GPU KV eviction policy: lru for AR, standard SD and SpecEdge, cost_minus_idle_descending for FastSD",
+        choices=("lru", "cost_minus_idle_descending", "random"),
+        default=os.environ.get("KV_RESIDENCY_VICTIM_POLICY"),
+        help="GPU KV eviction policy (defaults to lru for standard SD, cost_minus_idle_descending for FastSD)",
     )
     parser.add_argument("--measure_forward_gpu", action=argparse.BooleanOptionalAction, default=False,
                         help="record forward GPU events; requires a stream synchronize per batch")
@@ -648,6 +650,11 @@ def parse_arguments(*, target_tokenizer_only=False):
         if args.batch_planner or args.freeze_prefetch_batch or not (args.scheduler_policy == "legacy" or fifo_ablation):
             parser.error("--validate_chain requires native WRR/SpecEdge or FastSD FIFO with H1")
         args.pipeline_gamma_adapt = False
+    if args.kv_residency_victim_policy is None:
+        args.kv_residency_victim_policy = ("lru" if args.server_sched_mode in {"standard_sd", "specedge"}
+                                           else "cost_minus_idle_descending")
+    if args.kv_residency_victim_policy not in {"lru", "cost_minus_idle_descending", "random"}:
+        parser.error("invalid KV_RESIDENCY_VICTIM_POLICY")
     if args.server_sched_mode == "specedge":
         if args.kv_residency_budget_mb and args.kv_residency_activation == "bypass":
             parser.error("SpecEdge positive KV budget requires eager activation")
@@ -655,12 +662,18 @@ def parse_arguments(*, target_tokenizer_only=False):
         args.kv_residency_victim_policy = "lru"
     if args.server_sched_mode == "standard_sd":
         args.pipeline_gamma_adapt = False
-        args.kv_residency_victim_policy = "lru"
     if args.specedge_max_context is not None:
         if args.server_sched_mode != "standard_sd":
             parser.error("--specedge_max_context requires the standard SD runtime")
         if args.specedge_max_context < args.max_tokens + args.gamma + 2:
             parser.error("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
+    if args.predicted_pool:
+        if (args.server_sched_mode != "fastsd" or args.scheduler_policy != "legacy"
+                or args.batch_planner or args.freeze_prefetch_batch or args.prefetch_session_lookahead):
+            parser.error("--predicted_pool requires native FastSD WRR without other lookahead modes")
+        if args.kv_prefetch and args.kv_prefetch_implementation != "h1":
+            parser.error("--predicted_pool uses H1 for KV prefetch")
+        args.validate_batch_wait_ms = 0.0
     if args.freeze_prefetch_batch and (args.server_sched_mode != "fastsd" or not args.kv_prefetch):
         parser.error("--freeze_prefetch_batch requires the FastSD scheduler with prefetch enabled")
     if args.prefetch_session_lookahead and (args.server_sched_mode != "fastsd" or not args.kv_prefetch

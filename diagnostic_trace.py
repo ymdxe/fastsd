@@ -149,20 +149,20 @@ class DiagnosticTrace:
     def start_kv_io_trace(self):
         self.kv_io_traced = bool(self.final_dir)
         if self.kv_io_traced:
-            self.emit("window_kv_io_start")
+            self.emit("window_kv_io_start", stall_basis="forward_blocked_v1")
 
-    def kv_io_host_wait(self, start_epoch_ns, direction, stage):
+    def kv_io_host_wait(self, start_epoch_ns, direction, stage, **fields):
         self.emit("kv_io_host_wait", start_epoch_ns=start_epoch_ns, end_epoch_ns=time.time_ns(),
-                  direction=direction, stage=stage)
+                  direction=direction, stage=stage, **fields)
 
     def gpu_span(self, kind, start, end, **fields):
         if not self.active or self.origin is None:
-            self.kv_io_wait_drops += int(kind == "kv_io_wait")
+            self.kv_io_wait_drops += int(kind in {"kv_io_wait", "target_forward"})
             return
         with self.gpu_lock:
             if len(self.gpu_pending) >= 100000:
                 self.gpu_limit_drops += 1
-                self.kv_io_wait_drops += int(kind == "kv_io_wait")
+                self.kv_io_wait_drops += int(kind in {"kv_io_wait", "target_forward"})
                 return
             self.gpu_pending.append((kind, start, end, fields))
         self.gpu_collect()
@@ -174,9 +174,11 @@ class DiagnosticTrace:
             remaining = []
             for kind, start, end, fields in self.gpu_pending:
                 if end.query():
-                    self.emit("cuda_span", operation=kind,
-                              start_ms=self.origin.elapsed_time(start),
-                              end_ms=self.origin.elapsed_time(end), **fields)
+                    # Subtracting two float32 offsets several hours from the
+                    # origin can erase sub-ms waits. Measure the pair directly.
+                    start_ms = self.origin.elapsed_time(start)
+                    self.emit("cuda_span", operation=kind, start_ms=start_ms,
+                              end_ms=start_ms + start.elapsed_time(end), **fields)
                 else:
                     remaining.append((kind, start, end, fields))
             self.gpu_pending = remaining
@@ -199,7 +201,7 @@ class DiagnosticTrace:
                    "writer_alive_at_close":self.thread.is_alive(),
                    "unresolved_cuda_spans":len(self.gpu_pending),"cuda_limit_drops":self.gpu_limit_drops,
                    "kv_io_wait_drops":self.kv_io_wait_drops,
-                   "unresolved_kv_io_waits":sum(kind == "kv_io_wait" for kind, *_ in self.gpu_pending),
+                   "unresolved_kv_io_waits":sum(kind in {"kv_io_wait", "target_forward"} for kind, *_ in self.gpu_pending),
                    "scope":"Observer overhead is recorded, not subtracted from experiment latency."}
         self.path.with_name("trace-summary-"+str(os.getpid())+".json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
 

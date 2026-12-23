@@ -1223,10 +1223,15 @@ class TargetSchedulerRuntime:
             # an event wait, not a poll, so finished-work leftovers can never
             # spin the planner.
             self.metrics["idle_waits"] += 1
+            blockers = getattr(plan, "_kv_wait_tickets", None)
+            if blockers:
+                wait_start = time.time_ns()
             if self._wake_event is not None:
                 self._wake_event.wait(1.0)
             else:
                 self._poll_ingress(None)
+            if blockers:
+                DIAG.kv_io_host_wait(wait_start, "h2d", "admission_wait", ticket_ids=blockers)
 
     def _drain_on_shutdown(self) -> None:
         """Graceful shutdown: complete or explicitly terminate accepted work.

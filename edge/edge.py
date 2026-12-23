@@ -1343,7 +1343,6 @@ class EdgeRunner(Decoding):
                     draft_engine=draft_engine,
                     slot_key=("warmup", proc_id, warmup_idx),
                 )
-                del warmup_gamma
                 if verify_method == "rejection":
                     draft, draft_rows = cache.generate_with_probs(prefix, 1)
                     sparse_ids, sparse_probs = sparse_block_from_dense(draft_rows, draft_top_k)
@@ -2456,8 +2455,9 @@ class EdgeRunner(Decoding):
         if online_work is None:
             worker_gamma = worker_gammas(worker_gamma, self.args.num_drafts)[proc_id]
         central = online_work is None and getattr(self.args, "dataset_assignment", "shard") == "central"
-        if central and not (final_run and os.environ.get("FASTSD_WINDOW_DURATION_S")):
-            raise ValueError("central draft assignment requires a fixed-duration final experiment")
+        if central and not (final_run and (os.environ.get("FASTSD_WINDOW_DURATION_S")
+                                          or os.environ.get("FASTSD_FULL_DATASET") == "1")):
+            raise ValueError("central draft assignment requires a timed or full-dataset final experiment")
 
         # NPU card masks are applied by the launcher. Workers use logical ordinals.
         from src.experiment_devices import configured_worker_devices

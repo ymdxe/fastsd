@@ -540,6 +540,63 @@ def _eligible(item, selected, reserved):
     )
 
 
+class RankedVisits:
+    """FastSD visits for a snapshot with precomputed per-request scores.
+
+    Each visit consumes a candidate. An unsuccessful budget check may
+    backfill the same WRR slot. Unchosen entries survive in the live pool.
+    """
+
+    def __init__(self, items, scores, generation_gates=()):
+        self.taken = set()
+        self.ranked = sorted(items, key=lambda x: scores[x.work_id], reverse=True)
+        self.blocked = set()
+        self.gates = {}
+        for predecessors, successors in generation_gates:
+            # Each phase has its own gate. Count even cold predecessors,
+            # which are absent from the device-ready WRR candidates.
+            gate = (set(predecessors), successors)
+            self.blocked.update(successors)
+            for key in predecessors:
+                self.gates[key] = gate
+        self._populate()
+
+    def _populate(self):
+        self.queues = {coord: deque() for coord in _QUEUE_COORDINATES.values()}
+        self.overdue = {cat: deque() for cat in FASTSD_VISIT_QUEUE_ORDER}
+        for item in self.ranked:
+            if item.work_id in self.blocked or item.work_id in self.taken:
+                continue
+            self.queues[item.task_type, item.category].append(item)
+            if item.is_overdue_prefill:
+                self.overdue[item.category].append(item)
+
+    def admitted(self, item, sl):
+        # Visiting a candidate is not admission: KV/token rejections and
+        # partial slices must not unlock the next generation.
+        gate = self.gates.get(item.work_id)
+        if gate is None or sl.draft_token_count < item.remaining_tokens:
+            return
+        remaining, successors = gate
+        remaining.remove(item.work_id)
+        if not remaining:
+            self.blocked.difference_update(successors)
+            # At most once per phase. Reuse the sorted scores and the WRR
+            # cursor, including when both phases share fused Verify queues.
+            self._populate()
+
+    def take(self, category):
+        # Same overdue override and soft-fill order as take_for_visit.
+        for name in (None, *FASTSD_VISIT_QUEUE_ORDER[category]):
+            queue = self.overdue[category] if name is None else self.queues[_QUEUE_COORDINATES[name]]
+            while queue:
+                item = queue.popleft()
+                if item.work_id not in self.taken:
+                    self.taken.add(item.work_id)
+                    return item
+        return None
+
+
 def take_for_visit(state, category, selected, accept_stats, now, reserved,
                    latency_priority=True):
     """Choose a queue first, then its highest original score, without fit filtering.
@@ -613,6 +670,8 @@ def plan_iteration(
     validate_kv_budget: int = 0,
     backfill: bool = False,
     oldest_first: bool = False,
+    frozen_scores: Mapping[str, float] | None = None,
+    generation_gates=(),
 ) -> AdmissionPlan:
     """Build an admission plan without mutating queues or WorkItems.
 
@@ -635,6 +694,12 @@ def plan_iteration(
     accept_stats = accept_stats or {}
     selected: set[str] = set()
     reserved = set(reserved_work_ids)
+    ranked = None
+    if frozen_scores is not None:
+        if selection_policy != "legacy" or oldest_first:
+            raise ValueError("frozen pool scores require FastSD WRR")
+        ranked = RankedVisits(_all_candidates(state, selected, reserved), frozen_scores, generation_gates)
+        selected_pids = set()
     verify: list[ExecutionSlice] = []
     prefill: list[ExecutionSlice] = []
     used = 0
@@ -669,8 +734,13 @@ def plan_iteration(
                     break
         else:
             category = FASTSD_VERIFY_WRR_ORDER[cursor]
-            item = take_for_visit(state, category, selected, accept_stats, now, reserved,
-                                  latency_priority)
+            if ranked is not None:
+                item = ranked.take(category)
+                if item is not None and item.proc_id in selected_pids:
+                    continue
+            else:
+                item = take_for_visit(state, category, selected, accept_stats, now, reserved,
+                                      latency_priority)
         diag_wrr_item = item
         diag_values = []
         if selection_policy in {"fcfs", "progress"}:
@@ -724,9 +794,13 @@ def plan_iteration(
         selected_items.append(item)
         visit_ids.append(item.work_id)
         # The KV belongs to a device; each plan can reserve that device once.
-        reserved.update(candidate.work_id for candidate in
-                        _all_candidates(state, selected, reserved)
-                        if candidate.proc_id == item.proc_id)
+        if ranked is None:
+            reserved.update(candidate.work_id for candidate in
+                            _all_candidates(state, selected, reserved)
+                            if candidate.proc_id == item.proc_id)
+        else:
+            selected_pids.add(item.proc_id)
+            ranked.admitted(item, sl)
         if sl.task_type == "verify":
             verify.append(sl)
         else:

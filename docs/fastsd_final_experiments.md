@@ -6,7 +6,7 @@
 
 | 项目 | 已有实现 | 最终实验补充 |
 | --- | --- | --- |
-| 部署与工作负载 | `runall_five`、HumanEval 分片和分布式 jobs 管理 | 四种数据集、按节点分配的单一 Poisson 到达轨迹、跨节点 warm-up 后统一释放 |
+| 部署与工作负载 | `runall_five`、HumanEval 分片和分布式 jobs 管理 | 多种数据集、按节点分配的单一 Poisson 到达轨迹、跨节点 warm-up 后统一释放 |
 | 延迟与吞吐 | Edge 逐请求 JSONL，已有 TTFT、TPOT、E2E 与 token 统计 | 按计划到达计算用户侧延迟，保留服务时间，逐请求 CSV，保存失败和缺失状态 |
 | 调度 | FastSD planner、FIFO 选择策略和标准 SD singleton | 按调用保存 planner、lookahead、队列等待、队列长度和 worker 活跃区间 |
 | KV | H1、LRU victim policy、按需恢复、纯 GPU residency | H1 和常规 KV 复制共用票据和消费记录，含 GPU 计时、大小、带宽、与 forward 的重叠和暴露等待 |
@@ -42,7 +42,7 @@ worker ID 从每个节点的 `0` 开始，区间包含两个端点。优先级�
 
 实验脚本的 token budget 固定默认 `4096`，可用 `--token-budget` 或 campaign 的 `token_budget` 覆盖。`--batch-size` 独立控制最大批大小。Campaign 将各节点的 gamma、target gamma 和 token budget 写入运行配置。`five`、`fastsd_abba` 和 `standard_sd_only` 默认把 `--arrival` 解释为每节点速率，可通过 `--arrival-scope total` 分摊总速率。最终实验使用单一全局到达序列。
 
-全量模式下，每个 draft 运行一遍完整数据集，每轮请求数为数据集样本数乘以 draft 数。各节点共享本地的完整 JSONL。最终实验为每个 draft 下发独立的到达计划，逐请求 CSV 保留原始样本 ID 和对应的 draft。`smoke` 阶段使用短负载。历史分片负载可用 `runall_five.sh --dataset-assignment shard` 或 campaign 配置的 `"dataset_assignment": "shard"` 运行。`four_methods` 使用下文的固定窗口负载。
+全量模式下，每个 draft 运行一遍完整数据集，每轮请求数为数据集样本数乘以 draft 数。各节点共享本地的完整 JSONL。最终实验为每个 draft 下发独立的到达计划，逐请求 CSV 保留原始样本 ID 和对应的 draft。`smoke` 阶段使用短负载。历史分片负载可用 `runall_five.sh --dataset-assignment shard` 或 campaign 配置的 `"dataset_assignment": "shard"` 运行。`four_methods` 可选择按时截断或跑完全部任务。
 
 从历史分片负载切换到全量负载时，指定新的 `--output` 目录，并在该目录重新执行 `calibrate` 锁定 SLO。正式实验在全局 1.6 req/s 下，ShareGPT 的 256-draft 校准每轮计划 28,160 个请求，到达窗口约 4 小时 53 分钟，另计预热和末尾请求处理时间。
 
@@ -108,6 +108,23 @@ bash "$runner" report --output "$output"
 
 `no_robin` 使用 FastSD planner 的 FIFO 选择，保留 pipeline、proactive drafting、KV 策略和批处理。`lru` 使用 LRU eviction 和按需恢复。`lru_prefetch` 保留 H1 预取，与 Full FastSD 的对比可以观察 victim policy 的差异。`no_offload` 将 KV residency budget 设为 0。标准 SD 使用 `sd-cpu`，启动独立的 `standard_sd` planner。它按 worker 入队顺序选任务，遵守 batch size 和实际 forward token 预算，支持分块 prefill 并对可容纳的 verify proposal 做整段验证。超过整批 token 预算的 proposal 分批推进。`scheduler_metrics.json` 的 `scheduler` 字段记录为 `standard_sd`。每轮独立启动和预热，工作负载、请求预算和测量边界由同一配置产生。
 
+## 四方法全量测量（不截断）
+
+```bash
+bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --config /path/to/fastsd-final.json --output runtime/m4-full \
+  --workload M4 --measurement-mode full \
+  --method fastsd_validate_predicted_pool \
+  --method fastsd_validate_predicted_pool_no_prefetch
+```
+
+去掉两个 `--method` 即跑默认四方法。也可用 JSON 顶层 `"measurement_mode": "full"` 或环境变量 `MEASUREMENT_MODE=full`。不设置时沿用原快照模式。使用新的输出目录；全量模式忽略配置文件中的时间窗设置，不要再显式传入 `--duration-s`、`--snapshot-lookback-s`、`--warmup-s`、`--grace-s`、`--max-round-s`。
+
+- 不改变 worker 数据集分配或 Poisson 到达计划。加载模型和每 worker 的 `warmup_requests` 结束、所有 worker 就绪后统一放行。用共同起点 `measurement-start` 到最后一条请求的 `completion_epoch_s` 作为 `duration_s`，包含发压间隔和尾部排空，不含控制器轮询和收尾。无固定轮次时限；保留就绪、单次 RPC 和收集文件的故障超时。
+- 原始请求、token 和资源记录仍增量落盘。所有 worker 完成后统一汇总。成功请求的最终输出 token 总数除以实际时长得到 `throughput_tok_s`、`goodput_tok_s` 和 `goodput_s`，请求吞吐为 `throughput_req_s`。时延取整轮成功请求的逐请求指标，缺失的时延不补零。能耗和 I/O 等待用同一段实际时间。
+- 通过验收要求 `n_ok == n_planned > 0`，无缺失、失败、超时、取消或 OOM，且 target 指标和记录校验通过。失败轮保留诊断数据但标为 `partial`，不作为完整结果。用 `python3 scripts/zjh_ab/accept.py ROUND_DIR --full` 复核。
+- 为兼容旧工具，仍输出每轮 `window_summary.json`、`window_summary.csv`、`csv/runs.csv` 和跨方法 `four_methods/window_trend.csv`。看 `measurement_mode=full` 的行及无前缀的吞吐和时延列，快照列不参与计算。
+
 ## HumanEval 四方法固定时刻采样
 
 `four_methods` 按顺序运行 `ar`、`standard_sd`、`specedge`、`fastsd`，每个方法一次。每个 draft 按原顺序读取完整的 HumanEval JSONL，四轮共用同一份全局到达计划，保存在 `four_methods/workload-replicate/<id>/all/humaneval.jsonl`。请求 ID 由节点、draft 和样本序号组成。每轮的计划请求数为样本数乘以 draft 数，128 个 drafts 和 164 条样本对应 20,992 个请求。
@@ -142,7 +159,7 @@ FastSD、标准 SD 和消融轮次在 draft worker 开始初始化会话和准�
 
 四方法快照的 `throughput_tok_s`、`goodput_s` 和 `goodput_tok_s` 均为 `n_snapshot_tokens / snapshot_lookback_s`，单位是 token/s。AR 在 edge 收到每个输出 token 时记录。推测解码记录验证通过并提交的 draft token，以及 target 采样后提交的 token，输出边界由 EOS 和生成长度决定。请求在快照时仍在途或随后被取消，已提交的输出照常计入。`n_ok` 等请求计数用于 E2E 样本核对。
 
-`io_stall_s` 从发压 gate `t0` 累计到实际截断时刻，含发压预热。它取 target 侧 KV 搬运的同步提交、等待，以及主计算流受 KV 依赖阻塞的时间区间并集。同一时段只算一次，在途请求产生的等待也计入。`csv/io_stall_events.csv` 保留每段等待的起止时间和与测量区间的交集。trace 缺失或不完整时，`io_stall_s` 留空。
+`io_stall_s`（`forward_blocked_v1`）是从共同 gate 到实际截止时刻，Target 因 KV I/O 无法推进 forward 的墙钟秒数。先合并需求恢复、释放空间时必须等待的传输、计算流等待 KV fence，以及没有可执行任务时等待候选 KV 的区间，再减去与任意 target forward 设备区间的交集。等待候选时只计到首次唤醒或首份 KV 就绪，以较早者为准。不计提交、绑定、普通空队列、主动等组批、后台预取或单纯的传输时长。多个请求同时等待只计一次。原始依赖等待见 `csv/io_stall_events.csv`，去重并扣除计算重叠后的可累加区间见 `csv/io_stall_intervals.csv`。缺少该版本的采集标记、事件缺失或时间轴不完整时汇总留空，不再用 edge 请求耗时之和替代；完整观测且未阻塞才为 0。
 
 `client_delivery_throughput_tok_s` 使用全测量窗内客户端收到的 token 数除以实际测量窗长度，包含截止时未完成请求已收到的 token，排除测量窗之前和收尾阶段的 token。`client_tokens_from_unfinished_requests` 单列这部分输出。`csv/client_nodes.csv` 按执行节点统计窗口内开始数、成功完成数、交付 token 数和长度分布。输入长度取已开始且观察到 token 数的请求。输出长度取窗口内活动请求截止时的累计交付长度。`csv/token_events.csv` 用 `client_delivery_included` 标记参与吞吐计算的 token 块。
 
@@ -188,6 +205,46 @@ SpecEdge 使用各节点的标准 SD Python 环境、HTTP 服务和 worker 线�
 
 FastSD、AR、标准 SD 和 SpecEdge 识别到 EOS 后直接释放该会话的 KV。达到生成上限时，AR 由 target 释放，推测方法由 edge 在保存完成记录后请求释放。数据集停止标记等由 edge 判定的结束条件走同一条释放路径。
 
+## FastSD 预测池与连续组批
+
+在 `four_methods` 下，分离 RPC 使用 `fastsd_predicted_pool`，融合 Validate 使用 `fastsd_validate_predicted_pool`。直接启动 Target 可加 `--predicted_pool`。原来的 `fastsd` 和 `fastsd_validate` 保留原调度，便于同协议对照。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --workload M4 --method fastsd_validate --method fastsd_validate_predicted_pool \
+  --batch-size 128 --token-budget 4096 --output runtime/validate-pool-compare
+```
+
+- Prefill 和 Verify 各有独立的预测池。每代累计接纳至多 `batch_size` 个 RPC，初始不足时允许后续到达的请求补入。完成或取消不返还名额，同一 RPC 分片执行只计一次。每个类型最多两代：当前代 G 和预取代 G+1。G 满额且有成员实际开始 forward 后才能预测和预取 G+1。未派发的整代全部取消且没有更老的请求时可直接换代。
+- 入池时冻结延迟优先级分数。长度仍随原有动态分桶更新，保留短中长 6:3:1 WRR、队列回填和超期 Prefill 规则。每次 forward 开始后，控制线程接收新任务并为池中缺失的 KV 提交独立 H1 预取。已提交的副本按会话、版本和长度校验，预算不足时保留未预取的成员。
+- 每次 forward 边界从两池的就绪请求混合组批，共用一个 `batch_size`、token budget 和原有 KV 准入约束。同类型的 G 代最后一个请求的最后一片通过准入后，才可在同一批剩余位置上按 WRR 和冻结分数选择就绪的 G+1 请求。G+1 实际开始 forward 且满额后才可预测 G+2，不等待 G 的结果返回。仅生成计划或预留位置不会触发换代。
+- 本代有就绪任务即可执行，不必凑满。若 G 还有未就绪、预算不够或待续的成员，G+1 不能越过它们，另一类型仍可独立填充。两类当前代都无就绪请求时，只等待当前代的 H1；没有可用预取时按需恢复一条。这一约束可能导致跨代边界出现小批。
+- 首轮 Validate 计入 Prefill 池，保留原有 Verify 评分、融合输入、超长提示分块和原子回复。新模式关闭 Validate 额外凑批等待。正在执行的 forward 不支持插入新行，同批长 prompt 仍会影响该批完成时间。
+- `csv/target_events.csv` 中 `plan_kind=lookahead_pool` 的 `pool_entries` 每行依次记录 work_id、池类型、代号、代内累计序号、入池长度桶和冻结分数。`plan_kind=admission` 记录实际选中请求、池中待执行数、ready 数、延后等待 KV 的请求数与按需恢复标记。`pool_selected_generations` 按准入顺序记录 [work_id, 类型, 代号]；`pool_ready_deferred` 为组批开始时下一代已就绪数，`pool_next_selected` 为本批实际跨代补入数。窗口汇总中的 `window_pool_prefill_admissions`、`window_pool_verify_admissions`、`window_pool_mixed_batches` 和 `window_pool_demand_batches` 按调度事件时间统计。
+
+### 预测池内的 KV 预取消融
+
+| 协议 | H1 提前搬运 | 仅按需恢复 |
+| --- | --- | --- |
+| 分离 RPC | `fastsd_predicted_pool` | `fastsd_predicted_pool_no_prefetch` |
+| 融合 Validate | `fastsd_validate_predicted_pool` | `fastsd_validate_predicted_pool_no_prefetch` |
+
+同一行内保留双代池、优先级冻结、连续组批、Robin、分桶、预算和 MinusIdle。关闭预取时不发预测 H2D：缺 KV 的行也参加正常组批，准入后按需恢复，不使用 H1 全冷时的单行兜底。旧的 `no_prefetch` 不带预测池，不能替代该对照。要比较整套方案，再添加同一协议的 `fastsd` 或 `fastsd_validate`。
+
+固定时长各一次（按部署实际路径传 `--config`）：
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --config runtime/pool-ablation.example.json --workload M4 \
+  --method fastsd_validate_predicted_pool --method fastsd_validate_predicted_pool_no_prefetch \
+  --batch-size 128 --token-budget 4096 --kv-budget-mb 4096 \
+  --output runtime/pool-prefetch-ablation
+```
+
+正式 `ablation` 阶段默认包含以上两对方法，也可重复传 `--method` 仅跑指定对照。该阶段使用已有 SLO 锁、配置的 repetitions 和 low/high 预算，不使用固定时长快照。两种压力的预算应不同。可先加 `--plan` 预览。
+
+`target_kv_restore_mode`、`target_prefetch_copy_count`、`target_prefetch_bytes`、`target_prefetch_ready_hits` 记录 Target 全轮数据，不是快照差值。关闭预取组允许 demand H2D，不允许预测搬运。若开启组没有发生预取或淘汰，应先核对内存压力，不据此判断搬运重叠的收益。
+
 ## Robin 锁批与 KV 预算对照实验
 
 两轮共用一份 HumanEval 到达计划、同一个 seed、相同的 draft 配置和 KV 预算。每轮运行一次，在 25 分钟处取最近 300 秒的 token 快照。
@@ -213,16 +270,44 @@ RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_metho
 
 加 `--plan` 可预览两轮配置。`four_methods/window_trend.csv` 汇总快照指标和 KV 统计。`csv/transfers.csv` 保留逐次搬运，`csv/target_events.csv` 可按 `prediction_id` 核对锁批，按 `reason` 核对预算卸载和 EOS 释放。KV 搬运量和卸载次数按 warmup 结束至截止时刻统计，峰值 KV 来自全轮 target 统计。
 
-### FastSD 的 LRU 卸载对照
+### FastSD / Standard SD 的 KV victim 对照
 
-`fastsd_kv_budget_lru` 和 `fastsd_kv_budget` 共用 Robin、H1 预取和按缺口回收。两轮只切换待卸载 KV 的排序，分别使用 LRU 和重计算成本减空闲时间。`four_methods/window_trend.csv` 的 `target_kv_reclaim_policy` 和 `target_kv_victim_policy` 记录 target 实际使用的策略。
+| 策略 | FastSD 预算对照 | FastSD-Validate 对照 | FastSD Pool（Validate） | Standard SD |
+| --- | --- | --- | --- | --- |
+| MinusIdle | `fastsd_kv_budget` | `fastsd_validate` | `fastsd_validate_predicted_pool` | `standard_sd_kv_budget` |
+| LRU | `fastsd_kv_budget_lru` | `fastsd_validate_lru` | `fastsd_validate_predicted_pool_lru` | `standard_sd_kv_budget_lru` |
+| Random | `fastsd_kv_budget_random` | `fastsd_validate_random` | `fastsd_validate_predicted_pool_random` | `standard_sd_kv_budget_random` |
+
+Random 在未受保护的、常驻设备的 session KV 中均匀随机选择，不按长度或耗时加权，直到覆盖预算缺口。使用实验 seed 初始化独立的随机数生成器，不影响 token 采样。每组只改变 victim 策略；FastSD-Validate 保留本分支的融合 Validate 协议、原有调度和 H1，Standard SD 保留 FIFO planner 与按需恢复。CPU batching 配置、请求分配和数据统计逻辑不变。
+
+固定时长模式下，可直接对比新分支的 Validate 版本和 Standard SD：
 
 ```bash
 RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
-  --method fastsd_kv_budget --method fastsd_kv_budget_lru \
+  --method fastsd_validate --method fastsd_validate_lru --method fastsd_validate_random \
+  --method standard_sd_kv_budget --method standard_sd_kv_budget_lru --method standard_sd_kv_budget_random \
   --kv-budget-mb 4096 --duration-s 1500 --snapshot-lookback-s 300 \
-  --output runtime/fastsd-kv-lru-compare
+  --output runtime/kv-victim-compare
 ```
+
+也可用表中的 FastSD 预算对照方法保留原有分离协议，或加 `--plan` 检查启动配置。默认 `kv` stage 对 FastSD 预算对照和 Standard SD 两组分别跑三策略的 low/high 压力实验，保留可行的 no-offload 对照。`four_methods/window_trend.csv` 的 `target_kv_reclaim_policy` 和 `target_kv_victim_policy` 记录 target 实际使用的策略。
+
+预测池的 victim 对照同样补齐。`fastsd_predicted_pool_lru/random` 和 `fastsd_validate_predicted_pool_lru/random` 与对应的 base 方法只差 victim 策略，H1 预取保持开启，预测池、双代、Robin 和预算约束不变。关闭预取的 `_no_prefetch` 不参与 victim 对照。
+
+```bash
+RUNALL_CONTROLLER=npu bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
+  --method fastsd_validate_predicted_pool \
+  --method fastsd_validate_predicted_pool_lru \
+  --method fastsd_validate_predicted_pool_random \
+  --method standard_sd_kv_budget \
+  --method standard_sd_kv_budget_lru \
+  --method standard_sd_kv_budget_random \
+  --kv-budget-mb 1300 --batch-size 16 --token-budget 4096 \
+  --measurement-mode snapshot --duration-s 1200 --snapshot-lookback-s 600 \
+  --output runtime/kv-victim-pool-compare
+```
+
+`--kv-budget-mb` 每次只能给一个值，五档压力各自提交一轮，例如 512 / 1024 / 1536 / 2048 / 2560 MiB。每档六个方法共 30 轮。建议固定 64 draft（如 node4 `cpu=40,1=8,2=8,3=8`）、batch 16、`--arrival 0.28`、全量数据 replicate，再按 `target_kv_evictions/restores`、`io_stall_s`、`snapshot_throughput_tok_s`、（开预取时的）`target_prefetch_ready_hits` 判断各策略差异。512 MiB 对 batch 16 可能不可行，先看 `--plan` 和实际 eviction/restore 是否形成压力。`_no_prefetch` 与预取组继续分开比较。
 
 ## FastSD 批后卸载对照实验
 

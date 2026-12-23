@@ -23,7 +23,7 @@ cli_options() {
   cat <<'EOF'
 Suite and workload|
 suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, standard_sd_only, final
-method|FINAL_METHOD|final suite: ar, fastsd, fastsd_validate, specedge_validate, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_prefetch_driven, standard_sd, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
+method|FINAL_METHOD|final suite: ar, fastsd, fastsd_predicted_pool, fastsd_predicted_pool_lru, fastsd_predicted_pool_random, fastsd_predicted_pool_no_prefetch, fastsd_predicted_pool_no_prefetch_lru, fastsd_predicted_pool_no_prefetch_random, fastsd_validate_predicted_pool, fastsd_validate_predicted_pool_lru, fastsd_validate_predicted_pool_random, fastsd_validate_predicted_pool_no_prefetch, fastsd_validate_predicted_pool_no_prefetch_lru, fastsd_validate_predicted_pool_no_prefetch_random, fastsd_validate, fastsd_validate_lru, fastsd_validate_random, specedge_validate, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_kv_budget_random, fastsd_prefetch_driven, standard_sd, standard_sd_kv_budget, standard_sd_kv_budget_lru, standard_sd_kv_budget_random, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
 mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: use existing SSH tunnels and --port-base)
 specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
@@ -44,6 +44,7 @@ arrival-seed|ARRIVAL_SEED|arrival seed (default 1234)
 ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses --arrival and --arrival-scope)
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
+measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
 duration-s|DURATION_S|enable fixed-duration final round, 600–2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
@@ -325,7 +326,11 @@ TARGET_GPU="$TARGET_TP_GPUS"
 TARGET_MIN_FREE_MB="${TARGET_MIN_FREE_MB:-20000}"
 COLLECT_RETRIES="${COLLECT_RETRIES:-5}"
 COLLECT_RETRY_DELAY="${COLLECT_RETRY_DELAY:-2}"
-COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-12}"
+if [[ "${MEASUREMENT_MODE:-}" == full ]]; then
+  COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-1800}"
+else
+  COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-12}"
+fi
 PORT_BASE="${PORT_BASE:-40003}"
 PORT="${PORT:-$PORT_BASE}"
 TUNNEL_BASE="${TUNNEL_BASE:-40004}"
@@ -396,8 +401,24 @@ TOKEN_BUDGET_OVERRIDE="${TOKEN_BUDGET_OVERRIDE:-}"
 VERIFY_METHOD="${VERIFY_METHOD:-rejection}"
 DATASET_ASSIGNMENT="${DATASET_ASSIGNMENT:-replicate}"
 WINDOW_MODE=0
+FULL_MODE=0
 TOKEN_SNAPSHOT=0
-if [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOOKBACK_S:-}" || "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
+case "${MEASUREMENT_MODE:-}" in
+  full)
+    [[ "$RUNALL_SUITE" == final && "$DATASET_ASSIGNMENT" != shard && -z "$AR_ARRIVAL_RATE" ]] ||
+      cli_error 'full measurement requires --suite final, complete datasets and a shared --arrival'
+    FULL_MODE=1
+    ROUND_TIMEOUT=0  # GNU timeout 0 disables the edge process deadline.
+    [[ "${FINAL_METHOD:-}" != fastsd_central_queue ]] || DATASET_ASSIGNMENT=central
+    unset FASTSD_ROUND_HARD_EPOCH FASTSD_WINDOW_DURATION_S FASTSD_WINDOW_CUTOFF_EPOCH
+    unset FASTSD_REPORT_{DURATION_S,WARMUP_S,GRACE_S,MAX_ROUND_S,SNAPSHOT_LOOKBACK_S}
+    export MEASUREMENT_MODE=full
+    ;;
+  snapshot) SNAPSHOT_LOOKBACK_S="${SNAPSHOT_LOOKBACK_S:-600}" ;;
+  "") ;;
+  *) cli_error 'measurement mode must be full or snapshot' ;;
+esac
+if (( ! FULL_MODE )) && [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOOKBACK_S:-}" || "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
   WINDOW_MODE=1
   if [[ "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
     DATASET_ASSIGNMENT=central
@@ -429,7 +450,7 @@ if [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOO
     cli_error 'require duration-s + warmup-s + effective grace-s <= max-round-s <= 3600'
   export FASTSD_REPORT_DURATION_S="$DURATION_S" FASTSD_REPORT_WARMUP_S="$WARMUP_S" \
     FASTSD_REPORT_GRACE_S="$GRACE_S" FASTSD_REPORT_MAX_ROUND_S="$MAX_ROUND_S"
-  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|fastsd_validate|specedge_validate|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|fastsd_kv_budget(_lru)?|fastsd_prefetch_driven)$ ]] ||
+  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|fastsd(_validate)?_predicted_pool(_no_prefetch)?(_lru|_random)?|fastsd_validate(_lru|_random)?|specedge_validate|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|(fastsd|standard_sd)_kv_budget(_lru|_random)?|fastsd_prefetch_driven)$ ]] ||
     cli_error 'fixed-duration rounds use --suite final and a four_methods method'
   [[ -z "$AR_ARRIVAL_RATE" ]] || cli_error 'fixed-duration rounds use the shared --arrival for every method'
 fi
@@ -683,8 +704,16 @@ case "$RUNALL_SUITE" in
       ar) ROUNDS=('ar ar disabled') ;;
       fastsd) ROUNDS=('fastsd fastsd h1') ;;
       fastsd_central_queue) ROUNDS=('fastsd_central_queue fastsd h1') ;;
+      fastsd_predicted_pool_no_prefetch*)
+        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} disabled") ;;
+      fastsd_predicted_pool|fastsd_predicted_pool_lru|fastsd_predicted_pool_random)
+        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_predicted_pool requires H1 prefetch'
+        if [[ "$FINAL_METHOD" == *_lru || "$FINAL_METHOD" == *_random ]]; then
+          (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+        fi
+        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} h1") ;;
       fastsd_frozen_batch) ROUNDS=('fastsd_frozen_batch fastsd-frozen-batch h1') ;;
-      fastsd_kv_budget|fastsd_kv_budget_lru)
+      fastsd_kv_budget|fastsd_kv_budget_lru|fastsd_kv_budget_random)
         [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
         (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
         ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} h1") ;;
@@ -696,16 +725,24 @@ case "$RUNALL_SUITE" in
       no_robin)
         [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'no_robin requires H1 prefetch'
         ROUNDS=('no_robin fastsd-norobin h1') ;;
-      fastsd_validate|specedge_validate)
+      fastsd_validate*|specedge_validate)
         [[ "$VERIFY_METHOD" == rejection ]] || cli_error "$FINAL_METHOD requires rejection sampling"
         (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'Validate token budget must fit maximum gamma plus the bridge'
-        if [[ "$FINAL_METHOD" == fastsd_validate ]]; then
+        if [[ "$FINAL_METHOD" == fastsd_validate_predicted_pool_no_prefetch* ]]; then
+          ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
+        elif [[ "$FINAL_METHOD" == fastsd_validate* ]]; then
           [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_validate requires H1 prefetch'
-          ROUNDS=('fastsd_validate fastsd_validate h1')
+          if [[ "$FINAL_METHOD" == *_lru || "$FINAL_METHOD" == *_random ]]; then
+            (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+          fi
+          ROUNDS=("$FINAL_METHOD $FINAL_METHOD h1")
         else
           ROUNDS=('specedge_validate specedge_validate disabled')
         fi ;;
       standard_sd) ROUNDS=('standard_sd sd-cpu disabled') ;;
+      standard_sd_kv_budget|standard_sd_kv_budget_lru|standard_sd_kv_budget_random)
+        (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} disabled") ;;
       specedge)
         [[ "${SPECEDGE_MAX_CONTEXT:-2048}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_MAX_CONTEXT must be a positive integer'
         (( TARGET_GAMMA + MAX_TOKENS + 2 <= ${SPECEDGE_MAX_CONTEXT:-2048} )) || cli_error 'SpecEdge context must fit gamma, output budget, and a prompt'
@@ -800,8 +837,8 @@ print_run_plan() {
       ar) printf 'target_runtime=vllm target_mode=ar vllm_python=%q\n' "${VLLM_PYTHON:-$GPU_PY}" ;;
       no_prefetch) printf 'batch_planner=robin kv_restore_mode=demand_only\n' ;;
       no_robin) printf 'batch_planner=standard_sd_fifo kv_restore_mode=h1\n' ;;
-      fastsd_validate|specedge_validate)
-        printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=%s\n' "${FINAL_METHOD%_validate}"
+      fastsd|fastsd_validate*|specedge_validate)
+        printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=%s\n' "${FINAL_METHOD%%_validate*}"
         printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;
       specedge)
         printf 'target_runtime=cloud_service batch_planner=standard_sd_fifo kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain specedge_max_context=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}"
@@ -809,6 +846,25 @@ print_run_plan() {
       *)
         printf 'target_attention_backend=%s\n' "$TARGET_ATTENTION_BACKEND"
         printf 'target_compile=%s\n' "$TARGET_COMPILE" ;;
+    esac
+    case "${FINAL_METHOD:-}" in
+      fastsd|fastsd_predicted_pool*|fastsd_kv_budget*|standard_sd_kv_budget*|fastsd_validate*)
+        if [[ "$FINAL_METHOD" == *_predicted_pool* || "$FINAL_METHOD" == fastsd ]]; then
+          printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
+        fi
+        case "$FINAL_METHOD" in
+          *_lru) victim=lru ;;
+          *_random) victim=random ;;
+          *) victim=cost_minus_idle_descending ;;
+        esac
+        printf 'kv_reclaim_policy=budget kv_victim_policy=%s\n' "$victim"
+        if [[ "$FINAL_METHOD" == *_predicted_pool_no_prefetch* ]]; then
+          printf 'batch_planner=robin kv_restore_mode=demand_only\n'
+        elif [[ "$FINAL_METHOD" == fastsd || "$FINAL_METHOD" == fastsd_* ]]; then
+          printf 'batch_planner=robin kv_restore_mode=h1\n'
+        else
+          printf 'batch_planner=standard_sd_fifo kv_restore_mode=demand_only\n'
+        fi ;;
     esac
   fi
   if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
@@ -833,8 +889,10 @@ print_run_plan() {
     printf 'arrival_scope=%s verify=%s temperature=%s top_p=%s top_k=%s draft_top_k=%s\n' \
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
+    local planned_prefetch="$KV_PREFETCH_IMPLEMENTATION"
+    if [[ "${FINAL_METHOD:-}" == *_predicted_pool_no_prefetch* ]]; then planned_prefetch=disabled; fi
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
-      "$KV_PREFETCH_IMPLEMENTATION" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
+      "$planned_prefetch" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
   fi
   printf 'warmup_requests=%s measure_energy=%s power_monitor=%s\n' "${WARMUP_REQUESTS:-0}" "$MEASURE_ENERGY" "$POWER_MONITOR"
@@ -895,7 +953,9 @@ print_run_plan() {
     printf 'dataset_assignment=%s samples_per_draft=%s round_timeout=%s\n' \
       "$DATASET_ASSIGNMENT" "$samples_per_draft" "$ROUND_TIMEOUT"
   fi
-  if (( WINDOW_MODE )); then
+  if (( FULL_MODE )); then
+    printf 'measurement_mode=full end=last_completion expected_requests=%s\n' "$TOTAL_REQUESTS"
+  elif (( WINDOW_MODE )); then
     printf 'duration_s=%s warmup_s=%s grace_s=%s max_round_s=%s window_s=%s\n' \
       "$DURATION_S" "$WARMUP_S" "$GRACE_S" "$MAX_ROUND_S" "$((DURATION_S - WARMUP_S))"
     if (( TOKEN_SNAPSHOT )); then
@@ -917,7 +977,7 @@ model_hint="${model_hint##*/}"
 target_launch_error=''
 if (( MINDIE )); then
   : # The deployed service owns its model, TP and attention configuration.
-elif [[ "${FINAL_METHOD:-}" =~ ^(fastsd_prefetch_driven|fastsd_kv_budget(_lru)?)$ && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+elif [[ "${FINAL_METHOD:-}" =~ ^(fastsd_prefetch_driven|fastsd_kv_budget(_lru|_random)?)$ && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   target_launch_error="$FINAL_METHOD supports Ascend TP and single-device CUDA"
 elif [[ "$TARGET_ATTENTION_BACKEND" == flash_attn_paged && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   target_launch_error='flash_attn_paged uses a single CUDA process. Use flash_attn_varlen for CUDA process TP.'
@@ -1439,7 +1499,7 @@ start_target() {
     KV_OVERLAP_AUTO_FALLBACK="${KV_OVERLAP_AUTO_FALLBACK:-1}" \
     MEASURE_ENERGY="$energy" \
     FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE=target \
-    FASTSD_WINDOW_ROUND="$WINDOW_MODE" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
+    FASTSD_WINDOW_ROUND="$WINDOW_MODE" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" FASTSD_FULL_DATASET="$FULL_MODE" \
     "${draft_work_env[@]}" \
     POWER_MONITOR="$target_monitor" POWER_SAMPLE_INTERVAL_MS="$POWER_SAMPLE_INTERVAL_MS" \
     CLOUD_SERVICE_HOST=127.0.0.1 CLOUD_SERVICE_PORT="$PORT" \
@@ -1501,7 +1561,7 @@ start_edge() {
     MEASURE_ENERGY=0 POWER_MONITOR=0 \
     ARRIVAL_DISTRIBUTION="$ARRIVAL_DISTRIBUTION" ARRIVAL_RATE="$arrival_rate" ARRIVAL_SEED="$seed" \
     FASTSD_FINAL_METRICS="$FINAL_METRICS" FASTSD_FINAL_RUN_ID="$run" FASTSD_FINAL_NODE="$node" \
-    FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" \
+    FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" FASTSD_FULL_DATASET="$FULL_MODE" \
     "${window_env[@]}" \
     "${device_env[@]}" \
     FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
@@ -1594,7 +1654,7 @@ release_measurement() {
   printf '%s\n' "$epoch" >"$REPORT_ROOT/$RUN_TAG/$run/measurement-start"
   if [[ "$DATASET_ASSIGNMENT" == central ]]; then
     remote_command "$GPU_HOST" bash -c 'printf "%s\n" "$2" "$3" >"$1.tmp" && mv "$1.tmp" "$1"' _ \
-      "$GPU_EXP_ROOT/$run/draft-work-gate" "$epoch" "$WINDOW_END_EPOCH" || return 1
+      "$GPU_EXP_ROOT/$run/draft-work-gate" "$epoch" "${WINDOW_END_EPOCH:-inf}" || return 1
   fi
   for index in "${!hosts[@]}"; do
     (( counts[index] )) || continue
@@ -1610,7 +1670,7 @@ release_measurement() {
 
 wait_edges() {
   local run="$1" deadline=$((SECONDS + ROUND_TIMEOUT)) a=0 b=0 c=0 d=0 target
-  while (( SECONDS < deadline )); do
+  while (( FULL_MODE || SECONDS < deadline )); do
     if (( WINDOW_MODE )) && (( ${EPOCHSECONDS:-$(date +%s)} >= ${WINDOW_DRAIN_EPOCH%.*} + 1 )); then
       if (( TOKEN_SNAPSHOT )); then
         touch "$REPORT_ROOT/$RUN_TAG/$run/snapshot-stop-triggered" || return 1
@@ -1677,7 +1737,7 @@ stop_round() {
   local target_pids="" cleanup_failed=0
   if (( WINDOW_MODE )); then
     stop_window_jobs edge || cleanup_failed=1
-    local STOP_TIMEOUT=18
+    local STOP_TIMEOUT="${FASTSD_STOP_TIMEOUT:-${STOP_TIMEOUT:-180}}"
   fi
   # Only send /exit when the listener belongs to this registered target.
   if [[ -n "${TARGET_STATE:-}" ]]; then
@@ -1860,7 +1920,7 @@ collect_legacy_edge_metrics() {
 }
 
 collect_round() {
-  if (( WINDOW_MODE )); then
+  if (( WINDOW_MODE || FULL_MODE )); then
     collect_window_round "$@"
     return
   fi
@@ -1944,7 +2004,7 @@ start_gpu_power_txt() {
     "$GPU_PY" "$GPU_REPO/scripts/monitor_gpu_power.py" \
     -o "$out" --backend "$TARGET_BACKEND" --gpus "$TARGET_GPU" \
     --interval-ms "$POWER_TXT_INTERVAL_MS" --print-every-s 0 \
-    --duration "$((ROUND_TIMEOUT + 300))" || return 1
+    --duration "$((FULL_MODE ? 0 : ROUND_TIMEOUT + 300))" || return 1
 }
 
 run_round() {
@@ -2081,7 +2141,7 @@ run_round() {
     release_measurement "$run" || gate_status=$?
     if (( gate_status != 0 )); then
       (( gate_status != 124 )) || ROUND_FAILURE_REASON=max_round_reached
-      if (( ${WINDOW_MODE:-0} )); then
+      if (( ${WINDOW_MODE:-0} || ${FULL_MODE:-0} )); then
         printf '%s\n' "$ROUND_FAILURE_REASON" >"$REPORT_ROOT/$RUN_TAG/$run/round_failure"
       fi
       return 1
@@ -2104,14 +2164,16 @@ run_round() {
   if [[ -n "$failure" ]]; then
     printf '%s\n' "$failure" >"$REPORT_ROOT/$RUN_TAG/$run/round_failure"
     log "WARN: $run failed ($failure)"
-    (( WINDOW_MODE )) || return 1
+    (( WINDOW_MODE || FULL_MODE )) || return 1
   fi
   if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
     local report_status=0
     ROUND_FAILURE_REASON=window_acceptance_failed
     "$LOCAL_PY" "$ROOT/scripts/zjh_ab/final_report.py" collect "$REPORT_ROOT/$RUN_TAG/$run" \
       --spec "$FINAL_SPEC" --workload "$WORKLOAD_MANIFEST" || report_status=$?
-    if (( WINDOW_MODE )); then
+    if (( FULL_MODE )); then
+      "$LOCAL_PY" "$ROOT/scripts/zjh_ab/accept.py" "$REPORT_ROOT/$RUN_TAG/$run" --full || report_status=$?
+    elif (( WINDOW_MODE )); then
       "$LOCAL_PY" "$ROOT/scripts/zjh_ab/accept.py" "$REPORT_ROOT/$RUN_TAG/$run" --window \
         --duration-s "$DURATION_S" --warmup-s "$WARMUP_S" --expected-requests 0 || report_status=$?
       [[ -z "$failure" ]] || report_status=1
@@ -2148,7 +2210,7 @@ if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
   if [[ "$DATASET_ASSIGNMENT" != shard ]]; then
     workload_counts=("$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS")
   fi
-  if (( WINDOW_MODE )) && [[ -n "${FASTSD_WINDOW_WORKLOAD:-}" ]]; then
+  if (( WINDOW_MODE || FULL_MODE )) && [[ -n "${FASTSD_WINDOW_WORKLOAD:-}" ]]; then
     workload="$FASTSD_WINDOW_WORKLOAD"
   else
     "$LOCAL_PY" "$ROOT/scripts/zjh_ab/final_workload.py" "$DATASET_ASSIGNMENT" "$DATASET" "$DATASET_SOURCE" "$workload" \
@@ -2259,7 +2321,7 @@ for slot in "${!ROUNDS[@]}"; do
       mkdir -p "$REPORT/$run"
       [[ -f "$REPORT/$run/round_failure" ]] || printf '%s\n' "${ROUND_FAILURE_REASON:-round_failed}" >"$REPORT/$run/round_failure"
       round_failures=$((round_failures + 1))
-      if (( ${WINDOW_MODE:-0} )); then
+      if (( ${WINDOW_MODE:-0} || ${FULL_MODE:-0} )); then
         if [[ ! -f "$REPORT/$run/window_summary.json" ]]; then
           stop_round || true
           collect_round "$run" "$REPORT" || true
@@ -2287,7 +2349,7 @@ if [[ "$RUNALL_SUITE" == fastsd_abba ]] && ! sha256sum --check --quiet "$REPORT/
 fi
 if [[ "${FINAL_METRICS:-0}" == 1 ]]; then
   for condition in "${conditions[@]}"; do
-    if [[ ! -e "$condition/csv/runs.csv" ]] || { (( ${WINDOW_MODE:-0} )) && [[ ! -e "$condition/window_summary.json" ]]; }; then
+    if [[ ! -e "$condition/csv/runs.csv" ]] || { (( ${WINDOW_MODE:-0} || ${FULL_MODE:-0} )) && [[ ! -e "$condition/window_summary.json" ]]; }; then
       "$LOCAL_PY" "$ROOT/scripts/zjh_ab/final_report.py" collect "$condition" \
         --spec "$FINAL_SPEC" --workload "$WORKLOAD_MANIFEST" || true
     fi

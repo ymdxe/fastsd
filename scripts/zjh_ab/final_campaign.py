@@ -28,7 +28,24 @@ STAGES = ("smoke", "main", "calibrate", "scalability", "goodput", "scheduling", 
 DRAFT_COUNTS = (8, 16, 32, 64, 96, 128, 256)
 METHODS = ("ar", "fastsd", "standard_sd", "specedge", "no_prefetch", "no_robin", "no_offload", "lru", "lru_prefetch")
 FOUR_METHODS = ("ar", "standard_sd", "specedge", "fastsd")
-FOUR_METHODS_OPTIONS = (*FOUR_METHODS, "fastsd_validate", "specedge_validate", "no_prefetch", "no_robin", "fastsd_frozen_batch", "fastsd_kv_budget", "fastsd_kv_budget_lru",
+KV_VICTIM_METHODS = {
+    f"{method}_kv_budget{suffix}": policy
+    for method in ("fastsd", "standard_sd")
+    for suffix, policy in (("", "cost_minus_idle_descending"), ("_lru", "lru"), ("_random", "random"))
+}
+VALIDATE_VICTIM_METHODS = {
+    "fastsd_validate": "cost_minus_idle_descending",
+    "fastsd_validate_lru": "lru",
+    "fastsd_validate_random": "random",
+}
+POOL_METHODS = tuple(
+    base + suffix
+    for base in ("fastsd_predicted_pool", "fastsd_validate_predicted_pool")
+    for suffix in ("", "_lru", "_random", "_no_prefetch", "_no_prefetch_lru", "_no_prefetch_random")
+)
+ABLATION_METHODS = ("fastsd", "no_prefetch", "no_robin", "standard_sd", "no_offload", *POOL_METHODS)
+FOUR_METHODS_OPTIONS = (*FOUR_METHODS, *POOL_METHODS, *VALIDATE_VICTIM_METHODS, "specedge_validate",
+                        "no_prefetch", "no_robin", "fastsd_frozen_batch", *KV_VICTIM_METHODS,
                         "fastsd_prefetch_driven", "fastsd_central_queue")
 NODES = (1, 2, 3, 4)
 
@@ -54,6 +71,10 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
     window = {}
     if stage == "four_methods":
         workload_ids = requested_workloads or ["M4"]
+        if config.get("measurement_mode", "snapshot") not in ("snapshot", "full"):
+            raise ValueError("measurement_mode must be snapshot or full")
+    full = stage == "four_methods" and config.get("measurement_mode") == "full"
+    if stage == "four_methods" and not full:
         window = {key: config.get(key, default) for key, default in WINDOW_DEFAULTS.items()}
         window["grace_s"] = 0  # The snapshot is the end of the workload.
         validate_window(**window)
@@ -106,8 +127,12 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 cells.extend((default_drafts, offered, "mindie", "low", None, None)
                              for offered in config["offered_rates_rps"])
         elif stage in {"kv", "ablation"}:
-            methods = (("fastsd", "lru", "lru_prefetch", "no_offload") if stage == "kv"
-                       else ("fastsd", "no_prefetch", "no_robin", "standard_sd", "no_offload"))
+            methods = (*KV_VICTIM_METHODS, "no_offload") if stage == "kv" else ABLATION_METHODS
+            if stage == "ablation" and method_filter:
+                unsupported = set(method_filter) - set(ABLATION_METHODS)
+                if unsupported:
+                    raise ValueError(f"unknown ablation methods: {sorted(unsupported)}")
+                methods = tuple(method_filter)
             cells = [(default_drafts, rate, method, pressure, None, None)
                      for pressure in ("low", "high") for method in methods]
         else:
@@ -117,6 +142,10 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
         for drafts, offered, method, pressure, cpu_profile, cpu in cells:
             label = dict(stage=stage, workload=workload, method=method, drafts=drafts, offered_rate_rps=offered,
                          pressure=pressure, cpu_profile=cpu_profile)
+            if (stage == "ablation" and method.startswith("fastsd_validate_")
+                    and sampling["verify_method"] != "rejection"):
+                skipped.append({**label, "reason": "Validate requires rejection sampling"})
+                continue
             if method == "mindie" and not mindie:
                 skipped.append({**label, "reason": "no MindIE deployment configured for this workload"})
                 continue
@@ -172,6 +201,8 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                         "requests": sum(requests), "draft_split": split,
                         "request_split": None if method == "fastsd_central_queue" else requests,
                         "kv_budget_mib": 0 if method == "no_offload" else config["kv_budget_mib"][pressure]}
+            if full:
+                settings["measurement_mode"] = "full"
             if method == "mindie":
                 settings.update(mindie=mindie, kv_budget_mib=None)
             if method == "no_prefetch":
@@ -180,17 +211,34 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 settings.update(batch_planner="standard_sd_fifo", kv_restore_mode="h1",
                                 kv_reclaim_policy="budget",
                                 kv_victim_policy="cost_minus_idle_descending")
-            if method in {"fastsd_validate", "specedge_validate"}:
+            if method.startswith("fastsd_validate") or method == "specedge_validate":
                 if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
                     raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
-                fastsd = method == "fastsd_validate"
+                fastsd = method != "specedge_validate"
+                victim = ("lru" if method.endswith("_lru") else
+                          "random" if method.endswith("_random") else
+                          "cost_minus_idle_descending")
+                if method.endswith(("_lru", "_random")) and settings["kv_budget_mib"] <= 0:
+                    raise ValueError(f"{method} requires a positive KV budget")
                 settings.update(target_runtime="cloud_service", target_verify_method="rejection",
                                 prefill_protocol="validate_chain", draft_structure="single_chain",
                                 batch_planner="robin" if fastsd else "dynamic_fifo",
                                 kv_restore_mode="h1" if fastsd else "demand_only")
                 if settings["kv_budget_mib"] > 0:
                     settings.update(kv_reclaim_policy="budget",
-                                    kv_victim_policy="cost_minus_idle_descending" if fastsd else "lru")
+                                    kv_victim_policy=victim if fastsd else "lru")
+            if method in POOL_METHODS:
+                pool_victim = ("lru" if method.endswith("_lru") else
+                               "random" if method.endswith("_random") else
+                               "cost_minus_idle_descending")
+                settings.update(predicted_pool=True, pool_capacity=batch_size, continuous_batching=True,
+                                prefetch_session_lookahead=False, freeze_prefetch_batch=False,
+                                batch_planner="robin",
+                                kv_restore_mode="demand_only" if "_no_prefetch" in method else "h1")
+                if settings["kv_budget_mib"] > 0:
+                    settings.update(kv_reclaim_policy="budget", kv_victim_policy=pool_victim)
+                elif method.endswith(("_lru", "_random")):
+                    raise ValueError(f"{method} requires a positive KV budget")
             if method in {"standard_sd", "specedge"} and settings["kv_budget_mib"] > 0:
                 settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
             if method == "ar":
@@ -217,7 +265,22 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                                 kv_restore_mode="demand_only", gamma_policy_role="worker_upper_bound")
             if model["dataset"] == "mt_bench" or "mt_bench" in placement_settings.get("dataset_sources", {}):
                 settings["mt_bench_turn_policy"] = "first_turn_only"
-            if method in {"fastsd", "fastsd_central_queue"}:
+            if method == "fastsd":
+                # FastSD is the newest predicted-pool implementation with the
+                # fused Validate protocol (same behaviour as the explicit
+                # fastsd_validate_predicted_pool experiment method).
+                if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
+                    raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
+                settings.update(target_runtime="cloud_service", target_verify_method="rejection",
+                                prefill_protocol="validate_chain", draft_structure="single_chain",
+                                batch_planner="robin", kv_restore_mode="h1",
+                                predicted_pool=True, pool_capacity=batch_size,
+                                continuous_batching=True, prefetch_session_lookahead=False,
+                                freeze_prefetch_batch=False)
+                if settings["kv_budget_mib"] > 0:
+                    settings.update(kv_reclaim_policy="budget",
+                                    kv_victim_policy="cost_minus_idle_descending")
+            if method == "fastsd_central_queue":
                 settings.update(freeze_prefetch_batch=False, prefetch_session_lookahead=True,
                                 batch_planner="robin")
                 if settings["kv_budget_mib"] > 0:
@@ -225,12 +288,15 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
             if method == "fastsd_frozen_batch":
                 settings.update(freeze_prefetch_batch=True, kv_reclaim_policy="budget",
                                 kv_victim_policy="cost_minus_idle_descending")
-            elif method in {"fastsd_kv_budget", "fastsd_kv_budget_lru"}:
+            elif method in KV_VICTIM_METHODS:
                 if settings["kv_budget_mib"] <= 0:
                     raise ValueError(f"{method} requires a positive KV budget")
+                fastsd = method.startswith("fastsd_")
                 settings.update(freeze_prefetch_batch=False, kv_reclaim_policy="budget",
-                                kv_victim_policy="lru" if method == "fastsd_kv_budget_lru"
-                                else "cost_minus_idle_descending")
+                                kv_victim_policy=KV_VICTIM_METHODS[method],
+                                prefetch_session_lookahead=False,
+                                batch_planner="robin" if fastsd else "standard_sd_fifo",
+                                kv_restore_mode="h1" if fastsd else "demand_only")
             if config.get("runall_controller") == "npu":
                 settings["runall_controller"] = "npu"
             if config.get("n4_draft_layout"):
@@ -276,9 +342,16 @@ def launcher_environment(config, row, report, spec_path, tag):
         env.pop("FASTSD_GAMMA_POLICY", None)
     for key in (*WINDOW_DEFAULTS, "snapshot_lookback_s"):
         env.pop(key.upper(), None)
+        env.pop("FASTSD_REPORT_" + key.upper(), None)
+    for key in ("MEASUREMENT_MODE", "FASTSD_ROUND_HARD_EPOCH", "FASTSD_WINDOW_DURATION_S",
+                "FASTSD_WINDOW_CUTOFF_EPOCH", "FASTSD_TOKEN_SNAPSHOT", "FASTSD_WINDOW_WORKLOAD"):
+        env.pop(key, None)
     if row["stage"] == "four_methods":
-        env.update({key.upper(): str(row[key]) for key in WINDOW_DEFAULTS})
-        env["SNAPSHOT_LOOKBACK_S"] = str(row["snapshot_lookback_s"])
+        if row.get("measurement_mode") == "full":
+            env["MEASUREMENT_MODE"] = "full"
+        else:
+            env.update({key.upper(): str(row[key]) for key in WINDOW_DEFAULTS})
+            env["SNAPSHOT_LOOKBACK_S"] = str(row["snapshot_lookback_s"])
         env["AR_ARRIVAL_RATE"] = ""
     env.update({
         "RUNALL_SUITE": "final", "FASTSD_FINAL_METRICS": "1", "FINAL_METHOD": row["method"],
@@ -443,7 +516,7 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         with (specs / f"{tag}.log").open("x") as log:
             result = subprocess.run(["bash", str(ROOT / "scripts/zjh_ab/runall_five.sh")], cwd=ROOT, env=env,
                                     stdout=log, stderr=subprocess.STDOUT)
-            hard_expired = result.returncode in (124, 137)
+            hard_expired = row.get("measurement_mode") != "full" and result.returncode in (124, 137)
             if stage == "four_methods" and (hard_expired or not (dest / "window_summary.json").exists()):
                 dest.mkdir(parents=True, exist_ok=True)
                 reason = "max_round_reached" if hard_expired else "launcher_failed"
@@ -455,7 +528,8 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         failed = bool(result.returncode)
         if stage == "four_methods":
             summary = json_file(dest / "window_summary.json")
-            failed = bool(summary.get("round_failed", failed))
+            failed = bool(summary.get("round_failed", failed)) or (
+                row.get("measurement_mode") == "full" and bool(result.returncode))
             status.update(round_failed=failed, reason=summary.get("reason"),
                           truncated=summary.get("truncated"), truncate_reason=summary.get("truncate_reason"))
         csv_write(specs / f"{tag}.status.csv", [status])
@@ -497,7 +571,9 @@ def main():
     parser.add_argument("--gamma-policy", type=json.loads, help="JSON policy overriding node-local worker depths")
     parser.add_argument("--dataset-placement", type=Path, help="JSON file assigning datasets by node and local worker")
     parser.add_argument("--method", action="append", choices=FOUR_METHODS_OPTIONS,
-                        help="select methods for four_methods (repeatable)")
+                        help="select methods for four_methods or ablation (repeatable)")
+    parser.add_argument("--measurement-mode", choices=("snapshot", "full"),
+                        help="four_methods: timed snapshot (default) or drain the complete assignment")
     parser.add_argument("--snapshot-lookback-s", type=int, help="seconds of output sampled at duration-s (default 600)")
     parser.add_argument("--draft-split", help="four_methods worker counts for node1,node2,node3,node4")
     parser.add_argument("--n4-draft-devices", help="node4 physical NPU indices for draft models, e.g. 1,2,3,4,5,6,7")
@@ -587,23 +663,33 @@ def main():
                 policy["nodes"][f"node{node}"] = depth
     overrides = {key: getattr(args, key) for key in WINDOW_DEFAULTS if getattr(args, key) is not None}
     if args.stage in {"four_methods", "all"}:
-        for key, default in WINDOW_DEFAULTS.items():
-            setting = os.environ.get(key.upper())
-            if key in overrides:
-                config[key] = overrides[key]
-            elif setting:
-                config[key] = int(setting)
-            else:
-                config.setdefault(key, default)
         if args.arrival is not None:
             config["base_rate_rps"] = args.arrival
-        if args.snapshot_lookback_s is not None:
-            config["snapshot_lookback_s"] = args.snapshot_lookback_s
-        elif os.environ.get("SNAPSHOT_LOOKBACK_S"):
-            config["snapshot_lookback_s"] = int(os.environ["SNAPSHOT_LOOKBACK_S"])
-        config["grace_s"] = 0
-        validate_window(**{key: config[key] for key in WINDOW_DEFAULTS})
-    elif overrides or args.arrival is not None or args.snapshot_lookback_s is not None:
+        mode = args.measurement_mode or os.environ.get("MEASUREMENT_MODE") or config.get("measurement_mode", "snapshot")
+        if mode not in ("snapshot", "full"):
+            parser.error("measurement_mode must be snapshot or full")
+        config["measurement_mode"] = mode
+        if mode == "full":
+            if overrides or args.snapshot_lookback_s is not None:
+                parser.error("full measurement cannot be combined with explicit window timing flags")
+            for key in (*WINDOW_DEFAULTS, "snapshot_lookback_s"):
+                config.pop(key, None)
+        else:
+            for key, default in WINDOW_DEFAULTS.items():
+                setting = os.environ.get(key.upper())
+                if key in overrides:
+                    config[key] = overrides[key]
+                elif setting:
+                    config[key] = int(setting)
+                else:
+                    config.setdefault(key, default)
+            if args.snapshot_lookback_s is not None:
+                config["snapshot_lookback_s"] = args.snapshot_lookback_s
+            elif os.environ.get("SNAPSHOT_LOOKBACK_S"):
+                config["snapshot_lookback_s"] = int(os.environ["SNAPSHOT_LOOKBACK_S"])
+            config["grace_s"] = 0
+            validate_window(**{key: config[key] for key in WINDOW_DEFAULTS})
+    elif args.measurement_mode or overrides or args.arrival is not None or args.snapshot_lookback_s is not None:
         parser.error("round timing options apply to four_methods")
     report = args.output.resolve()
     if args.stage == "report":

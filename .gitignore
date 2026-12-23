@@ -140,7 +140,9 @@ tests/*
 !tests/test_fastsd_scheduler.py
 !tests/test_final_campaign.py
 !tests/test_humaneval_runall.py
+!tests/test_kv_victim_experiments.py
 !tests/test_npu_runtime.py
+!tests/test_predicted_pool.py
 !tests/test_request_validation.py
 !tests/test_resident_varlen.py
 !tests/test_runall_arrival.py

@@ -482,7 +482,16 @@ class H1Prefetcher:
     def consume(self, ticket, compute_stream):
         if ticket.wait_on_consume:
             # A claimed pending ticket retains the pinned source until retire/collect.
+            trace_wait = getattr(DIAG, "kv_io_traced", False) and not self.driver.ready(ticket)
+            if trace_wait:
+                start = self.driver.runtime.Event(enable_timing=True)
+                end = self.driver.runtime.Event(enable_timing=True)
+                start.record(compute_stream)
             compute_stream.wait_event(ticket.copy_done)
+            if trace_wait:
+                end.record(compute_stream)
+                DIAG.gpu_span("kv_io_wait", start, end, direction="h2d", stage="h1_consume",
+                              **DIAG.ticket_fields(ticket))
         return self.driver.consume(ticket, compute_stream)
 
     def retire(self, ticket):
@@ -496,7 +505,7 @@ class H1Prefetcher:
                 # Retain destination, event and pinned source until DMA ends.
                 ticket.state = "draining"
 
-    def _discard(self, pid, *, wait):
+    def _discard(self, pid, *, wait, demand=True):
         with self.lock:
             ticket = self.tickets.get(pid)
             if ticket is None or ticket.state in {"claimed", "reclaiming"}:
@@ -509,15 +518,18 @@ class H1Prefetcher:
             self._gauge_locked()
         waited = wait and not self.driver.ready(ticket)
         if waited:
+            started = time.time_ns()
             self.driver.finish(ticket)
+            if demand and getattr(DIAG, "kv_io_traced", False):
+                DIAG.kv_io_host_wait(started, "h2d", "demand_reclaim")
         self.retire(ticket)
         return ticket.nbytes, waited
 
-    def discard_candidates(self, pids, *, wait=False, max_bytes=None):
+    def discard_candidates(self, pids, *, wait=False, max_bytes=None, demand=True):
         """Unpublish unused copies and keep their storage fenced until DMA ends."""
         discarded = 0
         for pid in dict.fromkeys(pids):
-            size, _ = self._discard(pid, wait=wait)
+            size, _ = self._discard(pid, wait=wait, demand=demand)
             discarded += size
             if max_bytes is not None and discarded >= max_bytes:
                 break

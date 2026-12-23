@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import random
 import threading
 import time
 
@@ -113,15 +114,17 @@ class ResidencyManager:
 
     def __init__(self, *, budget_bytes=0, headroom_bytes=0, clock=time.monotonic,
                  victim_policy="cost_minus_idle_descending",
-                 activation_mode="eager"):
+                 activation_mode="eager", seed=0):
         self.budget_bytes = max(0, int(budget_bytes))
         self.headroom_bytes = max(0, int(headroom_bytes))
         self.clock = clock
         self.victim_policy = str(victim_policy)
-        if self.victim_policy not in {"lru", "cost_minus_idle_descending"}:
+        if self.victim_policy not in {"lru", "cost_minus_idle_descending", "random"}:
             raise ValueError(
-                "victim_policy must be 'lru' or 'cost_minus_idle_descending'"
+                "victim_policy must be 'lru', 'cost_minus_idle_descending' or 'random'"
             )
+        # Isolate eviction randomness from scheduling and token sampling.
+        self._victim_rng = random.Random(seed)
         self.lock = threading.RLock()
         self.records: dict = {}
         self.activation_mode = str(activation_mode).strip().lower()
@@ -380,9 +383,9 @@ class ResidencyManager:
     def rank_victims(self, tick, *, exclude=()):
         """Rank unprotected GPU sessions according to the configured policy.
 
-        The standard SD baseline uses plain LRU (oldest request first). FastSD
-        ranks by draft/transport cost minus idle time. Scheduling ticks
-        control protection and LRU recency.
+        LRU ranks oldest first; the cost policy ranks by draft/transport cost
+        minus idle time. Random uniformly shuffles eligible sessions without
+        replacement. All policies share protection and byte-budget rules.
         """
         excluded = set(exclude)
         with self.lock:
@@ -396,6 +399,8 @@ class ResidencyManager:
             ]
             if self.victim_policy == "lru":
                 candidates.sort(key=lambda r: (r.last_used_tick, r.last_used_time))
+            elif self.victim_policy == "random":
+                self._victim_rng.shuffle(candidates)
             else:
                 candidates.sort(key=lambda r: (
                     r.draft_total_time + r.transport_rtt

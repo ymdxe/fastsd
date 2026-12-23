@@ -33,10 +33,12 @@ def llama():
         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
 
 
-def arguments(mode, temp, gamma):
+def arguments(mode, temp, gamma, *, predicted_pool=False, prefetch=True):
     flags = ['--validate_chain', '--enable_pipeline', '--enable_proactive_draft'] if mode != 'standard_sd' else [
         '--profile', 'vanilla', '--scheduler_policy', 'fcfs']
-    flags += ['--kv_prefetch', '--prefetch_session_lookahead'] if mode == 'fastsd' else ['--no-kv_prefetch']
+    flags += ['--kv_prefetch' if mode == 'fastsd' and prefetch else '--no-kv_prefetch']
+    if mode == 'fastsd':
+        flags += ['--predicted_pool' if predicted_pool else '--prefetch_session_lookahead']
     with patch.object(sys, 'argv', ['test', '--server_sched_mode', mode, '--exp_name', temp,
             '--gamma', str(gamma), '--target_device', 'cpu', '--edge_threads', '1', '--seed', '111',
             '--max_tokens', str(8 * (gamma + 1)), '--dataset', 'humaneval', '--batch_size', '32',
@@ -50,10 +52,10 @@ def arguments(mode, temp, gamma):
 
 
 class ValidateIntegration(unittest.TestCase):
-    def run_pair(self, mode, gamma, length):
+    def run_pair(self, mode, gamma, length, *, predicted_pool=False, prefetch=True):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {'FASTSD_FINAL_METRICS': '0', 'FASTSD_WORKER_GAMMAS': ''}))
-            args = arguments(mode, temp, gamma)
+            args = arguments(mode, temp, gamma, predicted_pool=predicted_pool, prefetch=prefetch)
             torch.manual_seed(31)
             draft, target = llama(), llama()
             # A stochastic, high-overlap pair: two possible proposals, both
@@ -123,6 +125,33 @@ class ValidateIntegration(unittest.TestCase):
             return metrics, worker.last_generation_metrics['fastsd_scheduler'], [
                 (r['draft_output'][-r['gamma']:], r['draft_prob_block'], s['accepted'], s['final_token'])
                 for r, s in rounds]
+
+    def test_predicted_pool_preserves_seeded_atomic_validate(self):
+        for length in (17, 139):
+            base, _, reference = self.run_pair("fastsd", 4, length)
+            row, stats, proposals = self.run_pair("fastsd", 4, length, predicted_pool=True)
+            self.assertEqual((row["output_token_ids"], proposals), (base["output_token_ids"], reference))
+            self.assertEqual(stats["pool_prefill_admissions"], 1)
+            self.assertEqual(stats["pool_verify_admissions"], len(reference) - 1)
+            self.assertEqual(stats["validate_batch_waits"], 0)
+            self.assertEqual(stats["validate_chunked_prompts"], int(length == 139))
+            control, disabled, rounds = self.run_pair("fastsd", 4, length, predicted_pool=True, prefetch=False)
+            self.assertEqual((control["output_token_ids"], rounds), (base["output_token_ids"], reference))
+            self.assertEqual(disabled["method"], "fastsd_validate_predicted_pool_no_prefetch")
+            self.assertEqual(disabled["kv_prefetch_implementation"], "disabled")
+            self.assertEqual(disabled["pool_verify_admissions"], stats["pool_verify_admissions"])
+
+    def test_fastsd_validate_victim_policies_preserve_seeded_output(self):
+        expected = None
+        for policy in ("cost_minus_idle_descending", "lru", "random"):
+            with self.subTest(policy=policy), patch.dict(os.environ, {"KV_RESIDENCY_VICTIM_POLICY": policy}):
+                row, scheduler, proposals = self.run_pair("fastsd", 4, 17)
+                self.assertEqual(scheduler["kv_residency"]["victim_policy"], policy)
+                output = (row["output_token_ids"], proposals)
+                if expected is None:
+                    expected = output
+                else:
+                    self.assertEqual(output, expected)
 
     def test_seeded_three_method_token_and_proposal_parity(self):
         hits = misses = 0
@@ -294,7 +323,13 @@ class ValidateIntegration(unittest.TestCase):
             prefetch.reserved_bytes += 64
         pending = prefetch.claim(1, prefetch.tickets[1].snapshot, stream_wait=True)
         dependencies = []
-        prefetch.consume(pending, SimpleNamespace(wait_event=dependencies.append))
+        with patch("src.minimal_prefetch.DIAG", kv_io_traced=True) as diag:
+            diag.ticket_fields.return_value = {"ticket_id": 12}
+            prefetch.consume(pending, SimpleNamespace(wait_event=dependencies.append))
+            diag.gpu_span.assert_called_once_with("kv_io_wait", driver.runtime.Event.return_value,
+                                                  driver.runtime.Event.return_value, direction="h2d",
+                                                  stage="h1_consume", ticket_id=12)
+            driver.runtime.Event.return_value.synchronize.assert_not_called()
         self.assertEqual(dependencies, [pending.copy_done])
         prefetch.retire(pending)
         self.assertEqual(prefetch.reserved_bytes, 128)

@@ -126,11 +126,16 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
-elif [[ "$CASE" == fastsd_validate || "$CASE" == specedge_validate ]]; then
-  EXTRA=(--profile custom --server_sched_mode "${CASE%_validate}" --validate_chain
+elif [[ "$CASE" == fastsd || "$CASE" == fastsd_validate || "$CASE" == fastsd_validate_lru || "$CASE" == fastsd_validate_random || "$CASE" == fastsd_validate_predicted_pool* || "$CASE" == specedge_validate ]]; then
+  EXTRA=(--profile custom --server_sched_mode "${CASE%%_validate*}" --validate_chain
          --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft --no-pipeline_gamma_adapt)
-  if [[ "$CASE" == fastsd_validate ]]; then
-    EXTRA+=(--enable_latency_priority --kv_prefetch)
+  if [[ "$CASE" == fastsd* ]]; then
+    EXTRA+=(--enable_latency_priority)
+    if [[ "$CASE" == *_no_prefetch* ]]; then
+      EXTRA+=(--no-kv_prefetch)
+    else
+      EXTRA+=(--kv_prefetch)
+    fi
   else
     EXTRA+=(--no-enable_latency_priority --no-kv_prefetch)
   fi
@@ -141,6 +146,9 @@ elif [[ "$CASE" == specedge || "$CASE" == specedge-single-chain ]]; then
          --no-overlap_prefill_first_draft --no-kv_prefetch)
 elif [[ "$CASE" == fastsd* ]]; then
   EXTRA=(--server_sched_mode fastsd)
+  if [[ "$CASE" == fastsd-predicted-pool-no-prefetch* ]]; then
+    EXTRA+=(--no-kv_prefetch)
+  fi
   if [[ "$CASE" == *nopipeline* ]]; then
     EXTRA+=(--no-enable_pipeline --no-overlap_prefill_first_draft)
   else

@@ -622,7 +622,10 @@ class PrefetchDrivenTests(unittest.TestCase):
         for mode, victim in (
             ("fastsd", "cost_minus_idle_descending"),
             ("fastsd", "lru"),
+            ("fastsd", "random"),
             ("standard_sd", "lru"),
+            ("standard_sd", "cost_minus_idle_descending"),
+            ("standard_sd", "random"),
             ("specedge", "lru"),
         ):
             with self.subTest(mode=mode, victim=victim):

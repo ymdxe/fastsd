@@ -646,7 +646,6 @@ class CacheTransferManager:
         if purpose == "prefetch":
             with self._speculation_slot(preparing=True) as allowed:
                 return self._prepare(snapshot, self.device, purpose) if allowed else None
-        io_started = time.time_ns() if DIAG.kv_io_traced else None
         with self.gate:
             self.demand_submitting += 1
         try:
@@ -657,11 +656,8 @@ class CacheTransferManager:
         finally:
             with self.gate:
                 self.demand_submitting -= 1
-            if io_started is not None:
-                DIAG.kv_io_host_wait(io_started, "h2d", "submit")
 
     def submit_d2h(self, snapshot, *, purpose="offload"):
-        io_started = time.time_ns() if DIAG.kv_io_traced else None
         if not isinstance(snapshot, CacheSnapshot):
             snapshot = CacheSnapshot.capture(snapshot)
         with self.gate:
@@ -673,20 +669,25 @@ class CacheTransferManager:
         finally:
             with self.gate:
                 self.offload_submitting -= 1
-            if io_started is not None:
-                DIAG.kv_io_host_wait(io_started, "d2h", "submit")
+
+    @staticmethod
+    def _wait_for_io(event, direction, stage):
+        started = time.time_ns() if DIAG.kv_io_traced and not event.query() else None
+        event.synchronize()
+        if started is not None:
+            DIAG.kv_io_host_wait(started, direction, stage)
 
     def drain_paged_offloads(self, pool):
         return self.drain_offloads(pool=pool)
 
-    def drain_offloads(self, *, pool=None):
+    def drain_offloads(self, *, pool=None, demand=True):
         """Wait for D2H fences before reusing their source storage."""
         with self.lock:
             events = [ticket.copy_done for ticket in self.pending
                       if ticket.direction == "d2h" and ticket.copy_done is not None
                       and (pool is None or getattr(ticket.source_lease, "pool", None) is pool)]
         for event in events:
-            event.synchronize()
+            self._wait_for_io(event, "d2h", "demand_reclaim" if demand else "budget_prefetch_reclaim")
         if events:
             self.poll_completed()
         return bool(events)
@@ -762,6 +763,7 @@ class CacheTransferManager:
             if not self.enabled:
                 if ticket.producer_ready is not None:
                     ticket.producer_ready.synchronize()
+                sync_start = time.time_ns() if DIAG.kv_io_traced and self.runtime is not None else None
                 if paged_targets is not None:
                     for sources, targets in zip(legacy, paged_targets, strict=True):
                         for source, target in zip(sources, targets, strict=True):
@@ -770,6 +772,8 @@ class CacheTransferManager:
                     copied = [tuple(t.to(kv_layer_device(cache, index, device)) for t in pair)
                               for index, pair in enumerate(legacy)]
                     ticket.destination_cache = wrap_copies(copied)
+                if sync_start is not None:
+                    DIAG.kv_io_host_wait(sync_start, ticket.direction, "synchronous_copy")
                 ticket.copy_state = "ready"
             else:
                 if is_accelerator(legacy[0][0].device) and ticket.producer_ready is None:
@@ -800,7 +804,7 @@ class CacheTransferManager:
                                 target = gpu_targets[tensor_index]
                             elif not is_pinned_for(source, self.device):
                                 if ticket.producer_ready is not None:
-                                    ticket.producer_ready.synchronize()
+                                    self._wait_for_io(ticket.producer_ready, "d2h", "demand_staging")
                                 staged = self.pool.acquire(source)
                                 staged.copy_(source)
                                 pinned.append(staged)
@@ -1011,7 +1015,6 @@ class CacheTransferManager:
                     self.controller.consume(ticket.submitted_bytes - before)
 
     def bind_to_consumer(self, ticket, *, compute_stream):
-        io_started = time.time_ns() if DIAG.kv_io_traced and ticket.bytes_reserved else None
         started = ticket.demand_started_at or time.perf_counter()
         prefetch = ticket.purpose == "prefetch"
         needs_host_submission = not prefetch or ticket.copy_done is None
@@ -1046,11 +1049,9 @@ class CacheTransferManager:
                                   ready=ticket.copy_done if copy_pending else None)
         else:
             if copy_pending:
-                ticket.copy_done.synchronize()
+                self._wait_for_io(ticket.copy_done, ticket.direction, "consume_sync")
             if ticket.bytes_reserved and (needs_host_submission or copy_pending):
                 lease.host_setup_ms = (time.perf_counter() - started) * 1000.0
-        if io_started is not None and (needs_host_submission or copy_pending):
-            DIAG.kv_io_host_wait(io_started, ticket.direction, "bind")
         return lease
 
     def release_consumer(self, lease, *, compute_stream):

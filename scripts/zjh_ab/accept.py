@@ -845,7 +845,9 @@ def main():
                         help="allowed FastSD slowdown vs sd-cpu (default 5%%)")
     parser.add_argument("--expected-requests", type=int, default=164,
                         help="required completed records per condition (default 164)")
-    parser.add_argument("--window", action="store_true", help="accept fixed-duration window summaries")
+    measurement = parser.add_mutually_exclusive_group()
+    measurement.add_argument("--window", action="store_true", help="accept fixed-duration window summaries")
+    measurement.add_argument("--full", action="store_true", help="require every planned request to succeed")
     parser.add_argument("--duration-s", type=int, default=900)
     parser.add_argument("--warmup-s", type=int, default=60)
     parser.add_argument("--expected-attention-backend", help="require finalized target metrics and verify the requested backend")
@@ -857,10 +859,10 @@ def main():
     parser.add_argument("--slo-scenario", default=os.environ.get("SLO_SCENARIO"))
     args = parser.parse_args()
 
-    if args.window:
+    if args.window or args.full:
         from scripts.zjh_ab.final_report import json_file, window_accepted
 
-        if not 600 <= args.duration_s <= 2700 or not 0 <= args.warmup_s < args.duration_s:
+        if args.window and not (600 <= args.duration_s <= 2700 and 0 <= args.warmup_s < args.duration_s):
             parser.error("require 600 <= duration-s <= 2700 and 0 <= warmup-s < duration-s")
         summaries = []
         for source in map(Path, args.paths):
@@ -870,8 +872,10 @@ def main():
                 candidates = sorted(source.glob("*/window_summary.json")) or [source / "window_summary.json"]
             for path in candidates:
                 summary = json_file(path)
-                ok = bool(summary) and window_accepted(summary) and (
-                    summary.get("duration_s"), summary.get("warmup_s")) == (args.duration_s, args.warmup_s)
+                full = summary.get("measurement_mode") == "full"
+                ok = bool(summary) and args.full == full and window_accepted(summary)
+                if args.window:
+                    ok = ok and (summary.get("duration_s"), summary.get("warmup_s")) == (args.duration_s, args.warmup_s)
                 summaries.append({**summary, "accepted": ok})
                 measured = (f"snapshot_reached={summary.get('snapshot_reached')} n_tokens={summary.get('n_snapshot_tokens')}"
                             if summary.get("measurement_mode") == "token_snapshot"

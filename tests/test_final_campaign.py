@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.zjh_ab.final_campaign import ROOT, build_plan, launcher_environment
-from scripts.zjh_ab.final_report import METRICS, calibrate, collect, csv_write, goodput, json_lines, read_csv, transfer_rows
+from scripts.zjh_ab.final_report import METRICS, calibrate, collect, collect_io_stall, csv_write, goodput, json_lines, read_csv, transfer_rows
 from scripts.zjh_ab.final_workload import replicate, shard
 from src.draft_work_queue import DraftWorkQueue
 from src.experiment_datasets import resolve_placement, worker_dataset
@@ -124,6 +124,113 @@ class FinalCampaignTests(unittest.TestCase):
                              [row["scheduled_arrival_s"] for row in two])
             self.assertEqual([row["question"] for row in two], ["first", "second", "first", "second"])
             self.assertFalse((directory / "two" / "node2").exists())
+
+    def test_full_plan_never_arms_snapshot_or_round_timeout(self):
+        self.config.update(measurement_mode="full", warmup_requests=2, duration_s=5, snapshot_lookback_s=600)
+        rows, skipped = build_plan(self.config, "four_methods")
+        self.assertFalse(skipped)
+        with patch.dict(os.environ, DURATION_S="900", SNAPSHOT_LOOKBACK_S="300", FASTSD_ROUND_HARD_EPOCH="123",
+                        FASTSD_WINDOW_DURATION_S="100", ROUND_TIMEOUT="30", FASTSD_REPORT_DURATION_S="1200"):
+            for row in rows:
+                self.assertEqual(row["requests"], row["drafts"] * 164)
+                self.assertEqual(row["warmup_requests_per_worker"], 2)
+                self.assertNotIn("duration_s", row)
+                self.assertNotIn("snapshot_lookback_s", row)
+                env = launcher_environment(self.config, row, ROOT, ROOT / "spec", "fixture")
+                self.assertEqual(env["MEASUREMENT_MODE"], "full")
+                for key in ("DURATION_S", "SNAPSHOT_LOOKBACK_S", "FASTSD_WINDOW_DURATION_S",
+                            "FASTSD_ROUND_HARD_EPOCH", "FASTSD_REPORT_DURATION_S"):
+                    self.assertNotIn(key, env)
+                env["LOCAL_PY"] = sys.executable
+                result = subprocess.run(["bash", "scripts/zjh_ab/runall_five.sh", "--plan"], cwd=ROOT,
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("round_timeout=0", result.stdout)
+                self.assertIn("measurement_mode=full", result.stdout)
+                self.assertNotIn("snapshot_at_s", result.stdout)
+
+    def test_full_counts_last_completion_and_rejects_partial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            spec = dict(run_id="fixture", config_id="all", method="fastsd", dataset_assignment="replicate",
+                        measurement_mode="full", requests=2, duration_s=900, snapshot_lookback_s=30)
+            plan = [dict(sample_id=name, final_node="node1", final_proc_id=i,
+                         scheduled_arrival_s=i, campaign_index=i) for i, name in enumerate(("a", "b"))]
+            self.assertEqual(collect(run, spec, plan), 1)
+            self.assertIsNone(json.loads((run / "window_summary.json").read_text())["throughput_tok_s"])
+            (run / "measurement-start").write_text("1000")
+            (run / "window-stop-epoch").write_text("1900")
+            (run / "target").mkdir()
+            (run / "target/scheduler_metrics.json").write_text('{"fastsd_scheduler":{"metrics_status":"complete"}}')
+            for i, end in enumerate((1002, 6000)):
+                row = dict(sample_id=plan[i]["sample_id"], run_id="fixture", node="node1", proc_id=i,
+                           status="ok", success=True, generated_tokens=3, ttft_ms=10 + i, tpot_ms=4,
+                           e2e_ms=50, completion_epoch_s=end, raw_json='{"io_stall_ms_total": 500}')
+                csv_write(run / f"raw/node1/requests-{i}.csv", [row])
+                csv_write(run / f"raw/node1/tokens-{i}.csv", [
+                    dict(row, output_tokens=3, output_position=3, elapsed_s=end - 1000)])
+                self.assertEqual(collect(run, spec, plan), 1 - i)
+                summary = json.loads((run / "window_summary.json").read_text())
+                self.assertEqual(summary["n_missing"], 1 - i)
+                self.assertEqual(summary["round_failed"], not i)
+                self.assertIsNone(summary["io_stall_s"])
+            self.assertEqual(summary["duration_s"], 5000)
+            self.assertEqual(summary["n_ok"], 2)
+            self.assertEqual(summary["client_completed_requests"], 2)
+            self.assertEqual(summary["client_delivered_tokens"], 6)
+            self.assertEqual(summary["throughput_tok_s"], 6 / 5000)
+            self.assertEqual(summary["goodput_s"], 6 / 5000)
+            self.assertEqual(summary["ttft_avg_ms"], 10.5)
+            self.assertNotIn("snapshot_at_s", summary)
+            self.assertFalse(summary["truncated"])
+            self.assertEqual(subprocess.run([sys.executable, str(ROOT / "scripts/zjh_ab/accept.py"),
+                                             str(run), "--full"], capture_output=True).returncode, 0)
+            trace = run / "target/final_trace"
+            trace.mkdir()
+            events = [dict(kind="window_kv_io_start", stall_basis="forward_blocked_v1"),
+                      dict(kind="gpu_clock_origin", origin_epoch_ns=1000 * 10**9),
+                      dict(kind="cuda_span", operation="target_forward", start_ms=1000, end_ms=2000),
+                      dict(kind="kv_io_host_wait", stage="demand_reclaim",
+                           start_epoch_ns=999 * 10**9, end_epoch_ns=1003 * 10**9)]
+            csv_write(trace / "events-test.csv", [dict(raw_json=json.dumps(dict(
+                event, pid=1, epoch_ns=1003 * 10**9))) for event in events])
+            (trace / "trace-summary-test.json").write_text(json.dumps({"written": len(events)}))
+            self.assertEqual(collect(run, spec, plan), 0)
+            summary = json.loads((run / "window_summary.json").read_text())
+            self.assertEqual(summary["io_stall_s"], 2)
+            self.assertEqual([float(row["io_stall_s"]) for row in read_csv(run / "csv/io_stall_intervals.csv")],
+                             [1, 1])
+            (run / "round_failure").write_text("edge_failed")
+            self.assertEqual(collect(run, spec, plan), 1)
+
+    def test_io_stall_only_exposed_forward_waits(self):
+        ns = 10**9
+        def host(lo, hi, stage, **fields):
+            return dict(kind="kv_io_host_wait", pid=1, start_epoch_ns=lo * ns, end_epoch_ns=hi * ns,
+                        stage=stage, **fields)
+
+        def device(lo, hi, operation, **fields):
+            return dict(kind="cuda_span", pid=1, start_ms=lo * 1000, end_ms=hi * 1000,
+                        operation=operation, **fields)
+
+        events = [dict(kind="window_kv_io_start", stall_basis="forward_blocked_v1"),
+                  dict(kind="gpu_clock_origin", pid=1, origin_epoch_ns=0),
+                  host(0, 12, "submit"), host(0, 12, "bind"), host(0, 12, "budget_prefetch_reclaim"),
+                  host(0, 4, "prefetch_ready"), device(3, 7, "kv_io_wait"),
+                  device(2, 5, "target_forward"), device(4, 6, "target_forward"),
+                  host(8, 12, "admission_wait", ticket_ids=[5, 6]),
+                  device(7, 9, "kv_copy", ticket_id=5), device(9, 11, "kv_copy", ticket_id=6),
+                  host(10, 13, "demand_reclaim")]
+        segments = []
+        waits, seconds = collect_io_stall(events, [{}], True, 1, 11, exposed=segments)
+        self.assertEqual(segments, [(lo * ns, hi * ns) for lo, hi in ((1, 2), (6, 7), (8, 9), (10, 11))])
+        # [1,2], [6,7], [8,9], [10,11]; no wait for the second H1 ticket.
+        self.assertEqual(seconds, 4)
+        self.assertEqual(len(waits), 4)
+        self.assertEqual(collect_io_stall(events[:5], [{}], True, 1, 11)[1], 0)
+        self.assertIsNone(collect_io_stall(events, [{}], False, 1, 11)[1])
+        self.assertIsNone(collect_io_stall(events, [{"kv_io_wait_drops": 1}], True, 1, 11)[1])
+        self.assertIsNone(collect_io_stall(events[1:], [{}], True, 1, 11)[1])
 
     def test_four_methods_share_full_dataset_per_draft_and_run_once(self):
         rows, skipped = build_plan(self.config, "four_methods")

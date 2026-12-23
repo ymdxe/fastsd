@@ -224,23 +224,40 @@ case "$CASE" in
       --no-kv_prefetch --kv_prefetch_mode overlap \
       "${BASELINE_RESIDENCY[@]}"
     ;;
-  fastsd_validate|specedge_validate)
+  fastsd|fastsd_validate*|specedge_validate)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}" --profile custom
-             --server_sched_mode "${CASE%_validate}" --validate_chain --scheduler_policy legacy
+             --server_sched_mode "${CASE%%_validate*}" --validate_chain --scheduler_policy legacy
              --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft)
-    if [[ "$CASE" == fastsd_validate ]]; then
-      COMMON+=(--enable_latency_priority --kv_prefetch --kv_residency_victim_policy cost_minus_idle_descending)
+    if [[ "$CASE" == fastsd* ]]; then
+      case "$CASE" in
+        *_lru) victim=lru ;;
+        *_random) victim=random ;;
+        *) victim=cost_minus_idle_descending ;;
+      esac
+      if [[ "$CASE" == fastsd || "$CASE" == fastsd_validate_predicted_pool* ]]; then
+        COMMON+=(--predicted_pool)
+      fi
+      if [[ "$CASE" == *_no_prefetch* ]]; then
+        COMMON+=(--enable_latency_priority --no-kv_prefetch)
+      else
+        COMMON+=(--enable_latency_priority --kv_prefetch)
+      fi
+      COMMON+=(--kv_residency_victim_policy "$victim")
     else
       COMMON+=(--no-enable_latency_priority --no-kv_prefetch "${BASELINE_RESIDENCY[@]}")
     fi
     start_power_monitor
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}"
     ;;
-  sd-cpu|specedge|specedge-single-chain)
+  sd-cpu|standard-sd-kv-budget|standard-sd-kv-budget-lru|standard-sd-kv-budget-random|specedge|specedge-single-chain)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     start_power_monitor
+    case "$CASE" in
+      standard-sd-kv-budget) BASELINE_RESIDENCY=(--kv_residency_victim_policy cost_minus_idle_descending) ;;
+      standard-sd-kv-budget-random) BASELINE_RESIDENCY=(--kv_residency_victim_policy random) ;;
+    esac
     # Standard SD uses its own budgeted batch planner and demand KV restores.
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
       --profile vanilla --server_sched_mode standard_sd \
@@ -260,14 +277,18 @@ case "$CASE" in
     if [[ "$CASE" == *norobin* ]]; then
       FASTSD_FLAGS+=(--batch_planner standard_sd_fifo --kv_residency_victim_policy cost_minus_idle_descending)
     fi
-    if [[ "$CASE" == fastsd-frozen-batch ]]; then
+    if [[ "$CASE" == fastsd-predicted-pool* ]]; then
+      FASTSD_FLAGS+=(--predicted_pool)
+    elif [[ "$CASE" == fastsd-frozen-batch ]]; then
       FASTSD_FLAGS+=(--freeze_prefetch_batch --kv_residency_victim_policy cost_minus_idle_descending)
     elif [[ "$CASE" == fastsd ]]; then
       FASTSD_FLAGS+=(--prefetch_session_lookahead --kv_residency_victim_policy cost_minus_idle_descending)
     fi
     if [[ "$CASE" == *-lru ]]; then
       FASTSD_FLAGS+=(--kv_residency_victim_policy lru)
-    elif [[ "$CASE" == fastsd-kv-budget ]]; then
+    elif [[ "$CASE" == *-random ]]; then
+      FASTSD_FLAGS+=(--kv_residency_victim_policy random)
+    elif [[ "$CASE" == fastsd-kv-budget || "$CASE" == fastsd-predicted-pool* ]]; then
       FASTSD_FLAGS+=(--kv_residency_victim_policy cost_minus_idle_descending)
     fi
     if [[ "$CASE" == *nopipeline* ]]; then
@@ -285,7 +306,7 @@ case "$CASE" in
     else
       FASTSD_FLAGS+=(--enable_latency_priority)
     fi
-    if [[ "$CASE" == *noprefetch* ]]; then
+    if [[ "$CASE" == *noprefetch* || "$CASE" == *-no-prefetch* ]]; then
       FASTSD_FLAGS+=(--no-kv_prefetch)
     else
       FASTSD_FLAGS+=(--kv_prefetch)
