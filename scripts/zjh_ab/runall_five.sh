@@ -332,13 +332,14 @@ N3_PY="${N3_PY:-/home/zhangh/envs/fastsd_cpu/bin/python}"
 N1_PY="${N1_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 LOCAL_PY="${LOCAL_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 GPU_PY="${GPU_PY:-/home/hdd/zhangh/envs/new_fastsd/bin/python}"
-TARGET_TP_GPUS="${TARGET_TP_GPUS:-${TARGET_GPU:-}}"
-if (( NPU_CONTROLLER )) && [[ -z "$TARGET_TP_GPUS" ]]; then
-  if (( ${TARGET_TP_SIZE:-1} > 1 )); then
-    TARGET_TP_GPUS="$(seq -s, 0 $(( ${TARGET_TP_SIZE:-1} - 1 )))"
-  else
-    TARGET_TP_GPUS=0
-  fi
+TARGET_TP_GPUS="${TARGET_TP_GPUS:-}"
+if (( ${TARGET_TP_SIZE:-1} > 1 )) && [[ -z "$TARGET_TP_GPUS" ]]; then
+  # A single TARGET_GPU is not a multi-device placement. Use the allocator's
+  # visible logical ordinals unless TARGET_TP_GPUS explicitly overrides them.
+  TARGET_TP_GPUS="$(seq -s, 0 $(( ${TARGET_TP_SIZE:-1} - 1 )))"
+elif [[ -z "$TARGET_TP_GPUS" ]]; then
+  TARGET_TP_GPUS="${TARGET_GPU:-}"
+  if (( NPU_CONTROLLER )); then TARGET_TP_GPUS="${TARGET_TP_GPUS:-0}"; fi
 fi
 TARGET_GPU="$TARGET_TP_GPUS"
 TARGET_MIN_FREE_MB="${TARGET_MIN_FREE_MB:-20000}"
