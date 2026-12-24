@@ -247,7 +247,7 @@ case "$CASE" in
     start_power_monitor
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}"
     ;;
-  sd-cpu|standard-sd-kv-budget|standard-sd-kv-budget-lru|standard-sd-kv-budget-random|specedge|specedge-single-chain)
+  sd-cpu|standard_sd|standard-sd-kv-budget|standard-sd-kv-budget-lru|standard-sd-kv-budget-random|specedge|specedge-single-chain)
     export FASTSD_TARGET_MODE=speculative
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
     start_power_monitor

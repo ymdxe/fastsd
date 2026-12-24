@@ -2,7 +2,7 @@ import os
 import sys
 import json
 from dataclasses import dataclass, field
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import torch
 import transformers
 import warnings
@@ -1838,7 +1838,9 @@ class Decoding(ABC):
         h1_prefetch = None
         prefetch_reclaim = {"required_free": 0}
         budget_reclaim_lock = threading.Lock()
-        def forward_budget_context():
+        forward_preempt_event = threading.Event()
+        @contextmanager
+        def forward_budget_context(proc_ids):
             """Admit forward without waiting behind speculative reclaim.
 
             Prefetch is speculative.  If its budget section is occupied when a
@@ -1846,10 +1848,16 @@ class Decoding(ABC):
             the forward path immediately.  In-flight DMA remains fenced by the
             prefetcher and is reclaimed by its normal collector.
             """
+            forward_preempt_event.set()
             if budget_reclaim_lock.acquire(blocking=False):
-                return budget_reclaim_lock
+                try:
+                    yield True
+                finally:
+                    budget_reclaim_lock.release()
+                    forward_preempt_event.clear()
+                return
             if h1_prefetch is not None:
-                abandoned = h1_prefetch.abandon_unclaimed()
+                abandoned = h1_prefetch.abandon_unclaimed(keep_ready=proc_ids)
                 if abandoned:
                     scheduler_metrics["prefetch_forward_abandons"] = (
                         scheduler_metrics.get("prefetch_forward_abandons", 0) + 1)
@@ -1857,9 +1865,13 @@ class Decoding(ABC):
                         scheduler_metrics.get("prefetch_forward_abandoned_bytes", 0) + abandoned)
             scheduler_metrics["prefetch_forward_lock_contentions"] = (
                 scheduler_metrics.get("prefetch_forward_lock_contentions", 0) + 1)
-            # No lock is returned on contention.  The operations below use the
-            # residency lock internally and must never wait for prefetch.
-            return nullcontext()
+            # No lock is returned on contention.  Callers skip rebalance work
+            # in this case, avoiding concurrent eviction with the prefetcher.
+            try:
+                yield False
+            finally:
+                if not budget_reclaim_lock.locked():
+                    forward_preempt_event.clear()
         scheduler_metrics["kv_prefetch_implementation"] = prefetch_implementation
         if use_h1_prefetch:
             scheduler_metrics.update(prefetch_lookahead_rounds=1, prefetch_horizon_limit=1,
@@ -2657,35 +2669,38 @@ class Decoding(ABC):
                         and not batch[0].get("_device_ready_plan")):
                     # A previous-round copy is speculative.  Unpublish it
                     # without waiting so forward can use demand restore now.
-                    h1_prefetch.abandon_unclaimed()
+                    h1_prefetch.abandon_unclaimed(keep_ready=proc_ids)
                 if paged:
                     lock_started = time.perf_counter()
-                    with forward_budget_context():
-                        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
-                        extra = discard_conflicting_prefetch(batch, budget_extra_for(batch), None)
-                        with cache_lock:
-                            reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-                            demand = max(0, extra - reserved)
-                            paged_pool.protect_demand(demand)
-                        rebalance_cache_memory(proc_ids, budget_extra_bytes=extra, lock_wait_ms=lock_wait_ms)
-                        if paged_pool.available_bytes() < demand:
-                            transfers.drain_paged_offloads(paged_pool)
-                            if h1_prefetch is not None and paged_pool.available_bytes(wait=True) < demand:
-                                h1_prefetch.reclaim_paged_candidates(paged_pool, demand, proc_ids)
-                elif residency_manager.active:
-                    lock_started = time.perf_counter()
-                    with forward_budget_context():
+                    with forward_budget_context(proc_ids) as budget_owned:
                         lock_wait_ms = (time.perf_counter() - lock_started) * 1000
                         extra = budget_extra_for(batch)
-                        if (session_lookahead or fast_validate or pools is not None) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
+                        if budget_owned:
+                            extra = discard_conflicting_prefetch(batch, extra, None)
+                            with cache_lock:
+                                reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
+                                demand = max(0, extra - reserved)
+                                paged_pool.protect_demand(demand)
+                            rebalance_cache_memory(proc_ids, budget_extra_bytes=extra, lock_wait_ms=lock_wait_ms)
+                            if paged_pool.available_bytes() < demand:
+                                transfers.drain_paged_offloads(paged_pool)
+                                if h1_prefetch is not None and paged_pool.available_bytes(wait=True) < demand:
+                                    h1_prefetch.reclaim_paged_candidates(paged_pool, demand, proc_ids)
+                elif residency_manager.active:
+                    lock_started = time.perf_counter()
+                    with forward_budget_context(proc_ids) as budget_owned:
+                        lock_wait_ms = (time.perf_counter() - lock_started) * 1000
+                        extra = budget_extra_for(batch)
+                        if budget_owned and (session_lookahead or fast_validate or pools is not None) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
                             extra = discard_conflicting_prefetch(batch, extra, target_free_memory())
                         with cache_lock:
                             required_free = prefetch_reclaim["required_free"]
                             prefetch_reclaim["required_free"] = 0
-                        evicted = rebalance_cache_memory(proc_ids, budget_extra_bytes=extra,
-                                                         min_free_bytes=required_free, lock_wait_ms=lock_wait_ms)
+                        evicted = (rebalance_cache_memory(proc_ids, budget_extra_bytes=extra,
+                                                          min_free_bytes=required_free, lock_wait_ms=lock_wait_ms)
+                                   if budget_owned else 0)
                         reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
-                        if evicted and is_accelerator(target_model.device) and (
+                        if budget_owned and evicted and is_accelerator(target_model.device) and (
                                 target_free_memory() < extra - reserved + residency_manager.emergency_free_bytes):
                             transfers.drain_offloads()
                 for req in batch:
@@ -3447,9 +3462,11 @@ class Decoding(ABC):
             current_pids = set(job.reserved_pids) if job is not None else set()
             current_rows = job.batch if job is not None else ()
             protected = current_pids | {sl.proc_id for sl in slices}
-            allow_reclaim_wait = not incremental and (not session_lookahead or job is None)
+            allow_reclaim_wait = False
             started = time.perf_counter()
             with budget_reclaim_lock:
+                if forward_preempt_event.is_set():
+                    return False
                 lock_wait_ms = (time.perf_counter() - started) * 1000
                 h1_prefetch.collect()
                 candidates = {}
@@ -3479,6 +3496,8 @@ class Decoding(ABC):
                         spare = (capacity - fixed
                                  - budget_extra_for(current_rows, count_pending=True) + sum(reclaimable.values()))
                     for sl in slices:
+                        if forward_preempt_event.is_set():
+                            return False
                         pid = sl.proc_id
                         record = residency_manager.get(pid)
                         if incremental:
@@ -3548,6 +3567,8 @@ class Decoding(ABC):
                     # would otherwise compete for residency or H1 capacity.
                     deficit = max(budget_deficit(extra, target_free_memory()),
                                   h1_prefetch.reserved_bytes + restore_bytes - h1_prefetch.max_bytes)
+                    if forward_preempt_event.is_set():
+                        return False
                     if deficit:
                         h1_prefetch.discard_candidates(reclaimable, wait=allow_reclaim_wait,
                                                        max_bytes=deficit, demand=False)
@@ -3565,21 +3586,9 @@ class Decoding(ABC):
                         return deficit
 
                     residual = remaining_deficit()
-                    if residual and allow_reclaim_wait and budget_deficit(extra_bytes(), None) == 0:
-                        # D2H publishes the CPU record before its device
-                        # allocation or pages become reusable.
-                        drained = transfers.drain_offloads(pool=paged_pool if paged else None, demand=False)
-                        if drained:
-                            residual = remaining_deficit()
-                        if not paged and residual and (drained or evicted):
-                            # Completed D2H may leave reusable blocks in the
-                            # caching allocator, outside mem_get_info's free bytes.
-                            empty_cache = getattr(target_runtime, "empty_cache", None)
-                            if empty_cache is not None:
-                                wait_ns = time.time_ns()
-                                empty_cache()
-                                DIAG.kv_io_host_wait(wait_ns, "d2h", "budget_prefetch_allocator_release")
-                                residual = remaining_deficit()
+                    # Speculative prefetch never waits for unrelated D2H
+                    # drains while holding the reclaim lock.  Forward owns
+                    # the next budget decision.
                     if incremental and residual and residual < restore_bytes:
                         # Some evicted storage may still be behind D2H fences.
                         # Submit whatever already fits without synchronizing.
@@ -3598,6 +3607,9 @@ class Decoding(ABC):
                         outcome = "insufficient_space"
                     else:
                         for pid, (source, _) in candidates.items():
+                            if forward_preempt_event.is_set():
+                                outcome = "forward_preempted"
+                                break
                             if incremental:
                                 # Yield to admission between copies. On an idle
                                 # device the first completed restore can run now.

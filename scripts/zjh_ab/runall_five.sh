@@ -144,6 +144,9 @@ n2-npu-host|N2_NPU_HOST|node4 address as seen from node2
 n1-relay-ip|N1_RELAY_IP|node1 relay address
 npu-sync-runtime|NPU_SYNC_RUNTIME|0 or 1
 target-on-n2|TARGET_ON_N2|0 or 1
+direct-target|DIRECT_TARGET|1 for direct CPU to NPU HTTP, 0 for SSH tunnel fallback
+direct-target-host|TARGET_DIRECT_HOST|reachable NPU address for direct HTTP (default 219.216.64.157)
+direct-target-port|DIRECT_TARGET_PORT|NPU HTTP port used in direct mode (default PORT_BASE)
 local-python|LOCAL_PY|controller Python
 nfs-root|NFS_ROOT|shared output root
 report-root|REPORT_ROOT|report directory
@@ -248,6 +251,9 @@ if [[ "$RUNALL_SUITE" == final ]]; then
     fastsd_lru|fastsd_validate_predicted_pool_lru) FINAL_METHOD=fastsd_lru ;;
     fastsd_lru_noprefetch|fastsd_validate_predicted_pool_no_prefetch_lru) FINAL_METHOD=fastsd_lru_noprefetch ;;
     fastsd_fifo|no_robin|fastsd_validate_predicted_pool_fifo) FINAL_METHOD=fastsd_fifo ;;
+    target_only|target-only|ar) FINAL_METHOD=target_only ;;
+    standard_sd|standard-sd|sd-cpu) FINAL_METHOD=standard_sd ;;
+    specedge_validate|specedge) FINAL_METHOD=specedge_validate ;;
     *) cli_error "unknown FINAL_METHOD: $FINAL_METHOD" ;;
   esac
 fi
@@ -352,6 +358,10 @@ else
 fi
 PORT_BASE="${PORT_BASE:-40003}"
 PORT="${PORT:-$PORT_BASE}"
+if (( ${DIRECT_TARGET:-0} )) && [[ -n "${DIRECT_TARGET_PORT:-}" ]]; then
+  PORT_BASE="$DIRECT_TARGET_PORT"
+  PORT="$DIRECT_TARGET_PORT"
+fi
 TUNNEL_BASE="${TUNNEL_BASE:-40004}"
 TUNNEL_PORT="${TUNNEL_PORT:-$TUNNEL_BASE}"
 N2_TUNNEL_PORT="${N2_TUNNEL_PORT:-$TUNNEL_BASE}"
@@ -727,7 +737,9 @@ case "$RUNALL_SUITE" in
   final)
     REPORT_TITLE=FINAL
     [[ "${FINAL_METRICS:-0}" == 1 ]] || { log 'final suite requires FASTSD_FINAL_METRICS=1'; exit 2; }
-    if [[ "$FINAL_METHOD" == *_lru* ]]; then
+    if [[ "$FINAL_METHOD" == target_only || "$FINAL_METHOD" == standard_sd || "$FINAL_METHOD" == specedge_validate ]]; then
+      ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
+    elif [[ "$FINAL_METHOD" == *_lru* ]]; then
       (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
     fi
     if [[ "$FINAL_METHOD" == *_noprefetch ]]; then
@@ -1261,6 +1273,13 @@ check_target_gpu() {
 
 check_cpu_host() {
   local role="$1" host="$2" instances="$3" probe output machine nproc load1
+  local host_threads="$EDGE_THREADS"
+  case "$role" in
+    node1) host_threads="${N1_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node2) host_threads="${N2_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node3) host_threads="${N3_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node4) host_threads="${N4_EDGE_THREADS:-$EDGE_THREADS}" ;;
+  esac
   if [[ -n "${EXPECTED_DRAFT_CPU_MODEL:-}" ]]; then
     local cpu_model
     cpu_model=$(remote_command "$host" awk -F: '/^model name/{ print $2; exit }' /proc/cpuinfo) || return 1
@@ -1280,9 +1299,9 @@ check_cpu_host() {
     log "CPU preflight failed: node=$role host=$host probe=$output"
     return 1
   fi
-  local required=$((instances * EDGE_THREADS))
+  local required=$((instances * host_threads))
   LC_ALL=C awk -v role="$role" -v host="$machine" -v cpus="$nproc" -v load1="$load1" \
-    -v instances="$instances" -v threads="$EDGE_THREADS" -v required="$required" \
+    -v instances="$instances" -v threads="$host_threads" -v required="$required" \
     -v reserve="$CPU_RESERVE_CORES" -v warn_only="$CPU_LOAD_WARN_ONLY" '
       BEGIN {
         free = (load1 < cpus) ? cpus - load1 : 0
@@ -1485,6 +1504,13 @@ start_edge() {
   local request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
   local client_script="scripts/zjh_ab/client.sh"
   local simulated_delay_ms="${SIMULATED_TRANSFER_DELAY_MS:-}"
+  local edge_threads="$EDGE_THREADS"
+  case "$node" in
+    node1) edge_threads="${N1_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node2) edge_threads="${N2_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node3) edge_threads="${N3_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node4) edge_threads="${N4_EDGE_THREADS:-$EDGE_THREADS}" ;;
+  esac
   if [[ -z "$simulated_delay_ms" ]]; then
     case "$node" in
       node1) simulated_delay_ms=0 ;;
@@ -1513,7 +1539,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \

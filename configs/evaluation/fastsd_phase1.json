@@ -1,0 +1,38 @@
+{
+  "models_root": "/home/zhangh/models",
+  "priority_workloads": ["M1", "M2", "M3", "M4"],
+  "mechanism_drafts": 16,
+  "draft_splits": {"16": [4, 4, 8, 0]},
+  "base_rate_rps": 0.16,
+  "edge_threads": 16,
+  "max_tokens": 400,
+  "warmup_requests": 0,
+  "repetitions": 1,
+  "seed": 1234,
+  "slo_rounding_ms": 1,
+  "kv_budget_mib": {"low": 1536, "high": 1536},
+  "cpu_profiles": {
+    "node1": {"node": 1, "drafts": 4, "gamma": 2, "cpu_model": ""},
+    "node2": {"node": 2, "drafts": 4, "gamma": 4, "cpu_model": ""},
+    "node3": {"node": 3, "drafts": 8, "gamma": 8, "cpu_model": ""}
+  },
+  "workloads": {
+    "M1": {
+      "target": "Qwen3-8B", "draft": "Qwen3-0.6B", "dataset": "gsm8k", "main_requests": 96,
+      "node1_draft_path": "/home/zhangh/models/Qwen3-0.6B", "node2_draft_path": "/home/zhangh/models/Qwen3-0.6B-Base", "node3_draft_path": "/home/zhangh/models/Qwen3-0.6B"
+    },
+    "M2": {
+      "target": "Qwen3-32B", "draft": "Qwen3-1.7B-Base", "dataset": "sharegpt", "main_requests": 96,
+      "node1_draft_path": "/home/zhangh/models/Qwen3-1.7B-Base", "node2_draft_path": "/home/zhangh/models/Qwen3-1.7B-FP8", "node3_draft_path": "/home/zhangh/models/Qwen3-1.7B",
+      "npu_launcher_env": {"TARGET_TP_SIZE": 2, "TARGET_TP_GPUS": "0,1"}
+    },
+    "M3": {
+      "target": "Llama-2-7b-hf", "draft": "TinyLlama-1.1B-python-v0.1", "dataset": "longbench", "main_requests": 96,
+      "node1_draft_path": "/home/zhangh/models/TinyLlama-1.1B-python-v0.1", "node2_draft_path": "/home/zhangh/models/TinyLlama-1.1B-1T-OpenOrca", "node3_draft_path": "/home/zhangh/models/TinyLlama-1.1B-Chat-v1.0"
+    },
+    "M4": {
+      "target": "deepseek-coder-6.7b-instruct", "draft": "deepseek-coder-1.3b-base", "dataset": "humaneval", "main_requests": 96,
+      "node1_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-base", "node2_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-instruct", "node3_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-base-safetensors"
+    }
+  }
+}

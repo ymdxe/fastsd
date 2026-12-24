@@ -536,7 +536,7 @@ class H1Prefetcher:
                 break
         return discarded
 
-    def abandon_unclaimed(self):
+    def abandon_unclaimed(self, *, keep_ready=()):
         """Drop the previous lookahead without waiting on its DMA fences.
 
         Claimed tickets belong to the admitted forward and are left intact.
@@ -544,9 +544,11 @@ class H1Prefetcher:
         in flight remains in ``draining`` until its completion event fires, so
         its destination and reservation cannot be released early.
         """
+        keep_ready = set(keep_ready)
         with self.lock:
             pids = [pid for pid, ticket in self.tickets.items()
-                    if ticket.state not in {"claimed", "reclaiming"}]
+                    if ticket.state not in {"claimed", "reclaiming"}
+                    and not (pid in keep_ready and self.driver.ready(ticket))]
         return self.discard_candidates(pids, wait=False, demand=False)
 
     def reclaim_paged_candidates(self, pool, demand, protected):
