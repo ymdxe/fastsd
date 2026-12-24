@@ -31,15 +31,20 @@ class LauncherIntegration(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp:
             run_dir = Path(temp) / "run"
+            workload = Path(temp) / "sample.jsonl"
+            workload.write_text('{"sample_id":"1","prompt":"hello"}\n')
+            config = Path(temp) / "config.json"
+            config.write_text(json.dumps(dict(num_drafts=4, kv_residency_budget_mb=128, kv_residency_activation="eager",
+                draft_top_k=64, kv_batch_mode="varlen", token_budget=512, temp=0.7, top_p=0.8, top_k=0)))
             common = [
                 sys.executable, str(root / "scripts/run_specedge_scheduler.py"),
                 "--role", "cloud", "--target-model", "target", "--draft-model", "draft",
-                "--workload", str(root / "configs/baselines/specedge_smoke.jsonl"), "--gamma", "16",
+                "--workload", str(workload), "--config", str(config), "--gamma", "16",
                 "--run-dir", str(run_dir), "--instances", "128", "--target-device", "npu:0",
                 "--print-only",
             ]
             plans = {}
-            for method in ("specedge_sched", "fastsd_full", "fastsd_sched_control"):
+            for method in ("fastsd", "fastsd_lru", "fastsd_noprefetch", "fastsd_lru_noprefetch", "fastsd_fifo"):
                 plan = json.loads(subprocess.check_output([*common, "--method", method], text=True))
                 plans[method] = plan
             self.assertFalse(run_dir.exists())
@@ -51,8 +56,10 @@ class LauncherIntegration(unittest.TestCase):
                 self.assertEqual(args.gamma, 16)
                 self.assertEqual(args.target_device, "npu:0")
                 self.assertEqual((args.verify_method, args.temp, args.top_p, args.top_k), ("rejection", 0.7, 0.8, 0))
-                self.assertEqual(args.kv_prefetch, method == "fastsd_full")
-                self.assertEqual(args.server_sched_mode, "specedge" if method == "specedge_sched" else "fastsd")
+                self.assertEqual(args.kv_prefetch, not method.endswith("_noprefetch"))
+                self.assertEqual(args.server_sched_mode, "fastsd")
+                self.assertTrue(args.predicted_pool and args.validate_chain)
+                self.assertEqual(args.scheduler_policy, "fifo" if method == "fastsd_fifo" else "legacy")
                 self.assertEqual(plan["workload_sha256"], args.workload_hash)
                 inputs.add((args.workload_hash, args.max_tokens, args.arrival_seed))
             self.assertEqual(len(inputs), 1)

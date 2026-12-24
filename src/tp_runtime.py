@@ -129,6 +129,7 @@ def target_tp_metrics(model, size, gpus):
                 "transformers_tp_plan_auto" if size > 1 else "single_device")
     return {
         "size": size, "gpus": gpus,
+        **({"npu_transfer": model.transfer_mode} if local_npu and hasattr(model, "transfer_mode") else {}),
         "npu_indices": target_npu_indices(model.device, getattr(model, "tp_devices", ())),
         "max_memory": memory_snapshot(
             [model.device.index] if getattr(model, "_fastsd_cuda_tp_size", 1) > 1 else gpus,

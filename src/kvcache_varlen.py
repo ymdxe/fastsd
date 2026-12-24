@@ -268,12 +268,12 @@ def _varlen_generate(
         normed = layer.input_layernorm(hidden_states)
         contributions = []
         shards = layer.shards if parallel else (layer,)
-        for rank, (shard, shard_device, workspace) in enumerate(zip(shards, tp_devices, workspaces)):
-            # Cache storage is interleaved (decoder layer, TP shard), so the
-            # usual DynamicCache crop/rollback operates on every shard.
-            cache_index = layer_idx * tp_size + rank
+        # NPU peer transfer fences both streams. Distribute before launching
+        # either shard, otherwise copying rank 1's input drains rank 0's work.
+        inputs = [model.transfer(normed, d) for d in tp_devices] if parallel else (normed,)
+        projections = []
+        for rank, (shard, local_normed) in enumerate(zip(shards, inputs, strict=True)):
             attn = shard.self_attn
-            local_normed = model.transfer(normed, shard_device) if parallel else normed
             local_cos, local_sin = rotary[rank]
             q = attn.q_proj(local_normed).view(-1, n_heads, head_dim)
             k = attn.k_proj(local_normed).view(-1, n_kv_heads, head_dim)
@@ -286,6 +286,14 @@ def _varlen_generate(
                 k.unsqueeze(0).transpose(1, 2), local_cos, local_sin,
             )
 
+            projections.append((q, k, v))
+
+        # Queue both projections before the per-request KV loop on either card.
+        for rank, (shard, shard_device, workspace) in enumerate(zip(shards, tp_devices, workspaces, strict=True)):
+            cache_index = layer_idx * tp_size + rank
+            attn = shard.self_attn
+            local_normed = inputs[rank]
+            q, k, v = projections[rank]
             if cpu_draft is not None:
                 keys, values = cpu_draft.layer(cache_index, k)
             if cpu_draft is not None and cpu_draft.decode:
@@ -358,11 +366,14 @@ def _varlen_generate(
             if not paged and cpu_draft is None:
                 new_kv_per_layer.append(new_kv_layer)
                 buffers_per_layer.append(buffer_layer)
+        del projections, inputs
         hidden_states = hidden_states + (model.reduce(contributions) if parallel else contributions[0])
         normed = layer.post_attention_layernorm(hidden_states)
         if parallel:
-            contributions = [run_mlp(shard.mlp, model.transfer(normed, shard_device))
-                             for shard, shard_device in zip(shards, tp_devices)]
+            inputs = [model.transfer(normed, d) for d in tp_devices]
+            contributions = [run_mlp(shard.mlp, states)
+                             for shard, states in zip(shards, inputs, strict=True)]
+            del inputs
             hidden_states = hidden_states + model.reduce(contributions)
         else:
             hidden_states = hidden_states + run_mlp(layer.mlp, normed)

@@ -9,7 +9,7 @@
 # exp/zjh_ab/<run>/target/scheduler_metrics.json.
 set -euo pipefail
 
-CASE="${1:?usage: serve.sh <ar|sd-cpu|fastsd|fastsd_validate|specedge_validate>}"
+CASE="${1:?usage: serve.sh <fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 requested_attention_backend="${TARGET_ATTENTION_BACKEND:-}"
 requested_exp_root="${EXP_ROOT:-}"
@@ -224,21 +224,18 @@ case "$CASE" in
       --no-kv_prefetch --kv_prefetch_mode overlap \
       "${BASELINE_RESIDENCY[@]}"
     ;;
-  fastsd|fastsd_validate*|specedge_validate)
+  fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo|specedge_validate)
     export FASTSD_TARGET_MODE=speculative
+    policy=legacy
+    [[ "$CASE" != fastsd_fifo ]] || policy=fifo
     COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}" --profile custom
-             --server_sched_mode "${CASE%%_validate*}" --validate_chain --scheduler_policy legacy
+             --server_sched_mode "${CASE%%_*}" --validate_chain --scheduler_policy "$policy"
              --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft)
     if [[ "$CASE" == fastsd* ]]; then
-      case "$CASE" in
-        *_lru) victim=lru ;;
-        *_random) victim=random ;;
-        *) victim=cost_minus_idle_descending ;;
-      esac
-      if [[ "$CASE" == fastsd || "$CASE" == fastsd_validate_predicted_pool* ]]; then
-        COMMON+=(--predicted_pool)
-      fi
-      if [[ "$CASE" == *_no_prefetch* ]]; then
+      victim=cost_minus_idle_descending
+      [[ "$CASE" != fastsd_lru* ]] || victim=lru
+      COMMON+=(--predicted_pool)
+      if [[ "$CASE" == *_noprefetch ]]; then
         COMMON+=(--enable_latency_priority --no-kv_prefetch)
       else
         COMMON+=(--enable_latency_priority --kv_prefetch)

@@ -33,6 +33,21 @@ def schedule(pool, budget=128, ready=None, **kw):
 
 
 class PoolTests(unittest.TestCase):
+    def test_fifo_pool_uses_arrival_at_both_boundaries(self):
+        pool = PredictedPools(2, fifo=True)
+        a, b, c = make("a"), make("b", category="long"), make("c")
+        b.request["server_enqueue_monotonic"] = 0.5
+        with patch("src.predicted_pool.compute_priority_score", side_effect=AssertionError("rescored")):
+            refresh(pool, c, a, b)
+            self.assertEqual(pool.available(), [b, a])
+            self.assertEqual(schedule(pool, ready=[a, b]).selected_work_ids, ["b", "a"])
+            plan = schedule(pool, budget=4)
+            pool.started(plan)
+            b.finished = True
+            refresh(pool, a, c)
+            self.assertEqual(schedule(pool, ready=[c]).selected_work_ids, [])
+            self.assertEqual(schedule(pool).selected_work_ids, ["a", "c"])
+
     def test_history_includes_finished_cancelled_and_late_arrivals(self):
         pool = PredictedPools(3)
         a, b, c, d, e, f, g = [make(key) for key in "abcdefg"]
@@ -264,19 +279,13 @@ class ReportingTests(unittest.TestCase):
         self.assertTrue(check_target_scheduler(off, dict(disabled, prefetch_bytes=1024)))
         self.assertTrue(check_target_scheduler(off, dict(disabled, kv_prefetch_requested=True)))
         for victim in ("lru", "random"):
-            variant = dict(spec, method=f"fastsd_validate_{victim}", predicted_pool=False,
-                           kv_victim_policy=victim)
-            actual = dict(observed, method="fastsd_validate", predicted_pool=False,
-                          kv_residency={"victim_policy": victim})
-            self.assertFalse(check_target_scheduler(variant, actual))
-            self.assertTrue(check_target_scheduler(variant, observed))
             pool_variant = dict(spec, method=f"fastsd_validate_predicted_pool_{victim}",
                                 kv_victim_policy=victim)
             pool_actual = dict(observed, kv_residency={"victim_policy": victim})
             self.assertFalse(check_target_scheduler(pool_variant, pool_actual))
             self.assertTrue(check_target_scheduler(pool_variant, dict(pool_actual, method=pool_variant["method"])))
         fastsd_spec = dict(spec, method="fastsd")
-        fastsd_actual = dict(observed, method="fastsd_validate_predicted_pool")
+        fastsd_actual = dict(observed, method="fastsd")
         self.assertFalse(check_target_scheduler(fastsd_spec, fastsd_actual))
         self.assertTrue(check_target_scheduler(fastsd_spec, dict(fastsd_actual, prefill_protocol="x")))
         events = [

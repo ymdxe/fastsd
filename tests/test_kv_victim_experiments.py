@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.zjh_ab.final_campaign import ROOT, KV_VICTIM_METHODS, VALIDATE_VICTIM_METHODS, POOL_METHODS, build_plan, launcher_environment
+from scripts.zjh_ab.final_campaign import ROOT, METHODS, build_plan, launcher_environment
 from src.cache_residency import CPU_RESIDENT, EVICTION_PENDING, ResidencyManager
 from src.util import parse_arguments
 
@@ -84,25 +84,22 @@ class KVVictimExperimentTests(unittest.TestCase):
             runall_controller="npu",
         )
 
-    def test_six_matched_methods_and_low_high_pressure(self):
-        rows, skipped = build_plan(self.config, "four_methods", method_filter=KV_VICTIM_METHODS)
+    def test_five_matched_methods(self):
+        rows, skipped = build_plan(self.config, "four_methods")
         self.assertFalse(skipped)
-        self.assertEqual([r["method"] for r in rows], list(KV_VICTIM_METHODS))
-        self.assertEqual(len({r["config_id"] for r in rows}), 6)
-        for group in ("fastsd", "standard_sd"):
-            group_rows = [r for r in rows if r["method"].startswith(group)]
-            self.assertEqual({r["kv_victim_policy"] for r in group_rows},
-                             {"random", "lru", "cost_minus_idle_descending"})
-            shared = [{k: v for k, v in r.items() if k not in {"method", "config_id", "kv_victim_policy"}}
-                      for r in group_rows]
-            self.assertEqual(shared, [shared[0]] * 3)
-        pressure_rows, _ = build_plan(self.config, "kv")
-        for pressure in ("low", "high"):
-            subset = [r for r in pressure_rows if r["pressure"] == pressure]
-            self.assertEqual(len(subset), 18)
-            self.assertEqual({r["method"] for r in subset}, set(KV_VICTIM_METHODS))
-        self.assertEqual([r["method"] for r in build_plan(self.config, "four_methods")[0]],
-                         ["ar", "standard_sd", "specedge", "fastsd"])
+        self.assertEqual([r["method"] for r in rows], list(METHODS))
+        self.assertEqual(len({r["config_id"] for r in rows}), 5)
+        for row, differences in zip(rows, [set(), {"kv_restore_mode"}, {"kv_victim_policy"},
+                                           {"kv_restore_mode", "kv_victim_policy"}, {"batch_planner"}], strict=True):
+            self.assertEqual({k for k in row if row[k] != rows[0][k]} - {"method", "config_id"}, differences)
+        for stage in ("kv", "ablation"):
+            rows, _ = build_plan(self.config, stage)
+            self.assertEqual(len(rows), 30)
+            self.assertEqual({r["method"] for r in rows}, set(METHODS))
+        rows, _ = build_plan(self.config, "four_methods", method_filter=["fastsd", "fastsd_validate_predicted_pool"])
+        self.assertEqual(len(rows), 1)
+        with self.assertRaises(ValueError):
+            build_plan(self.config, "four_methods", method_filter=["fastsd_validate_predicted_pool_random"])
 
     def test_fastsd_uses_latest_predicted_pool(self):
         rows, skipped = build_plan(self.config, "four_methods", method_filter=["fastsd"])
@@ -116,66 +113,18 @@ class KVVictimExperimentTests(unittest.TestCase):
         self.assertFalse(row["prefetch_session_lookahead"])
         self.assertEqual(row["kv_victim_policy"], "cost_minus_idle_descending")
 
-    def test_validate_preserves_fused_protocol(self):
-        rows, skipped = build_plan(self.config, "four_methods", method_filter=VALIDATE_VICTIM_METHODS)
-        self.assertFalse(skipped)
-        self.assertEqual([r["method"] for r in rows], list(VALIDATE_VICTIM_METHODS))
-        self.assertEqual({r["prefill_protocol"] for r in rows}, {"validate_chain"})
-        shared = [{k: v for k, v in r.items() if k not in {"method", "config_id", "kv_victim_policy"}}
-                  for r in rows]
-        self.assertEqual(shared, [shared[0]] * 3)
-
     def test_zero_budget_rejected(self):
         self.config["kv_budget_mib"]["low"] = 0
-        for method in KV_VICTIM_METHODS:
-            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "positive KV budget"):
+        for method in ("fastsd_lru", "fastsd_lru_noprefetch"):
+            with self.assertRaisesRegex(ValueError, "positive KV budget"):
                 build_plan(self.config, "four_methods", method_filter=[method])
-        for method in ("fastsd_validate_predicted_pool_lru", "fastsd_validate_predicted_pool_random",
-                       "fastsd_predicted_pool_lru", "fastsd_predicted_pool_random",
-                       "fastsd_validate_predicted_pool_no_prefetch_lru",
-                       "fastsd_validate_predicted_pool_no_prefetch_random",
-                       "fastsd_predicted_pool_no_prefetch_lru",
-                       "fastsd_predicted_pool_no_prefetch_random"):
-            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "positive KV budget"):
-                build_plan(self.config, "four_methods", method_filter=[method])
-
-    def test_pool_ablation_matched_by_protocol_and_pressure(self):
-        def partner(method):
-            if "_no_prefetch" in method:
-                return method.replace("_no_prefetch", "", 1)
-            if method.endswith("_lru"):
-                return method[:-len("_lru")] + "_no_prefetch_lru"
-            if method.endswith("_random"):
-                return method[:-len("_random")] + "_no_prefetch_random"
-            return method + "_no_prefetch"
-
-        def victim(method):
-            return ("lru" if method.endswith("_lru") else
-                    "random" if method.endswith("_random") else
-                    "cost_minus_idle_descending")
-
-        for stage in ("four_methods", "ablation"):
-            rows, skipped = build_plan(self.config, stage, method_filter=POOL_METHODS)
-            self.assertFalse(skipped)
-            self.assertEqual(len(rows), len(POOL_METHODS) if stage == "four_methods" else len(POOL_METHODS) * 6)
-            for row in rows:
-                method = row["method"]
-                prefetch_on = "_no_prefetch" not in method
-                self.assertEqual(row["kv_restore_mode"], "h1" if prefetch_on else "demand_only")
-                self.assertEqual(row["kv_victim_policy"], victim(method))
-                control, = [other for other in rows if other["method"] == partner(method)
-                            and other["pressure"] == row["pressure"] and other["seed"] == row["seed"]]
-                self.assertNotEqual(row["method"], control["method"])
-                self.assertEqual(row["kv_victim_policy"], control["kv_victim_policy"])
-                self.assertEqual({key for key in row.keys() | control.keys() if row.get(key) != control.get(key)},
-                                 {"method", "kv_restore_mode", "config_id"})
 
     def test_runall_plan_and_actual_target_arguments(self):
         scripts = ROOT / "scripts/zjh_ab"
         base_env = dict(PATH=os.environ["PATH"], RUNALL_CONTROLLER="npu", LOCAL_PY=sys.executable)
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, base_env, clear=True):
             output = Path(directory)
-            methods = [*KV_VICTIM_METHODS, *VALIDATE_VICTIM_METHODS, *POOL_METHODS]
+            methods = METHODS
             rows, _ = build_plan(self.config, "four_methods", method_filter=methods)
             # The real scripts require a deployment-local params.env, which is
             # intentionally not tracked. Supply an isolated test fixture.
@@ -229,9 +178,9 @@ RUN_TIMEOUT_S=3600
                     env = launcher_environment(self.config, row, output, output / "spec.json", "test")
                     plan = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
                                                    cwd=ROOT, env=env, text=True, timeout=15)
-                    validate = method.startswith("fastsd_validate")
-                    prefetch = fastsd and "_no_prefetch" not in method
-                    case = method if validate else method.replace("_", "-")
+                    validate = True
+                    prefetch = fastsd and not method.endswith("_noprefetch")
+                    case = method
                     self.assertIn(f"{method} {case} {'h1' if prefetch else 'disabled'}", plan.splitlines())
                     self.assertIn(f"kv_reclaim_policy=budget kv_victim_policy={row['kv_victim_policy']}",
                                   plan.splitlines())
@@ -252,19 +201,22 @@ RUN_TIMEOUT_S=3600
                     self.assertIn("--kv_prefetch" if prefetch else "--no-kv_prefetch", args)
                     self.assertNotIn("--no-kv_prefetch" if prefetch else "--kv_prefetch", args)
                     self.assertEqual("--validate_chain" in args, validate)
-                    self.assertEqual("--predicted_pool" in args, method in POOL_METHODS)
+                    self.assertEqual("--predicted_pool" in args, method in METHODS)
                     del args[position:position+2]
-                    if method in POOL_METHODS:
+                    policy = args.index("--scheduler_policy") + 1
+                    self.assertEqual(args[policy], "fifo" if method == "fastsd_fifo" else "legacy")
+                    args[policy] = "legacy"
+                    if method in METHODS:
                         self.assertTrue(row["continuous_batching"])
                         self.assertEqual(row["pool_capacity"], row["batch_size"])
                         self.assertIn("continuous_batching=1 predicted_pool=1", plan)
-                        self.assertIn(f"batch_planner=robin kv_restore_mode={row['kv_restore_mode']}", plan)
+                        self.assertIn(f"batch_planner={row['batch_planner']} kv_restore_mode={row['kv_restore_mode']}", plan)
                         self.assertNotIn("--prefetch_session_lookahead", args)
                         args.remove("--predicted_pool")
                         if not prefetch:
                             args[args.index("--no-kv_prefetch")] = "--kv_prefetch"
                     self.assertEqual(args, shared_args.setdefault((mode, validate), args))
-                    if validate or method in POOL_METHODS:
+                    if validate or method in METHODS:
                         edge_launch = subprocess.check_output(["bash", str(launch_dir / "client.sh"), case],
                                                              cwd=ROOT, env=target_env, text=True, timeout=15)
                         self.assertEqual("--validate_chain" in edge_launch, validate)

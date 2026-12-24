@@ -547,9 +547,13 @@ class RankedVisits:
     backfill the same WRR slot. Unchosen entries survive in the live pool.
     """
 
-    def __init__(self, items, scores, generation_gates=()):
+    def __init__(self, items, scores, generation_gates=(), *, fifo=False):
         self.taken = set()
-        self.ranked = sorted(items, key=lambda x: scores[x.work_id], reverse=True)
+        self.fifo = fifo
+        if fifo:
+            self.ranked = sorted(items, key=lambda x: (x.request["server_enqueue_monotonic"], x.work_id))
+        else:
+            self.ranked = sorted(items, key=lambda x: scores[x.work_id], reverse=True)
         self.blocked = set()
         self.gates = {}
         for predecessors, successors in generation_gates:
@@ -562,6 +566,10 @@ class RankedVisits:
         self._populate()
 
     def _populate(self):
+        if self.fifo:
+            self.pending = deque(x for x in self.ranked
+                                 if x.work_id not in self.blocked and x.work_id not in self.taken)
+            return
         self.queues = {coord: deque() for coord in _QUEUE_COORDINATES.values()}
         self.overdue = {cat: deque() for cat in FASTSD_VISIT_QUEUE_ORDER}
         for item in self.ranked:
@@ -586,6 +594,12 @@ class RankedVisits:
             self._populate()
 
     def take(self, category):
+        if self.fifo:
+            if not self.pending:
+                return None
+            item = self.pending.popleft()
+            self.taken.add(item.work_id)
+            return item
         # Same overdue override and soft-fill order as take_for_visit.
         for name in (None, *FASTSD_VISIT_QUEUE_ORDER[category]):
             queue = self.overdue[category] if name is None else self.queues[_QUEUE_COORDINATES[name]]
@@ -696,9 +710,10 @@ def plan_iteration(
     reserved = set(reserved_work_ids)
     ranked = None
     if frozen_scores is not None:
-        if selection_policy != "legacy" or oldest_first:
-            raise ValueError("frozen pool scores require FastSD WRR")
-        ranked = RankedVisits(_all_candidates(state, selected, reserved), frozen_scores, generation_gates)
+        if selection_policy not in {"legacy", "fifo"} or oldest_first:
+            raise ValueError("pool visits require FastSD WRR or FIFO")
+        ranked = RankedVisits(_all_candidates(state, selected, reserved), frozen_scores, generation_gates,
+                              fifo=selection_policy == "fifo")
         selected_pids = set()
     verify: list[ExecutionSlice] = []
     prefill: list[ExecutionSlice] = []
@@ -719,7 +734,7 @@ def plan_iteration(
         visit_steps = 1
         if selection_policy == "fifo" or (empty_batch and oldest_first):
             category = "global"
-            item = min(_all_candidates(state, selected, reserved),
+            item = ranked.take(category) if ranked is not None else min(_all_candidates(state, selected, reserved),
                        key=lambda x: (x.request["server_enqueue_monotonic"], x.work_id),
                        default=None)
         elif selection_policy == "rr":

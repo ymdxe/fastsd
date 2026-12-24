@@ -779,22 +779,15 @@ def check_target_scheduler(spec, scheduler):
     expected = {}
     if spec.get("prefill_protocol") == "validate_chain":
         expected.update({key: spec[key] for key in ("method", "prefill_protocol", "verify_method")})
-        if spec["method"] in {"fastsd_validate_lru", "fastsd_validate_random"}:
-            # These experiments use the same target protocol with a different victim.
-            expected["method"] = "fastsd_validate"
     if spec.get("predicted_pool"):
-        # Victim-policy variants run the same target method; the suffix only
-        # selects the residency victim policy and is not reported by the engine.
         method = spec["method"]
-        for suffix in ("_lru", "_random"):
-            if method.endswith(suffix):
-                method = method[:-len(suffix)]
-                break
+        # Archived runs stored victim selection separately from their method.
+        if method.startswith("fastsd_validate_predicted_pool"):
+            method = method.removesuffix("_lru").removesuffix("_random")
         expected.update(method=method, predicted_pool=True, continuous_batching=True,
-                        pool_capacity=spec["batch_size"], batch_planner="robin")
-        if spec["method"] == "fastsd":
-            # The fastsd method now runs the fused-Validate predicted pool.
-            expected["method"] = "fastsd_validate_predicted_pool"
+                        pool_capacity=spec["batch_size"], batch_planner=spec.get("batch_planner", "robin"))
+        if method == "fastsd_fifo":
+            expected.update(batch_planner="fifo", scheduler="fifo")
         if spec.get("kv_restore_mode"):
             enabled = spec["kv_restore_mode"] == "h1"
             expected.update(kv_restore_mode=spec["kv_restore_mode"], kv_prefetch_requested=enabled,

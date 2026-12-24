@@ -1,6 +1,7 @@
 """Single-host Qwen3 tensor parallelism for the FastSD NPU varlen executor."""
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import torch
@@ -23,6 +24,9 @@ class NpuQwen3TensorParallel:
         self.config = model.config
         self.dtype = model.dtype
         self.runtime = accelerator_runtime(self.device)
+        self.transfer_mode = os.environ.get("FASTSD_NPU_TP_TRANSFER", "event")
+        if self.transfer_mode not in ("event", "sync"):
+            raise ValueError("FASTSD_NPU_TP_TRANSFER must be event or sync")
         check_tp(self.config, len(devices))
         tied_embeddings = model.lm_head.weight is model.model.embed_tokens.weight
         self.model = SimpleNamespace(
@@ -49,11 +53,23 @@ class NpuQwen3TensorParallel:
         if tensor.device == device:
             return tensor
         runtime = self.runtime
-        current_device = torch.device(f"npu:{runtime.current_device()}")
         target_device = torch.device(device)
-        # Ensure the producer streams and the copy consumer are quiescent,
-        # then perform a host-synchronous peer copy.  Event-fence handshakes
-        # across the two streams deadlocked/raced on repeated TP2 forwards.
+        if self.transfer_mode == "event":
+            producer = runtime.current_stream(tensor.device)
+            consumer = runtime.current_stream(target_device)
+            # torch_npu orders the peer copy on the current streams. Fence
+            # source-side work after submission, before any consuming op.
+            # Never make the producer wait on the consumer in this transfer.
+            result = tensor.to(target_device, non_blocking=True)
+            done = runtime.Event()
+            done.record(producer)
+            consumer.wait_event(done)
+            tensor.record_stream(producer)
+            result.record_stream(consumer)
+            return result
+
+        # Compatibility mode for stacks with unreliable cross-device events.
+        current_device = torch.device("npu", runtime.current_device())
         for stream_device in {current_device, tensor.device, target_device}:
             runtime.current_stream(stream_device).synchronize()
         result = tensor.to(target_device, non_blocking=False)
@@ -74,6 +90,15 @@ class NpuQwen3TensorParallel:
         compute = self.runtime.Stream(device=self.device)
         with self.runtime.stream(compute):
             source = torch.arange(16, dtype=torch.float32, device=self.device)
-            roundtrip = self.transfer(self.transfer(source, device) + 1, self.device)
-            if not torch.equal(roundtrip, source + 1):
-                raise RuntimeError(f"NPU TP peer copy or cross-device event probe failed for {device}")
+            # Queue dependent round trips without a host read in the loop.
+            # Reuse allocator storage and exercise both directions as in reduce.
+            result = source
+            rounds = 32 if self.transfer_mode == "event" else 1
+            for _ in range(rounds):
+                peer = self.transfer(result, device)
+                result = self.reduce([result + 1, peer + 2]) * 0.5
+            if not torch.equal(result, source + 1.5 * rounds):
+                raise RuntimeError(
+                    f"NPU TP {self.transfer_mode} peer probe failed for {device}. "
+                    "Retry with FASTSD_NPU_TP_TRANSFER=sync")
+        print(f"[NPU TP] transfer={self.transfer_mode} probe_rounds={rounds}", flush=True)

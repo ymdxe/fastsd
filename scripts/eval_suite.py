@@ -622,7 +622,8 @@ def prepare(config_path: str, *, methods_override=None) -> int:
         arrival_rate=float(dataset.get("arrival_rate_rps", 1.0)),
         arrival_seed=int(dataset.get("arrival_seed", 1234)),
     )
-    fastsd_only = methods_override == ["fastsd"]
+    from src.experiment_methods import METHODS
+    fastsd_only = bool(methods_override) and set(methods_override).issubset(METHODS)
     settings = {} if fastsd_only else specedge_settings(config)
     formal = not fastsd_only and config.get("specedge_comparison", False)
     fixed_history = dataset["name"] == "mt_bench" and dataset.get("fixed_history_path")

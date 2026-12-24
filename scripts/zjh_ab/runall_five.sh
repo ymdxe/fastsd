@@ -22,8 +22,8 @@ ORIGINAL_ARGS=("$@")
 cli_options() {
   cat <<'EOF'
 Suite and workload|
-suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, standard_sd_only, final
-method|FINAL_METHOD|final suite: ar, fastsd, fastsd_predicted_pool, fastsd_predicted_pool_lru, fastsd_predicted_pool_random, fastsd_predicted_pool_no_prefetch, fastsd_predicted_pool_no_prefetch_lru, fastsd_predicted_pool_no_prefetch_random, fastsd_validate_predicted_pool, fastsd_validate_predicted_pool_lru, fastsd_validate_predicted_pool_random, fastsd_validate_predicted_pool_no_prefetch, fastsd_validate_predicted_pool_no_prefetch_lru, fastsd_validate_predicted_pool_no_prefetch_random, fastsd_validate, fastsd_validate_lru, fastsd_validate_random, specedge_validate, fastsd_central_queue, fastsd_frozen_batch, fastsd_kv_budget, fastsd_kv_budget_lru, fastsd_kv_budget_random, fastsd_prefetch_driven, standard_sd, standard_sd_kv_budget, standard_sd_kv_budget_lru, standard_sd_kv_budget_random, specedge, no_prefetch, no_robin, lru, lru_prefetch, no_offload, mindie
+suite|RUNALL_SUITE|five, fastsd_abba, arrival, lambda, final
+method|FINAL_METHOD|final suite: fastsd, fastsd_noprefetch, fastsd_lru, fastsd_lru_noprefetch, fastsd_fifo
 mindie-url|MINDIE_URL|MindIE base URL reachable from all active edges (default: use existing SSH tunnels and --port-base)
 specedge-max-context|SPECEDGE_MAX_CONTEXT|SpecEdge context limit in tokens (default: 2048)
 final-spec|FINAL_SPEC|JSON run spec for final CSV collection
@@ -39,7 +39,7 @@ n3-requests|N3_REQUESTS|node3 requests in shard mode
 n4-requests|N4_REQUESTS|node4 requests in shard mode
 arrival|ARRIVAL_RATE|arrival rate in req/s (default 1.6)
 arrival-distribution|ARRIVAL_DISTRIBUTION|poisson or immediate
-arrival-scope|ARRIVAL_SCOPE|per_node (five/ABBA/standard SD) or total (arrival/lambda/final)
+arrival-scope|ARRIVAL_SCOPE|per_node (five/ABBA) or total (arrival/lambda/final)
 arrival-seed|ARRIVAL_SEED|arrival seed (default 1234)
 ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses --arrival and --arrival-scope)
 seed|SEED|model RNG seed (default 1234)
@@ -235,9 +235,21 @@ while (( $# )); do
   shift
 done
 
-RUNALL_SUITE="${RUNALL_SUITE:-five}"
+if [[ -n "${FINAL_METHOD:-}" ]]; then
+  RUNALL_SUITE="${RUNALL_SUITE:-final}"
+else
+  RUNALL_SUITE="${RUNALL_SUITE:-five}"
+fi
 if [[ "$RUNALL_SUITE" == final ]]; then
   FASTSD_FINAL_METRICS=1
+  case "${FINAL_METHOD:-fastsd}" in
+    fastsd|fastsd_validate_predicted_pool|fastsd_validate_predict_pool) FINAL_METHOD=fastsd ;;
+    fastsd_noprefetch|fastsd_validate_predicted_pool_no_prefetch) FINAL_METHOD=fastsd_noprefetch ;;
+    fastsd_lru|fastsd_validate_predicted_pool_lru) FINAL_METHOD=fastsd_lru ;;
+    fastsd_lru_noprefetch|fastsd_validate_predicted_pool_no_prefetch_lru) FINAL_METHOD=fastsd_lru_noprefetch ;;
+    fastsd_fifo|no_robin|fastsd_validate_predicted_pool_fifo) FINAL_METHOD=fastsd_fifo ;;
+    *) cli_error "unknown FINAL_METHOD: $FINAL_METHOD" ;;
+  esac
 fi
 
 MINDIE=0
@@ -450,7 +462,7 @@ if (( ! FULL_MODE )) && [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROU
     cli_error 'require duration-s + warmup-s + effective grace-s <= max-round-s <= 3600'
   export FASTSD_REPORT_DURATION_S="$DURATION_S" FASTSD_REPORT_WARMUP_S="$WARMUP_S" \
     FASTSD_REPORT_GRACE_S="$GRACE_S" FASTSD_REPORT_MAX_ROUND_S="$MAX_ROUND_S"
-  [[ "$RUNALL_SUITE" == final && "${FINAL_METHOD:-fastsd}" =~ ^(ar|standard_sd|specedge|fastsd|fastsd(_validate)?_predicted_pool(_no_prefetch)?(_lru|_random)?|fastsd_validate(_lru|_random)?|specedge_validate|no_prefetch|no_robin|fastsd_central_queue|fastsd_frozen_batch|(fastsd|standard_sd)_kv_budget(_lru|_random)?|fastsd_prefetch_driven)$ ]] ||
+  [[ "$RUNALL_SUITE" == final ]] ||
     cli_error 'fixed-duration rounds use --suite final and a four_methods method'
   [[ -z "$AR_ARRIVAL_RATE" ]] || cli_error 'fixed-duration rounds use the shared --arrival for every method'
 fi
@@ -674,22 +686,26 @@ LC_ALL=C awk -v rate="$ARRIVAL_RATE" -v ar_rate="${AR_ARRIVAL_RATE:-$ARRIVAL_RAT
   'BEGIN {exit !(p <= 1 && (dist != "poisson" || (rate > 0 && ar_rate > 0)))}' ||
   cli_error 'Poisson arrival rates must be positive and top-p must be between 0 and 1'
 
+[[ "$VERIFY_METHOD" == rejection ]] || cli_error 'FastSD requires rejection sampling'
+(( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'FastSD requires space for gamma plus the bridge'
 case "$RUNALL_SUITE" in
   five)
-    REPORT_TITLE=FOUR-CONDITION
+    REPORT_TITLE=FASTSD-FIVE
+    (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'LRU variants require a positive KV budget'
     ROUNDS=(
-      'ar ar disabled'
-      'standard_sd sd-cpu disabled'
       'fastsd fastsd h1'
-      'fastsd_no_prefetch fastsd-noprefetch disabled'
+      'fastsd_noprefetch fastsd_noprefetch disabled'
+      'fastsd_lru fastsd_lru h1'
+      'fastsd_lru_noprefetch fastsd_lru_noprefetch disabled'
+      'fastsd_fifo fastsd_fifo h1'
     )
     ;;
   fastsd_abba)
     REPORT_TITLE=FASTSD-ABBA
     ROUNDS=(
       'fastsd_h1_A1 fastsd h1'
-      'fastsd_no_prefetch_B1 fastsd-noprefetch disabled'
-      'fastsd_no_prefetch_B2 fastsd-noprefetch disabled'
+      'fastsd_no_prefetch_B1 fastsd_noprefetch disabled'
+      'fastsd_no_prefetch_B2 fastsd_noprefetch disabled'
       'fastsd_h1_A2 fastsd h1'
     )
     ;;
@@ -700,71 +716,21 @@ case "$RUNALL_SUITE" in
   final)
     REPORT_TITLE=FINAL
     [[ "${FINAL_METRICS:-0}" == 1 ]] || { log 'final suite requires FASTSD_FINAL_METRICS=1'; exit 2; }
-    case "${FINAL_METHOD:-fastsd}" in
-      ar) ROUNDS=('ar ar disabled') ;;
-      fastsd) ROUNDS=('fastsd fastsd h1') ;;
-      fastsd_central_queue) ROUNDS=('fastsd_central_queue fastsd h1') ;;
-      fastsd_predicted_pool_no_prefetch*)
-        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} disabled") ;;
-      fastsd_predicted_pool|fastsd_predicted_pool_lru|fastsd_predicted_pool_random)
-        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_predicted_pool requires H1 prefetch'
-        if [[ "$FINAL_METHOD" == *_lru || "$FINAL_METHOD" == *_random ]]; then
-          (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
-        fi
-        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} h1") ;;
-      fastsd_frozen_batch) ROUNDS=('fastsd_frozen_batch fastsd-frozen-batch h1') ;;
-      fastsd_kv_budget|fastsd_kv_budget_lru|fastsd_kv_budget_random)
-        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
-        (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
-        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} h1") ;;
-      fastsd_prefetch_driven)
-        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_prefetch_driven requires H1 prefetch'
-        (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'fastsd_prefetch_driven requires a positive KV budget'
-        ROUNDS=('fastsd_prefetch_driven fastsd-prefetch-driven h1') ;;
-      no_prefetch) ROUNDS=('no_prefetch fastsd-noprefetch disabled') ;;
-      no_robin)
-        [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'no_robin requires H1 prefetch'
-        ROUNDS=('no_robin fastsd-norobin h1') ;;
-      fastsd_validate*|specedge_validate)
-        [[ "$VERIFY_METHOD" == rejection ]] || cli_error "$FINAL_METHOD requires rejection sampling"
-        (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'Validate token budget must fit maximum gamma plus the bridge'
-        if [[ "$FINAL_METHOD" == fastsd_validate_predicted_pool_no_prefetch* ]]; then
-          ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
-        elif [[ "$FINAL_METHOD" == fastsd_validate* ]]; then
-          [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error 'fastsd_validate requires H1 prefetch'
-          if [[ "$FINAL_METHOD" == *_lru || "$FINAL_METHOD" == *_random ]]; then
-            (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
-          fi
-          ROUNDS=("$FINAL_METHOD $FINAL_METHOD h1")
-        else
-          ROUNDS=('specedge_validate specedge_validate disabled')
-        fi ;;
-      standard_sd) ROUNDS=('standard_sd sd-cpu disabled') ;;
-      standard_sd_kv_budget|standard_sd_kv_budget_lru|standard_sd_kv_budget_random)
-        (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
-        ROUNDS=("$FINAL_METHOD ${FINAL_METHOD//_/-} disabled") ;;
-      specedge)
-        [[ "${SPECEDGE_MAX_CONTEXT:-2048}" =~ ^[1-9][0-9]{0,8}$ ]] || cli_error 'SPECEDGE_MAX_CONTEXT must be a positive integer'
-        (( TARGET_GAMMA + MAX_TOKENS + 2 <= ${SPECEDGE_MAX_CONTEXT:-2048} )) || cli_error 'SpecEdge context must fit gamma, output budget, and a prompt'
-        (( RUN_KV_BUDGET_MB > 0 )) || cli_error 'SpecEdge requires a positive KV budget'
-        (( RUN_BUDGET > TARGET_GAMMA )) || cli_error 'SpecEdge token budget must fit maximum gamma plus a bridge token'
-        ROUNDS=('specedge specedge disabled') ;;
-      lru) ROUNDS=('lru fastsd-noprefetch-lru disabled') ;;
-      lru_prefetch) ROUNDS=('lru_prefetch fastsd-lru h1') ;;
-      no_offload) ROUNDS=('no_offload fastsd h1'); RUN_KV_BUDGET_MB=0 ;;
-      mindie) ROUNDS=('mindie mindie external') ;;
-      *) log "unknown FINAL_METHOD: $FINAL_METHOD"; exit 2 ;;
-    esac
-    ;;
-  standard_sd_only)
-    REPORT_TITLE=STANDARD-SD
-    ROUNDS=('standard_sd sd-cpu disabled')
+    if [[ "$FINAL_METHOD" == *_lru* ]]; then
+      (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+    fi
+    if [[ "$FINAL_METHOD" == *_noprefetch ]]; then
+      ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
+    else
+      [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
+      ROUNDS=("$FINAL_METHOD $FINAL_METHOD h1")
+    fi
     ;;
   *) log "unknown RUNALL_SUITE: $RUNALL_SUITE"; exit 2 ;;
 esac
 for slot in "${!ROUNDS[@]}"; do
   if [[ "${ROUNDS[$slot]}" == *' h1' ]]; then
-    ROUNDS[$slot]="${ROUNDS[$slot]% h1} $KV_PREFETCH_IMPLEMENTATION"
+    [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "FastSD prefetch requires H1"
   fi
 done
 N1_ARRIVAL_RATE="$ARRIVAL_RATE" N2_ARRIVAL_RATE="$ARRIVAL_RATE" N3_ARRIVAL_RATE="$ARRIVAL_RATE" N4_ARRIVAL_RATE="$ARRIVAL_RATE"
@@ -832,40 +798,17 @@ print_run_plan() {
     if [[ -n "$GAMMA_RUNTIME_JSON" ]]; then
       printf 'gamma_assignment=%s\n' "$GAMMA_RUNTIME_JSON"
     fi
-    case "${FINAL_METHOD:-}" in
-      ar) printf 'target_runtime=cloud_service target_mode=ar ar_scheduler=decode_first_continuous_batching ar_prefill_chunk_tokens=%s\n' "$AR_PREFILL_CHUNK_TOKENS" ;;
-      ar) printf 'target_runtime=vllm target_mode=ar vllm_python=%q\n' "${VLLM_PYTHON:-$GPU_PY}" ;;
-      no_prefetch) printf 'batch_planner=robin kv_restore_mode=demand_only\n' ;;
-      no_robin) printf 'batch_planner=standard_sd_fifo kv_restore_mode=h1\n' ;;
-      fastsd|fastsd_validate*|specedge_validate)
-        printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=%s\n' "${FINAL_METHOD%%_validate*}"
-        printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;
-      specedge)
-        printf 'target_runtime=cloud_service batch_planner=standard_sd_fifo kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain specedge_max_context=%s\n' "${SPECEDGE_MAX_CONTEXT:-2048}"
-        printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE" ;;
-      *)
-        printf 'target_attention_backend=%s\n' "$TARGET_ATTENTION_BACKEND"
-        printf 'target_compile=%s\n' "$TARGET_COMPILE" ;;
-    esac
-    case "${FINAL_METHOD:-}" in
-      fastsd|fastsd_predicted_pool*|fastsd_kv_budget*|standard_sd_kv_budget*|fastsd_validate*)
-        if [[ "$FINAL_METHOD" == *_predicted_pool* || "$FINAL_METHOD" == fastsd ]]; then
-          printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
-        fi
-        case "$FINAL_METHOD" in
-          *_lru) victim=lru ;;
-          *_random) victim=random ;;
-          *) victim=cost_minus_idle_descending ;;
-        esac
-        printf 'kv_reclaim_policy=budget kv_victim_policy=%s\n' "$victim"
-        if [[ "$FINAL_METHOD" == *_predicted_pool_no_prefetch* ]]; then
-          printf 'batch_planner=robin kv_restore_mode=demand_only\n'
-        elif [[ "$FINAL_METHOD" == fastsd || "$FINAL_METHOD" == fastsd_* ]]; then
-          printf 'batch_planner=robin kv_restore_mode=h1\n'
-        else
-          printf 'batch_planner=standard_sd_fifo kv_restore_mode=demand_only\n'
-        fi ;;
-    esac
+    printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE"
+    if [[ "$RUNALL_SUITE" == final ]]; then
+      printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=fastsd\n'
+      printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
+      local victim=cost_minus_idle_descending planner=robin restore=h1
+      [[ "${FINAL_METHOD:-}" != *_lru* ]] || victim=lru
+      [[ "${FINAL_METHOD:-}" != *_fifo ]] || planner=fifo
+      [[ "${FINAL_METHOD:-}" != *_noprefetch ]] || restore=demand_only
+      printf 'kv_reclaim_policy=budget kv_victim_policy=%s\n' "$victim"
+      printf 'batch_planner=%s kv_restore_mode=%s\n' "$planner" "$restore"
+    fi
   fi
   if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
     printf 'target_launcher=torchrun --nproc_per_node=%s --master_addr=127.0.0.1 --master_port=%s' \
@@ -890,7 +833,7 @@ print_run_plan() {
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
     local planned_prefetch="$KV_PREFETCH_IMPLEMENTATION"
-    if [[ "${FINAL_METHOD:-}" == *_predicted_pool_no_prefetch* ]]; then planned_prefetch=disabled; fi
+    if [[ "${FINAL_METHOD:-}" == *_noprefetch ]]; then planned_prefetch=disabled; fi
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
       "$planned_prefetch" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
@@ -928,14 +871,7 @@ print_run_plan() {
     printf 'npu_device=%s target_model=%s\n' "$NPU_TARGET_DEVICE" "$N4_TARGET_MODEL"
   fi
   printf 'cpu_reserve_cores=%s cpu_load_warn_only=%s\n' "$CPU_RESERVE_CORES" "$CPU_LOAD_WARN_ONLY"
-  if [[ "$RUNALL_SUITE" == five ]]; then
-    printf 'AR: %s edge instances (%s), no draft model, continuous target batching (batch_size=%s token_budget=%s)\n' \
-      "$TOTAL_DRAFTS" "$INSTANCE_SPLIT" "$BATCH_SIZE" "$RUN_BUDGET"
-    printf 'arrival_distribution=%s sd_fastsd_rate=%s ar_rate=%s AR request timeout=%ss\n' \
-      "$ARRIVAL_DISTRIBUTION" "$ARRIVAL_RATE" "${AR_ARRIVAL_RATE:-$ARRIVAL_RATE}" "$AR_REQUEST_TIMEOUT_S"
-  else
-    printf 'arrival_distribution=%s fastsd_rate=%s\n' "$ARRIVAL_DISTRIBUTION" "$ARRIVAL_RATE"
-  fi
+  printf 'arrival_distribution=%s fastsd_rate=%s\n' "$ARRIVAL_DISTRIBUTION" "$ARRIVAL_RATE"
   if (( MINDIE )); then
     printf 'run_tag=%s port_base=%s tunnel_base=%s max_tokens=%s seed=%s\n' \
       "$RUN_TAG" "$PORT_BASE" "$TUNNEL_BASE" "$MAX_TOKENS" "$SEED"
@@ -1472,7 +1408,7 @@ start_target() {
   TARGET_LOG="$GPU_EXP_ROOT/logs/${run}.target.log"
   launch_job "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE" "$TARGET_LOG" env \
     NODE2_PY="$GPU_PY" TARGET_GPU="$TARGET_GPU" TARGET_TP_SIZE="$TARGET_TP_SIZE" TARGET_TP_GPUS="$TARGET_TP_GPUS" \
-    TP_MASTER_PORT="$TP_MASTER_PORT" \
+    FASTSD_NPU_TP_TRANSFER="${FASTSD_NPU_TP_TRANSFER:-event}" TP_MASTER_PORT="$TP_MASTER_PORT" \
     TARGET_MODEL_NODE2="$target_model" TARGET_BACKEND="$TARGET_BACKEND" FASTSD_TARGET_DEVICE="$target_device" "${visibility[@]}" \
     TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" TARGET_COMPILE="$TARGET_COMPILE" \
     AR_PREFILL_CHUNK_TOKENS="$AR_PREFILL_CHUNK_TOKENS" \

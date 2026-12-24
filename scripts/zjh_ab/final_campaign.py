@@ -23,30 +23,10 @@ from scripts.zjh_ab.final_workload import placement_counts, placement_inputs, re
 from src.final_metrics import SNAPSHOT_LOOKBACK_DEFAULT_S, TTFT_BASIS, WINDOW_DEFAULTS, validate_window
 from src.experiment_devices import parse_node4_draft_layout
 from src.experiment_gamma import resolve_gamma
+from src.experiment_methods import METHODS, canonical_method
 
 STAGES = ("smoke", "main", "calibrate", "scalability", "goodput", "scheduling", "kv", "ablation", "four_methods")
 DRAFT_COUNTS = (8, 16, 32, 64, 96, 128, 256)
-METHODS = ("ar", "fastsd", "standard_sd", "specedge", "no_prefetch", "no_robin", "no_offload", "lru", "lru_prefetch")
-FOUR_METHODS = ("ar", "standard_sd", "specedge", "fastsd")
-KV_VICTIM_METHODS = {
-    f"{method}_kv_budget{suffix}": policy
-    for method in ("fastsd", "standard_sd")
-    for suffix, policy in (("", "cost_minus_idle_descending"), ("_lru", "lru"), ("_random", "random"))
-}
-VALIDATE_VICTIM_METHODS = {
-    "fastsd_validate": "cost_minus_idle_descending",
-    "fastsd_validate_lru": "lru",
-    "fastsd_validate_random": "random",
-}
-POOL_METHODS = tuple(
-    base + suffix
-    for base in ("fastsd_predicted_pool", "fastsd_validate_predicted_pool")
-    for suffix in ("", "_lru", "_random", "_no_prefetch", "_no_prefetch_lru", "_no_prefetch_random")
-)
-ABLATION_METHODS = ("fastsd", "no_prefetch", "no_robin", "standard_sd", "no_offload", *POOL_METHODS)
-FOUR_METHODS_OPTIONS = (*FOUR_METHODS, *POOL_METHODS, *VALIDATE_VICTIM_METHODS, "specedge_validate",
-                        "no_prefetch", "no_robin", "fastsd_frozen_batch", *KV_VICTIM_METHODS,
-                        "fastsd_prefetch_driven", "fastsd_central_queue")
 NODES = (1, 2, 3, 4)
 
 
@@ -61,6 +41,9 @@ def request_split(drafts, count):
 
 
 def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filter=None):
+    methods = tuple(dict.fromkeys(map(canonical_method, method_filter or METHODS)))
+    if set(methods) - set(METHODS):
+        raise ValueError(f"Unsupported method, choose from {METHODS}")
     requested_workloads = workload_ids
     rows = []
     skipped = []
@@ -98,7 +81,6 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
         placement = model.get("dataset_placement", config.get("dataset_placement"))
         default_drafts = config["mechanism_drafts"]
         rate = config["base_rate_rps"]
-        mindie = model.get("mindie")
         assignment = "shard" if stage == "smoke" else config.get("dataset_assignment", "replicate")
         if assignment not in {"replicate", "shard"}:
             raise ValueError("dataset_assignment must be replicate or shard")
@@ -113,26 +95,14 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
         elif stage in {"scalability", "scheduling"}:
             cells = [(drafts, offered, "fastsd", "low", None, None)
                      for drafts in DRAFT_COUNTS for offered in config["offered_rates_rps"]]
-        elif stage == "mindie":
-            cells = [(default_drafts, rate, "mindie", "low", None, None)]
         elif stage == "four_methods":
             assignment = "replicate"
-            methods = tuple(method_filter) if method_filter else FOUR_METHODS
             cells = [(default_drafts, rate, method, "low", None, None) for method in methods]
         elif stage == "goodput":
             cells = [(drafts, offered, method, "low", None, None) for offered in config["offered_rates_rps"]
                      for drafts, method in ([(drafts, "fastsd") for drafts in DRAFT_COUNTS]
-                                            + [(default_drafts, method) for method in METHODS if method != "fastsd"])]
-            if mindie:
-                cells.extend((default_drafts, offered, "mindie", "low", None, None)
-                             for offered in config["offered_rates_rps"])
+                                            + [(default_drafts, method) for method in methods if method != "fastsd"])]
         elif stage in {"kv", "ablation"}:
-            methods = (*KV_VICTIM_METHODS, "no_offload") if stage == "kv" else ABLATION_METHODS
-            if stage == "ablation" and method_filter:
-                unsupported = set(method_filter) - set(ABLATION_METHODS)
-                if unsupported:
-                    raise ValueError(f"unknown ablation methods: {sorted(unsupported)}")
-                methods = tuple(method_filter)
             cells = [(default_drafts, rate, method, pressure, None, None)
                      for pressure in ("low", "high") for method in methods]
         else:
@@ -142,21 +112,13 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
         for drafts, offered, method, pressure, cpu_profile, cpu in cells:
             label = dict(stage=stage, workload=workload, method=method, drafts=drafts, offered_rate_rps=offered,
                          pressure=pressure, cpu_profile=cpu_profile)
-            if (stage == "ablation" and method.startswith("fastsd_validate_")
-                    and sampling["verify_method"] != "rejection"):
-                skipped.append({**label, "reason": "Validate requires rejection sampling"})
-                continue
-            if method == "mindie" and not mindie:
-                skipped.append({**label, "reason": "no MindIE deployment configured for this workload"})
-                continue
             if cpu:
                 split = [0] * 4
                 split[cpu["node"] - 1] = drafts
             else:
                 split = config["draft_splits"].get(str(drafts))
-            if split is None or (method == "no_offload" and not config["no_offload"].get(pressure)):
-                reason = "topology not configured" if split is None else "no-offload feasibility not established"
-                skipped.append({**label, "reason": reason})
+            if split is None:
+                skipped.append({**label, "reason": "topology not configured"})
                 continue
             if len(split) != 4 or min(split) < 0 or sum(split) != drafts:
                 raise ValueError(f"invalid draft split {split} for {drafts} workers")
@@ -164,7 +126,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 raise ValueError("offered rates must be finite and positive")
             placement_settings = {}
             if placement is not None:
-                if assignment != "replicate" or method == "fastsd_central_queue":
+                if assignment != "replicate":
                     raise ValueError("dataset placement requires static replicas with fixed worker ownership")
                 by_node, sources, datasets = placement_inputs(model["dataset"], source, split, placement)
                 requests = placement_counts(by_node, datasets)
@@ -187,116 +149,36 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 token_budget = 4096
             if type(token_budget) is not int or not 16 <= token_budget <= 2**63 - 1:
                 raise ValueError("token_budget must be an integer between 16 and 2**63 - 1")
-            if config.get("gamma_policy") is not None and method not in {"ar", "mindie"} and token_budget <= target_gamma:
+            if config.get("gamma_policy") is not None and token_budget <= target_gamma:
                 raise ValueError("token_budget must fit the maximum active gamma plus one bridge token")
             settings = {**label, **sampling, **window, **placement_settings, "ttft_basis": TTFT_BASIS,
                         "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
                         "dataset_source": str(source), "dataset_sha256": dataset_sha256,
-                        "dataset_assignment": "central" if method == "fastsd_central_queue" else assignment,
+                        "dataset_assignment": assignment,
                         "dataset_size": dataset_size,
                         "cpu_model_expected": cpu["cpu_model"] if cpu else None,
                         "gamma": gamma, "batch_size": batch_size, "token_budget": token_budget,
                         "edge_threads": config["edge_threads"], "max_tokens": 16 if stage == "smoke" else config["max_tokens"],
                         "warmup_requests_per_worker": 0 if window else config["warmup_requests"],
                         "requests": sum(requests), "draft_split": split,
-                        "request_split": None if method == "fastsd_central_queue" else requests,
-                        "kv_budget_mib": 0 if method == "no_offload" else config["kv_budget_mib"][pressure]}
+                        "request_split": requests,
+                        "kv_budget_mib": config["kv_budget_mib"][pressure]}
             if full:
                 settings["measurement_mode"] = "full"
-            if method == "mindie":
-                settings.update(mindie=mindie, kv_budget_mib=None)
-            if method == "no_prefetch":
-                settings.update(batch_planner="robin", kv_restore_mode="demand_only")
-            elif method == "no_robin":
-                settings.update(batch_planner="standard_sd_fifo", kv_restore_mode="h1",
-                                kv_reclaim_policy="budget",
-                                kv_victim_policy="cost_minus_idle_descending")
-            if method.startswith("fastsd_validate") or method == "specedge_validate":
-                if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
-                    raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
-                fastsd = method != "specedge_validate"
-                victim = ("lru" if method.endswith("_lru") else
-                          "random" if method.endswith("_random") else
-                          "cost_minus_idle_descending")
-                if method.endswith(("_lru", "_random")) and settings["kv_budget_mib"] <= 0:
-                    raise ValueError(f"{method} requires a positive KV budget")
-                settings.update(target_runtime="cloud_service", target_verify_method="rejection",
-                                prefill_protocol="validate_chain", draft_structure="single_chain",
-                                batch_planner="robin" if fastsd else "dynamic_fifo",
-                                kv_restore_mode="h1" if fastsd else "demand_only")
-                if settings["kv_budget_mib"] > 0:
-                    settings.update(kv_reclaim_policy="budget",
-                                    kv_victim_policy=victim if fastsd else "lru")
-            if method in POOL_METHODS:
-                pool_victim = ("lru" if method.endswith("_lru") else
-                               "random" if method.endswith("_random") else
-                               "cost_minus_idle_descending")
-                settings.update(predicted_pool=True, pool_capacity=batch_size, continuous_batching=True,
-                                prefetch_session_lookahead=False, freeze_prefetch_batch=False,
-                                batch_planner="robin",
-                                kv_restore_mode="demand_only" if "_no_prefetch" in method else "h1")
-                if settings["kv_budget_mib"] > 0:
-                    settings.update(kv_reclaim_policy="budget", kv_victim_policy=pool_victim)
-                elif method.endswith(("_lru", "_random")):
-                    raise ValueError(f"{method} requires a positive KV budget")
-            if method in {"standard_sd", "specedge"} and settings["kv_budget_mib"] > 0:
-                settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
-            if method == "ar":
-                ar_chunk = config.get("ar_prefill_chunk_tokens", 128)
-                if type(ar_chunk) is not int or not 1 <= ar_chunk <= 999_999_999:
-                    raise ValueError("ar_prefill_chunk_tokens must be a positive integer of at most 9 digits")
-                settings.update(target_verify_method="target_only", target_runtime="cloud_service",
-                                ar_scheduler="decode_first_continuous_batching", ar_sampling="greedy", ar_prefill_chunk_tokens=ar_chunk)
-                if settings["kv_budget_mib"] > 0:
-                    settings.update(kv_reclaim_policy="budget", kv_victim_policy="lru")
-            if method == "specedge":
-                max_context = config.get("specedge_max_context", 2048)
-                if type(max_context) is not int or not 1 <= max_context <= 999_999_999:
-                    raise ValueError("specedge_max_context must be a positive integer of at most 9 digits")
-                if settings["kv_budget_mib"] <= 0:
-                    raise ValueError("SpecEdge requires a positive KV budget")
-                if max_context < settings["max_tokens"] + target_gamma + 2:
-                    raise ValueError("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
-                if token_budget <= target_gamma:
-                    raise ValueError("SpecEdge token budget must fit maximum gamma plus a bridge token")
-                settings.update(target_verify_method=settings["verify_method"], draft_structure="single_chain",
-                                specedge_implementation="standard_sd_single_chain", specedge_max_context=max_context,
-                                target_runtime="cloud_service", batch_planner="standard_sd_fifo",
-                                kv_restore_mode="demand_only", gamma_policy_role="worker_upper_bound")
-            if model["dataset"] == "mt_bench" or "mt_bench" in placement_settings.get("dataset_sources", {}):
-                settings["mt_bench_turn_policy"] = "first_turn_only"
-            if method == "fastsd":
-                # FastSD is the newest predicted-pool implementation with the
-                # fused Validate protocol (same behaviour as the explicit
-                # fastsd_validate_predicted_pool experiment method).
-                if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
-                    raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
-                settings.update(target_runtime="cloud_service", target_verify_method="rejection",
-                                prefill_protocol="validate_chain", draft_structure="single_chain",
-                                batch_planner="robin", kv_restore_mode="h1",
-                                predicted_pool=True, pool_capacity=batch_size,
-                                continuous_batching=True, prefetch_session_lookahead=False,
-                                freeze_prefetch_batch=False)
-                if settings["kv_budget_mib"] > 0:
-                    settings.update(kv_reclaim_policy="budget",
-                                    kv_victim_policy="cost_minus_idle_descending")
-            if method == "fastsd_central_queue":
-                settings.update(freeze_prefetch_batch=False, prefetch_session_lookahead=True,
-                                batch_planner="robin")
-                if settings["kv_budget_mib"] > 0:
-                    settings.update(kv_reclaim_policy="budget", kv_victim_policy="cost_minus_idle_descending")
-            if method == "fastsd_frozen_batch":
-                settings.update(freeze_prefetch_batch=True, kv_reclaim_policy="budget",
-                                kv_victim_policy="cost_minus_idle_descending")
-            elif method in KV_VICTIM_METHODS:
-                if settings["kv_budget_mib"] <= 0:
-                    raise ValueError(f"{method} requires a positive KV budget")
-                fastsd = method.startswith("fastsd_")
-                settings.update(freeze_prefetch_batch=False, kv_reclaim_policy="budget",
-                                kv_victim_policy=KV_VICTIM_METHODS[method],
-                                prefetch_session_lookahead=False,
-                                batch_planner="robin" if fastsd else "standard_sd_fifo",
-                                kv_restore_mode="h1" if fastsd else "demand_only")
+            if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
+                raise ValueError("Validate requires rejection sampling and room for gamma + one bridge")
+            lru = method in ("fastsd_lru", "fastsd_lru_noprefetch")
+            if lru and settings["kv_budget_mib"] <= 0:
+                raise ValueError(f"{method} requires a positive KV budget")
+            settings.update(target_runtime="cloud_service", target_verify_method="rejection",
+                            prefill_protocol="validate_chain", draft_structure="single_chain",
+                            batch_planner="fifo" if method == "fastsd_fifo" else "robin",
+                            kv_restore_mode="demand_only" if method.endswith("_noprefetch") else "h1",
+                            predicted_pool=True, pool_capacity=batch_size, continuous_batching=True,
+                            prefetch_session_lookahead=False, freeze_prefetch_batch=False)
+            if settings["kv_budget_mib"] > 0:
+                settings.update(kv_reclaim_policy="budget",
+                                kv_victim_policy="lru" if lru else "cost_minus_idle_descending")
             if config.get("runall_controller") == "npu":
                 settings["runall_controller"] = "npu"
             if config.get("n4_draft_layout"):
@@ -374,13 +256,9 @@ def launcher_environment(config, row, report, spec_path, tag):
         env.update({f"N{node}_DRAFTS": str(drafts), f"N{node}_REQUESTS": str(requests),
                     f"N{node}_GAMMA": str(row[f"n{node}_gamma"]),
                     f"N{node}_DRAFT_MODEL": model.get(f"node{node}_draft_path", draft)})
-    if row["method"] == "ar":
-        env["AR_PREFILL_CHUNK_TOKENS"] = str(row["ar_prefill_chunk_tokens"])
-    if row["method"] == "specedge":
-        env["SPECEDGE_MAX_CONTEXT"] = str(row["specedge_max_context"])
     # A campaign can use different target hosts or devices for each model.
     model_env = model.get("launcher_env", {})
-    if row.get("runall_controller") == "npu" and row["method"] != "mindie":
+    if row.get("runall_controller") == "npu":
         if model_env.get("TARGET_BACKEND") == "cuda":
             model_env = {}
         model_env = {**model_env, **model.get("npu_launcher_env", {})}
@@ -391,17 +269,6 @@ def launcher_environment(config, row, report, spec_path, tag):
         for key in ("TARGET_TP_SIZE", "TARGET_ATTENTION_BACKEND", "GPU_PY"):
             if env.get(key):
                 model_env.pop(key, None)
-    if row["method"] == "mindie":
-        mindie = row["mindie"]
-        # Host placement may differ from the managed target for this workload.
-        inherited = {key: value for key, value in model_env.items()
-                     if key.startswith(("N2_", "N3_", "N4_")) and key != "N4_TARGET_URL"}
-        model_env = {**inherited, **mindie.get("launcher_env", {}), "TARGET_BACKEND": "npu"}
-        for key in ("GPU_HOST", "GPU_REPO", "GPU_PY", "GPU_EXP_ROOT", "TARGET_ON_N2",
-                    "TARGET_ATTENTION_BACKEND", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE", "N4_TARGET_URL"):
-            env.pop(key, None)
-        env["MINDIE_URL"] = mindie.get("url", "")
-        env["PORT_BASE"] = str(mindie.get("port", 40003))
     for key, value in model_env.items():
         if key not in {"TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE", "TARGET_MIN_FREE_MB",
                        "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "TARGET_COMPILE", "GPU_HOST", "GPU_REPO",
@@ -554,7 +421,7 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=[*STAGES, "mindie", "all", "report"])
+    parser.add_argument("stage", choices=[*STAGES, "all", "report"])
     parser.add_argument("--config", type=Path, default=ROOT / "configs/evaluation/fastsd_final.example.json")
     parser.add_argument("--output", type=Path, default=ROOT / "runtime/final-campaign")
     parser.add_argument("--workload", choices=["M1", "M2", "M3", "M4"], action="append")
@@ -570,7 +437,7 @@ def main():
     parser.add_argument("--gamma", type=int, help="fallback draft depth, supports 4, 6, 8, 12, 16 (default 8; main uses CPU profiles)")
     parser.add_argument("--gamma-policy", type=json.loads, help="JSON policy overriding node-local worker depths")
     parser.add_argument("--dataset-placement", type=Path, help="JSON file assigning datasets by node and local worker")
-    parser.add_argument("--method", action="append", choices=FOUR_METHODS_OPTIONS,
+    parser.add_argument("--method", action="append", type=canonical_method, choices=METHODS,
                         help="select methods for four_methods or ablation (repeatable)")
     parser.add_argument("--measurement-mode", choices=("snapshot", "full"),
                         help="four_methods: timed snapshot (default) or drain the complete assignment")

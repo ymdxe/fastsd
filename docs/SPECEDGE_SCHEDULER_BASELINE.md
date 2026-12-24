@@ -1,4 +1,6 @@
-# SpecEdge-Sched 云端调度基线
+# SpecEdge-Sched 云端调度基线（历史记录）
+
+以下命令对应历史版本。当前双端启动脚本使用 [FastSD 五种方法](fastsd_final_experiments.md#fastsd-五种方法)。
 
 `--server_sched_mode specedge` 在 FastSD 的共享执行后端复现 SpecEdge 服务端的 dynamic FIFO 组批。实验标识为 `specedge_sched`，图例为 **SpecEdge-Sched**。本次实现基于 FastSD `f1ecb87cff7f26a8d5aeade616656c0fb2a9348c`。组批条件与阶段顺序来自官方 `InferenceController.loop`、`_check_batch_condition` 和 `_inference`。[SpecEdge 固定版本源码](https://github.com/kaist-ina/specedge/blob/1edcaf02ffc41a7b57726450c5357ed216a3b9bc/src/strategy/server_verify/specexec/grpc.py)
 

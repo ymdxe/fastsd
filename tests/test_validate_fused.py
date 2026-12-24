@@ -33,10 +33,12 @@ def llama():
         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
 
 
-def arguments(mode, temp, gamma, *, predicted_pool=False, prefetch=True):
+def arguments(mode, temp, gamma, *, predicted_pool=False, prefetch=True, fifo=False):
     flags = ['--validate_chain', '--enable_pipeline', '--enable_proactive_draft'] if mode != 'standard_sd' else [
         '--profile', 'vanilla', '--scheduler_policy', 'fcfs']
     flags += ['--kv_prefetch' if mode == 'fastsd' and prefetch else '--no-kv_prefetch']
+    if fifo:
+        flags += ['--scheduler_policy', 'fifo']
     if mode == 'fastsd':
         flags += ['--predicted_pool' if predicted_pool else '--prefetch_session_lookahead']
     with patch.object(sys, 'argv', ['test', '--server_sched_mode', mode, '--exp_name', temp,
@@ -52,10 +54,10 @@ def arguments(mode, temp, gamma, *, predicted_pool=False, prefetch=True):
 
 
 class ValidateIntegration(unittest.TestCase):
-    def run_pair(self, mode, gamma, length, *, predicted_pool=False, prefetch=True):
+    def run_pair(self, mode, gamma, length, *, predicted_pool=False, prefetch=True, fifo=False):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {'FASTSD_FINAL_METRICS': '0', 'FASTSD_WORKER_GAMMAS': ''}))
-            args = arguments(mode, temp, gamma, predicted_pool=predicted_pool, prefetch=prefetch)
+            args = arguments(mode, temp, gamma, predicted_pool=predicted_pool, prefetch=prefetch, fifo=fifo)
             torch.manual_seed(31)
             draft, target = llama(), llama()
             # A stochastic, high-overlap pair: two possible proposals, both
@@ -131,15 +133,27 @@ class ValidateIntegration(unittest.TestCase):
             base, _, reference = self.run_pair("fastsd", 4, length)
             row, stats, proposals = self.run_pair("fastsd", 4, length, predicted_pool=True)
             self.assertEqual((row["output_token_ids"], proposals), (base["output_token_ids"], reference))
+            fifo, metrics, fifo_proposals = self.run_pair("fastsd", 4, length, predicted_pool=True, fifo=True)
+            self.assertEqual((fifo["output_token_ids"], fifo_proposals), (base["output_token_ids"], reference))
+            self.assertEqual((metrics["method"], metrics["batch_planner"], metrics["scheduler"]),
+                             ("fastsd_fifo", "fifo", "fifo"))
+            self.assertTrue(metrics["continuous_batching"])
+            self.assertEqual((row["method"], fifo["method"]), ("fastsd", "fastsd_fifo"))
             self.assertEqual(stats["pool_prefill_admissions"], 1)
             self.assertEqual(stats["pool_verify_admissions"], len(reference) - 1)
             self.assertEqual(stats["validate_batch_waits"], 0)
             self.assertEqual(stats["validate_chunked_prompts"], int(length == 139))
             control, disabled, rounds = self.run_pair("fastsd", 4, length, predicted_pool=True, prefetch=False)
             self.assertEqual((control["output_token_ids"], rounds), (base["output_token_ids"], reference))
-            self.assertEqual(disabled["method"], "fastsd_validate_predicted_pool_no_prefetch")
+            self.assertEqual(disabled["method"], "fastsd_noprefetch")
             self.assertEqual(disabled["kv_prefetch_implementation"], "disabled")
             self.assertEqual(disabled["pool_verify_admissions"], stats["pool_verify_admissions"])
+
+    def test_lru_labels_match_on_both_endpoints(self):
+        with patch.dict(os.environ, {"KV_RESIDENCY_VICTIM_POLICY": "lru"}):
+            for enabled, name in ((True, "fastsd_lru"), (False, "fastsd_lru_noprefetch")):
+                row, stats, _ = self.run_pair("fastsd", 4, 17, predicted_pool=True, prefetch=enabled)
+                self.assertEqual((row["method"], stats["method"]), (name, name))
 
     def test_fastsd_validate_victim_policies_preserve_seeded_output(self):
         expected = None

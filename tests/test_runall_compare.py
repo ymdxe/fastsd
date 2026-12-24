@@ -11,7 +11,7 @@ from scripts.zjh_ab.latency_percentiles import write_report
 
 
 class RunallCompareTests(unittest.TestCase):
-    def test_commands_share_workload_and_use_real_ar_stream_path(self):
+    def test_five_variants_share_workload_and_use_fused_validation(self):
         root = runall_compare.ROOT
         config_file = root / "baselines/specedge/integration/qwen3.comparison.example.json"
         config = json.loads(config_file.read_text())
@@ -22,19 +22,16 @@ class RunallCompareTests(unittest.TestCase):
 
         for method in runall_compare.METHODS:
             target, edge, _, _ = runall_compare.build_commands(config, layout, manifest, method, 600)
-            if method == "specedge":
-                self.assertIn("baselines/specedge/integration/client_host.py", edge)
-                self.assertIn(str(layout["node2_specedge_config_linux"]), target)
-                continue
             self.assertEqual(edge[edge.index("--dataset") + 1], "mgsm")
             self.assertEqual(edge[edge.index("--num_drafts") + 1], "128")
             self.assertIn(str(layout["canonical"]), edge)
             self.assertIn("test-workload", edge)
-            self.assertEqual("--kv_prefetch" in target, method == "fastsd")
-            if method == "ar":
-                self.assertNotIn("--draft_model", edge)
-                self.assertIn("FASTSD_TARGET_MODE=ar", target)
-                self.assertEqual(edge[edge.index("--case") + 1], "ar")
+            for command in (target, edge):
+                self.assertEqual("--kv_prefetch" in command, not method.endswith("_noprefetch"))
+                self.assertIn("--validate_chain", command)
+                self.assertIn("--predicted_pool", command)
+                self.assertEqual(command[command.index("--scheduler_policy") + 1],
+                                 "fifo" if method == "fastsd_fifo" else "legacy")
 
     def test_wait_lambda_reaches_only_the_fastsd_target(self):
         config_file = runall_compare.ROOT / "baselines/specedge/integration/qwen3.comparison.example.json"

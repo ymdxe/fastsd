@@ -57,7 +57,9 @@ def write_report(root):
         "TTFT fallback samples are included and counted. Missing measurements are shown as n/a.",
     ]
     columns = ("metric", "n", "unavailable", "min", "mean", *(f"p{point}" for point in PERCENTILES), "max")
-    methods = ("fastsd",) if manifest.get("methods") == ["fastsd"] else ("ar", "standard_sd", "specedge", "fastsd")
+    from src.experiment_methods import METHODS
+    selected = manifest.get("methods")
+    methods = selected if selected and set(selected).issubset(METHODS) else ("ar", "standard_sd", "specedge", "fastsd")
     for method in methods:
         round_info = rounds.get(method, {})
         label = round_info.get("method", method)

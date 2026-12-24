@@ -114,6 +114,87 @@ class NPUAttentionContractTests(unittest.TestCase):
 
 
 class NPURuntimeTests(unittest.TestCase):
+    def test_tp_events_order_both_directions_without_host_wait(self):
+        from src.npu_tensor_parallel import NpuQwen3TensorParallel
+
+        model = NpuQwen3TensorParallel.__new__(NpuQwen3TensorParallel)
+        model.transfer_mode = "event"
+        devices = (torch.device("cuda:0"), torch.device("cuda:1"))
+        streams = {d: Mock() for d in devices}
+        model.runtime = Mock()
+        model.runtime.current_stream.side_effect = streams.__getitem__
+        events = [Mock(), Mock()]
+        model.runtime.Event.side_effect = events
+        for i, device in enumerate(devices):
+            other = devices[1 - i]
+            source = Mock(device=device)
+            dest = Mock(device=other)
+            source.to.return_value = dest
+            self.assertIs(model.transfer(source, device), source)
+            source.to.assert_not_called()
+            trace = Mock()
+            trace.attach_mock(source.to, "copy")
+            trace.attach_mock(events[i].record, "record")
+            trace.attach_mock(streams[other].wait_event, "wait")
+            self.assertIs(model.transfer(source, other), dest)
+            self.assertEqual([c[0] for c in trace.method_calls], ["copy", "record", "wait"])
+            source.to.assert_called_once_with(other, non_blocking=True)
+            events[i].record.assert_called_once_with(streams[device])
+            streams[other].wait_event.assert_called_once_with(events[i])
+            source.record_stream.assert_called_once_with(streams[device])
+            dest.record_stream.assert_called_once_with(streams[other])
+            events[i].synchronize.assert_not_called()
+        for stream in streams.values():
+            stream.synchronize.assert_not_called()
+
+
+    def test_tp2_dispatch_order_and_cached_qwen3_parity(self):
+        from copy import deepcopy
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from src.kvcache_batching import KVCacheModel_batching
+        from src.kvcache_varlen import varlen_generate
+        from src.npu_tensor_parallel import NpuQwen3TensorParallel
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            model = Qwen3ForCausalLM(Qwen3Config(
+                num_hidden_layers=2, hidden_size=64, head_dim=16, num_attention_heads=4,
+                num_key_value_heads=2, intermediate_size=128, vocab_size=128)).eval()
+        # CPU devices simulate both shards. Observe the dispatch order, not timing.
+        tp = NpuQwen3TensorParallel(deepcopy(model), ["cpu", "cpu"])
+        trace = []
+        transfer = tp.transfer
+
+        def record_transfer(tensor, device):
+            trace.append("copy")
+            return transfer(tensor, device)
+
+        tp.transfer = record_transfer
+        for layer in tp.model.layers:
+            for rank, shard in enumerate(layer.shards):
+                for label, module in (("q", shard.self_attn.q_proj), ("out", shard.self_attn.o_proj),
+                                      ("mlp", shard.mlp.gate_proj)):
+                    module.register_forward_pre_hook(
+                        lambda mod, args, name=f"{label}{rank}": trace.append(name))
+        managers = [KVCacheModel_batching(m) for m in (model, tp)]
+        for manager in managers:
+            manager.vocab_size = 128
+        for step, rows in enumerate(([[1, 2, 3], [4, 5]], [[6], [7, 8]], [[9], [10]])):
+            trace.clear()
+            for manager in managers:
+                if step == 2:
+                    for pid in (0, 1):
+                        manager.rollback(pid, 3)
+                varlen_generate(manager, manager._model, [torch.tensor(row) for row in rows],
+                                [0, 1], None, is_prefill=step == 0, sample_next=False)
+            layer_trace = ["copy", "copy", "q0", "q1", "out0", "out1", "copy",
+                           "copy", "copy", "mlp0", "mlp1", "copy"]
+            self.assertEqual(trace[-2 * len(layer_trace):], layer_trace * 2)
+            for pid in (0, 1):
+                torch.testing.assert_close(managers[0]._prob_history[pid], managers[1]._prob_history[pid],
+                                           atol=1e-7, rtol=1e-5)
+                self.assertEqual(managers[0].cached_length(pid), managers[1].cached_length(pid))
+
     def test_probe_uses_explicit_primary_when_current_is_peer(self):
         from src.runtime import check_npu_kv_transport
 
@@ -282,6 +363,28 @@ class NPUHardwareTests(unittest.TestCase):
             self.assertEqual(value.item(), 3.0)
         finally:
             torch.distributed.destroy_process_group()
+
+    @unittest.skipUnless(os.environ.get("TARGET_TP_SIZE") == "2", "requires two visible NPUs")
+    def test_tp2_event_roundtrips(self):
+        from src.npu_tensor_parallel import NpuQwen3TensorParallel
+
+        model = NpuQwen3TensorParallel.__new__(NpuQwen3TensorParallel)
+        model.runtime = accelerator_runtime("npu:0")
+        model.tp_devices = (torch.device("npu:0"), torch.device("npu:1"))
+        model.device = model.tp_devices[0]
+        model.runtime.set_device(model.device)
+        for mode in ("sync", "event"):
+            model.transfer_mode = mode
+            model.probe()
+            # Check repeated copies and reductions with BF16 activation sizes.
+            reference = torch.arange(8192, dtype=torch.float32).remainder(13).bfloat16()
+            for tokens in (1, 32, 128):
+                expected = reference.expand(tokens, -1).contiguous()
+                actual = expected.to(model.device)
+                for _ in range(32):
+                    peer = model.transfer(actual, model.tp_devices[1])
+                    actual = model.reduce([actual + 1, peer + 1]) * 0.5
+                torch.testing.assert_close(actual.cpu(), expected + 32, rtol=0, atol=0)
 
     def test_valid_kv_demand_restore_and_h1_roundtrip(self):
         self._roundtrip(())

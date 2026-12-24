@@ -10,7 +10,7 @@
 # HTTP directly it falls back to an SSH tunnel for its own connection only.
 set -euo pipefail
 
-CASE="${1:?usage: client.sh <ar|sd-cpu|fastsd|fastsd_validate|specedge_validate|mindie>}"
+CASE="${1:?usage: client.sh <fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=params.env
 source "$HERE/params.env"
@@ -126,12 +126,15 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
-elif [[ "$CASE" == fastsd || "$CASE" == fastsd_validate || "$CASE" == fastsd_validate_lru || "$CASE" == fastsd_validate_random || "$CASE" == fastsd_validate_predicted_pool* || "$CASE" == specedge_validate ]]; then
-  EXTRA=(--profile custom --server_sched_mode "${CASE%%_validate*}" --validate_chain
+elif [[ "$CASE" =~ ^(fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo|specedge_validate)$ ]]; then
+  EXTRA=(--profile custom --server_sched_mode "${CASE%%_*}" --validate_chain
          --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft --no-pipeline_gamma_adapt)
   if [[ "$CASE" == fastsd* ]]; then
-    EXTRA+=(--enable_latency_priority)
-    if [[ "$CASE" == *_no_prefetch* ]]; then
+    victim=cost_minus_idle_descending
+    [[ "$CASE" != fastsd_lru* ]] || victim=lru
+    [[ "$CASE" != fastsd_fifo ]] || EXTRA+=(--scheduler_policy fifo)
+    EXTRA+=(--enable_latency_priority --predicted_pool --kv_residency_victim_policy "$victim")
+    if [[ "$CASE" == *_noprefetch ]]; then
       EXTRA+=(--no-kv_prefetch)
     else
       EXTRA+=(--kv_prefetch)

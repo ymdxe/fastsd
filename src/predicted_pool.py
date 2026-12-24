@@ -35,9 +35,10 @@ def runnable(item):
 
 
 class PredictedPools:
-    def __init__(self, batch_size):
+    def __init__(self, batch_size, *, fifo=False):
         if batch_size < 1:
             raise ValueError("pool capacity must be positive")
+        self.fifo = fifo
         self.capacity = batch_size
         self.tail = {kind: Generation(kind) for kind in ("prefill", "verify")}
         self.members = {}
@@ -90,10 +91,10 @@ class PredictedPools:
                 eligible.append(item)
             if not eligible:
                 continue
-            scores = {item.work_id: compute_priority_score(
+            scores = {item.work_id: 0.0 if self.fifo else compute_priority_score(
                 item.request, accept_stats, now=now, latency_priority=latency_priority)
                 for item in eligible}
-            visits = RankedVisits(eligible, scores)
+            visits = RankedVisits(eligible, scores, fifo=self.fifo)
             step = cursor
             while True:
                 item = visits.take(FASTSD_VERIFY_WRR_ORDER[step % len(FASTSD_VERIFY_WRR_ORDER)])
@@ -143,6 +144,7 @@ class PredictedPools:
             queues, token_budget, current_cycle=cycle, wrr_cursor=cursor,
             max_num_seqs=1 if demand else self.capacity, backfill=True,
             admit_kv=admit_kv, validate_kv_budget=validate_kv_budget,
+            selection_policy="fifo" if self.fifo else "legacy",
             frozen_scores={item.work_id: self.members[item.work_id].score for item in ready},
             generation_gates=[(current[kind], keys) for kind, keys in deferred.items() if keys],
         )

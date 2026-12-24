@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.zjh_ab.final_campaign import ROOT, build_plan, launcher_environment
+from scripts.zjh_ab.final_campaign import ROOT, METHODS, build_plan, launcher_environment
 from scripts.zjh_ab.final_report import METRICS, calibrate, collect, collect_io_stall, csv_write, goodput, json_lines, read_csv, transfer_rows
 from scripts.zjh_ab.final_workload import replicate, shard
 from src.draft_work_queue import DraftWorkQueue
@@ -21,7 +21,21 @@ from src.specedge_scheduler import WorkerInbox, run_dynamic_fifo
 
 class FinalCampaignTests(unittest.TestCase):
     def setUp(self):
-        self.config = json.loads((ROOT / "configs/evaluation/fastsd_final.example.json").read_text())
+        self.config = dict(models_root="/models", priority_workloads=["M2", "M4"], mechanism_drafts=128,
+            workloads={f"M{i}": dict(target=target, draft=draft, dataset=dataset, main_requests=164)
+                       for i, (target, draft, dataset) in enumerate([
+                           ("Qwen3-8B", "Qwen3-0.6B", "gsm8k"), ("Qwen3-32B", "Qwen3-1.7B", "sharegpt"),
+                           ("Llama-2-7B", "TinyLlama-1.1B", "longbench"),
+                           ("deepseek-coder-6.7b-instruct", "deepseek-coder-1.3b-instruct", "humaneval")], 1)},
+            draft_splits={"8": [2,2,4,0], "128": [30,8,90,0], "256": [60,16,180,0]},
+            cpu_profiles={str(i): dict(node=i, drafts=8, gamma=4, cpu_model=str(i)) for i in (1,2,3)},
+            base_rate_rps=1.6, edge_threads=2, max_tokens=400, warmup_requests=1, repetitions=3,
+            seed=1234, kv_budget_mib={"low": 4096, "high": 2048})
+        self.config["workloads"]["M2"]["npu_launcher_env"] = dict(TARGET_TP_SIZE=2, TARGET_TP_GPUS="0,1")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.config_path = Path(temp.name) / "config.json"
+        self.config_path.write_text(json.dumps(self.config))
 
     def test_central_queue_replays_claims_and_shares_the_static_trace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -235,7 +249,7 @@ class FinalCampaignTests(unittest.TestCase):
     def test_four_methods_share_full_dataset_per_draft_and_run_once(self):
         rows, skipped = build_plan(self.config, "four_methods")
         self.assertFalse(skipped)
-        self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+        self.assertEqual([row["method"] for row in rows], list(METHODS))
         counts = rows[0]["draft_split"]
         self.assertEqual({(r["requests"], r["dataset_assignment"], r["repetition"]) for r in rows},
                          {(164 * sum(counts), "replicate", 1)})
@@ -278,7 +292,7 @@ class FinalCampaignTests(unittest.TestCase):
             self.config["draft_splits"]["4"] = split
             self.config["workloads"]["M4"]["dataset_source"] = sources["humaneval"]
             runs, skipped = build_plan(self.config, "four_methods")
-            self.assertEqual(len(runs), 4)
+            self.assertEqual(len(runs), 5)
             self.assertFalse(skipped)
             source = Path(sources["humaneval"])
             expected = None
@@ -321,12 +335,12 @@ class FinalCampaignTests(unittest.TestCase):
     def test_worker_gamma_drives_campaign_and_target_plan(self):
         self.config.update(mechanism_drafts=72, node_gammas={"node3": 12}, runall_controller="npu")
         self.config["draft_splits"]["72"] = [0, 0, 72, 0]
-        legacy, _ = build_plan(self.config, "four_methods", method_filter=["specedge"])
+        legacy, _ = build_plan(self.config, "four_methods", method_filter=["fastsd"])
         self.config["gamma_policy"] = {
             "mode": "node_worker_length", "default": 6, "nodes": {"node3": 16},
             "workers": {"node3": {"0-35": 8, "36-71": 6, "72": 16}, "node4": {"0": 16}},
         }
-        for method in ("specedge", "standard_sd", "no_prefetch", "no_robin"):
+        for method in METHODS:
             with self.subTest(method=method):
                 rows, _ = build_plan(self.config, "four_methods", method_filter=[method])
                 row, = rows
@@ -336,7 +350,7 @@ class FinalCampaignTests(unittest.TestCase):
                 self.assertEqual(row["worker_gamma_map"]["node3"]["35"], 8)
                 self.assertEqual(row["worker_gamma_map"]["node3"]["36"], 6)
                 self.assertEqual(row["token_budget"], 4096)
-        row, = build_plan(self.config, "four_methods", method_filter=["specedge"])[0]
+        row, = build_plan(self.config, "four_methods", method_filter=["fastsd"])[0]
         self.assertNotEqual(row["config_id"], legacy[0]["config_id"])
         env = launcher_environment(self.config, row, Path("/report"), Path("/spec.json"), "test")
         env["LOCAL_PY"] = "python3"
@@ -347,7 +361,7 @@ class FinalCampaignTests(unittest.TestCase):
         self.config["token_budget"] = 16
         self.config["gamma_policy"]["workers"]["node3"]["0-35"] = 16
         with self.assertRaisesRegex(ValueError, "maximum active gamma"):
-            build_plan(self.config, "four_methods", method_filter=["standard_sd"])
+            build_plan(self.config, "four_methods", method_filter=["fastsd"])
         self.config["token_budget"] = 4096
         self.config["gamma_policy"]["workers"]["node3"]["35"] = 6
         with self.assertRaisesRegex(ValueError, "overlapping worker gamma"):
@@ -358,14 +372,14 @@ class FinalCampaignTests(unittest.TestCase):
         env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3"}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
             output = Path(directory) / "results"
-            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods",
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--config", str(self.config_path),
                        "--plan", "--output", str(output), "--workload", "M2", "--draft-split", "1,1,1,1",
                        "--n4-draft-devices", "2", "--batch-size", "32", "--gamma", "8",
                        "--n1-gamma", "4", "--n2-gamma", "6", "--n3-gamma", "12", "--n4-gamma", "16"]
             plan = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
             rows = [json.loads(line) for line in plan.splitlines()]
             self.assertFalse(output.exists())
-            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            self.assertEqual([row["method"] for row in rows], list(METHODS))
             for row in rows:
                 with self.subTest(method=row["method"]):
                     launch_env = launcher_environment(self.config, row, output, output / "spec.json", "test")
@@ -385,12 +399,12 @@ class FinalCampaignTests(unittest.TestCase):
         env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3"}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
             output = Path(directory) / "results"
-            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
-                       "--output", str(output), "--workload", "M4", "--method", "no_prefetch", "--method", "no_robin"]
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--config", str(self.config_path), "--plan",
+                       "--output", str(output), "--workload", "M4", "--method", "fastsd_noprefetch", "--method", "fastsd_fifo"]
             plans = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
             no_prefetch, no_robin = [json.loads(line) for line in plans.splitlines()]
-            expected = [(no_prefetch, "no_prefetch fastsd-noprefetch disabled", "robin", "demand_only"),
-                        (no_robin, "no_robin fastsd-norobin h1", "standard_sd_fifo", "h1")]
+            expected = [(no_prefetch, "fastsd_noprefetch fastsd_noprefetch disabled", "robin", "demand_only"),
+                        (no_robin, "fastsd_fifo fastsd_fifo h1", "fifo", "h1")]
             for row, round_name, planner, restore in expected:
                 self.assertEqual((row["batch_planner"], row["kv_restore_mode"]), (planner, restore))
                 launch_env = launcher_environment(self.config, row, output, output / "spec.json", "ablation-test")
@@ -417,11 +431,11 @@ class FinalCampaignTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
             output = Path(directory) / "results"
-            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--config", str(self.config_path), "--plan",
                        "--output", str(output), "--workload", "M2", "--draft-split", "10,10,40,66",
                        "--n4-draft-layout", layout]
             rows = [json.loads(line) for line in subprocess.check_output(command, cwd=ROOT, env=env, text=True).splitlines()]
-            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            self.assertEqual([row["method"] for row in rows], list(METHODS))
             for row in rows:
                 self.assertEqual(row["drafts"], 126)
                 self.assertEqual(row["n4_worker_device_map"], physical)
@@ -432,13 +446,13 @@ class FinalCampaignTests(unittest.TestCase):
                 self.assertIn("draft_cpu=node4 workers=40\ndraft_npu=5 workers=8\ndraft_npu=6 workers=9\ndraft_npu=7 workers=9", result)
             self.assertFalse(output.exists())
 
-    def test_m4_npu_plan_runs_single_chain_and_native_ar(self):
+    def test_m4_npu_plan_runs_five_fast_sd_variants(self):
         scripts = ROOT / "scripts/zjh_ab"
         env = {"PATH": os.environ["PATH"], "RUNALL_CONTROLLER": "npu", "LOCAL_PY": "python3",
                "TARGET_TP_SIZE": "2", "TARGET_TP_GPUS": "0,1"}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
             output = Path(directory) / "results"
-            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--plan",
+            command = ["bash", str(scripts / "runall_final_experiments.sh"), "four_methods", "--config", str(self.config_path), "--plan",
                        "--output", str(output), "--workload", "M4", "--draft-split", "1,1,1,1",
                        "--n4-draft-devices", "2",
                        "--n1-gamma", "4", "--n2-gamma", "6", "--n3-gamma", "12", "--n4-gamma", "16",
@@ -447,40 +461,28 @@ class FinalCampaignTests(unittest.TestCase):
             plan = subprocess.check_output(command, cwd=ROOT, env=env, text=True, timeout=15)
             rows = [json.loads(line) for line in plan.splitlines()]
             self.assertFalse(output.exists())
-            self.assertEqual([row["method"] for row in rows], ["ar", "standard_sd", "specedge", "fastsd"])
+            self.assertEqual([row["method"] for row in rows], list(METHODS))
             self.assertEqual({(row["dataset"], row["max_tokens"], row["token_budget"]) for row in rows},
                              {("humaneval", 400, 4096)})
             zero = subprocess.check_output(command + ["--method", "fastsd", "--kv-budget-mb", "0"], cwd=ROOT, env=env, text=True)
             self.assertEqual(json.loads(zero)["kv_budget_mib"], 0)
-            ar, _, specedge, _ = rows
-            self.assertEqual(specedge["draft_structure"], "single_chain")
-            self.assertEqual(specedge["specedge_max_context"], 1536)
-            self.assertEqual(specedge["specedge_implementation"], "standard_sd_single_chain")
-            self.assertEqual(specedge["kv_victim_policy"], "lru")
-            for row, expected in ((ar, ("ar ar disabled", "target_runtime=cloud_service target_mode=ar "
-                                             "ar_scheduler=decode_first_continuous_batching ar_prefill_chunk_tokens=96")),
-                                  (specedge, ("specedge specedge disabled",
-                                              "target_runtime=cloud_service batch_planner=standard_sd_fifo "
-                                              "kv_restore_mode=demand_only specedge_implementation=standard_sd_single_chain "
-                                              "specedge_max_context=1536"))):
+            for row in rows:
                 with self.subTest(method=row["method"]):
                     launch_env = launcher_environment(self.config, row, output, output / "spec.json", "m4-test")
                     launch = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
                                                      cwd=ROOT, env=launch_env, text=True, timeout=15)
-                    self.assertIn("target_model=/home/zhangh/models/deepseek-coder-6.7b-instruct", launch)
-                    self.assertIn("n4_draft_model=/home/zhangh/models/deepseek-coder-1.3b-instruct", launch)
+                    self.assertIn("target_model=/models/deepseek-coder-6.7b-instruct", launch)
+                    self.assertIn("n4_draft_model=/models/deepseek-coder-1.3b-instruct", launch)
                     self.assertIn("dataset=humaneval", launch)
                     self.assertIn("max_tokens=400", launch)
                     self.assertIn("gpu=0,1 tp=2", launch)
                     self.assertIn("target_gamma=16 n1_gamma=4 n2_gamma=6 n3_gamma=12 n4_gamma=16", launch)
-                    for line in expected:
-                        self.assertIn(line, launch.splitlines())
+                    self.assertIn("continuous_batching=1 predicted_pool=1", launch)
                     self.assertNotIn("target_launch_blocked=", launch)
 
-            for option, value, message in (("--specedge-max-context", "417", "SPECEDGE_MAX_CONTEXT"),
-                                           ("--token-budget", "16", "bridge token"),
+            for option, value, message in (("--token-budget", "16", "bridge"),
                                            ("--kv-budget-mb", "-1", "nonnegative budget")):
-                invalid = subprocess.run(command + ["--method", "specedge", option, value], cwd=ROOT, env=env,
+                invalid = subprocess.run(command + ["--method", "fastsd", option, value], cwd=ROOT, env=env,
                                          text=True, capture_output=True, timeout=15)
                 self.assertNotEqual(invalid.returncode, 0)
                 self.assertIn(message, invalid.stderr)

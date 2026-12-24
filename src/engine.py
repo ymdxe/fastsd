@@ -32,6 +32,7 @@ from .specedge_scheduler import WorkerInbox, run_dynamic_fifo
 from .standard_sd_planner import plan_standard_sd
 from .prefetch_driven import revalidate_batch
 from .predicted_pool import PredictedPools
+from .experiment_methods import fastsd_method
 from .session_lifecycle import SessionLifecycle
 from .cache_transfer import CacheTransferManager
 from .cache_protocol import CacheSnapshot, PrefetchTarget
@@ -1540,7 +1541,9 @@ class Decoding(ABC):
         fifo_planner = standard_sd or getattr(self.args, "batch_planner", None) == "standard_sd_fifo"
         prefetch_driven = sched_mode == "prefetch_driven"
         freeze_prefetch_batch = bool(getattr(self.args, "freeze_prefetch_batch", False))
-        pools = PredictedPools(self.args.batch_size) if getattr(self.args, "predicted_pool", False) else None
+        pools = None
+        if getattr(self.args, "predicted_pool", False):
+            pools = PredictedPools(self.args.batch_size, fifo=self.args.scheduler_policy == "fifo")
         activation_mode = getattr(self.args, "kv_residency_activation", None) or "eager"
         if target_cache_offload_disabled():
             activation_mode = "bypass"
@@ -4697,13 +4700,15 @@ class Decoding(ABC):
             if inline_budget_prefetch:
                 scheduler_metrics.update(kv_prefetch_budget_checks=0, kv_prefetch_budget_ms_total=0.0)
             if pools is not None:
-                pool_method = "fastsd_validate_predicted_pool" if validate_chain else "fastsd_predicted_pool"
+                pool_method = fastsd_method(self.args) if validate_chain else "fastsd_predicted_pool"
                 if not prefetch_requested:
+                    if not validate_chain:
+                        pool_method += "_no_prefetch"
                     scheduler_metrics.update(prefetch_copy_count=0, prefetch_bytes=0, prefetch_lookahead_rounds=0)
                 scheduler_metrics.update(
-                    method=pool_method if prefetch_requested else pool_method + "_no_prefetch",
+                    method=pool_method,
                     kv_restore_mode="h1" if prefetch_requested else "demand_only",
-                    scheduler="wrr", continuous_batching=True, predicted_pool=True,
+                    scheduler="fifo" if pools.fifo else "wrr", continuous_batching=True, predicted_pool=True,
                     batch_size=self.args.batch_size, effective_token_budget=self.args.token_budget,
                     pool_capacity=pools.capacity, pool_prefill_admissions=0, pool_verify_admissions=0,
                     pool_prefill_generations=0, pool_verify_generations=0, device_ready_idle_demand_plans=0,

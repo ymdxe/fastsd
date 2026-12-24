@@ -9,15 +9,14 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-METHODS = ('specedge_sched', 'fastsd_full', 'fastsd_sched_control',
-           'fastsd_validate', 'specedge_validate', 'standard_sd')
-REFERENCE = '1edcaf02ffc41a7b57726450c5357ed216a3b9bc'
+sys.path.insert(0, str(ROOT))
+from src.experiment_methods import METHODS, canonical_method
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--role', choices=['cloud', 'edge'], required=True)
-    p.add_argument('--method', choices=METHODS, default=METHODS[0])
+    p.add_argument('--method', type=canonical_method, choices=METHODS, default=METHODS[0])
     p.add_argument('--config', type=Path, default=ROOT/'configs/baselines/specedge_sched.example.json')
     p.add_argument('--target-model', type=Path, required=True)
     p.add_argument('--draft-model', type=Path, required=True)
@@ -38,10 +37,9 @@ def main():
         if 'num_drafts' in opts and opts['num_drafts'] != opts['instances']:
             p.error('instances and num_drafts disagree')
         opts['num_drafts'] = opts.pop('instances')
-    baseline = a.method in ('specedge_sched', 'specedge_validate')
-    full = a.method in ('fastsd_full', 'fastsd_validate')
-    validate = a.method in ('fastsd_validate', 'specedge_validate')
-    standard = a.method == 'standard_sd'
+    prefetch = not a.method.endswith("_noprefetch")
+    fifo = a.method == "fastsd_fifo"
+    lru = a.method.startswith("fastsd_lru")
     directory = a.run_dir.resolve()/a.method/a.role
     workload = a.workload.resolve()
     data = workload.read_bytes()
@@ -68,17 +66,18 @@ def main():
         p.error('matched comparisons require rejection sampling and positive draft_top_k')
     if 'validate_chain' in opts:
         p.error('select Validate via --method, not the shared configuration')
-    if validate:
-        if opts['kv_batch_mode'] != 'varlen' or opts['token_budget'] < opts['gamma'] + 1:
-            p.error('Validate needs varlen KV batching and space for the bridge + gamma')
-        opts.update(validate_chain=True, scheduler_policy='legacy', kv_prefetch_implementation='h1')
+    if opts['kv_batch_mode'] != 'varlen' or opts['token_budget'] < opts['gamma'] + 1:
+        p.error('FastSD needs varlen KV batching and space for the bridge + gamma')
+    if lru and not opts['kv_residency_budget_mb']:
+        p.error('LRU requires a positive KV budget')
+    opts.update(validate_chain=True, scheduler_policy='fifo' if fifo else 'legacy',
+                kv_prefetch_implementation='h1', predicted_pool=True)
     opts.update(target_model=str(a.target_model.resolve()), draft_model=str(a.draft_model.resolve()),
         dataset_file=str(workload), workload_hash=hashlib.sha256(data).hexdigest(), exp_name=str(directory),
-        profile='custom', server_sched_mode='standard_sd' if standard else 'specedge' if baseline else 'fastsd',
-        verify_method='rejection', enable_latency_priority=not (baseline or standard),
-        enable_pipeline=not standard, enable_proactive_draft=validate,
-        overlap_prefill_first_draft=not (validate or standard), pipeline_gamma_adapt=False, kv_prefetch=full,
-        kv_residency_victim_policy='cost_minus_idle_descending' if full else 'lru')
+        profile='custom', server_sched_mode='fastsd', verify_method='rejection', enable_latency_priority=True,
+        enable_pipeline=True, enable_proactive_draft=True, overlap_prefill_first_draft=False,
+        pipeline_gamma_adapt=False, kv_prefetch=prefetch,
+        kv_residency_victim_policy='lru' if lru else 'cost_minus_idle_descending')
     if a.role == 'edge':
         opts.update(server_url=a.server_url, request_timeout=120.0, case='sd')
     module = 'cloud.cloud_service' if a.role == 'cloud' else 'edge.edge'
@@ -100,24 +99,18 @@ def main():
     directory.mkdir(parents=True, exist_ok=False)
     manifest = dict(method=a.method, role=a.role, git_sha=subprocess.check_output(
         ['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip(), implementation='fastsd_shared_backend',
-        official_reference_commit=REFERENCE, draft_structure='single_chain', gamma_adaptation=False,
-        prefill_protocol='validate_chain' if validate else 'fastsd_separate_rpc', verify_method='rejection',
-        predictive_kv_prefetch=full and opts['kv_residency_budget_mb'] > 0,
-        effective_token_budget=None if a.method == 'specedge_sched' else opts['token_budget'], tokenizer=opts['draft_model'],
+        draft_structure='single_chain', gamma_adaptation=False,
+        prefill_protocol='validate_chain', verify_method='rejection',
+        predictive_kv_prefetch=prefetch and opts['kv_residency_budget_mb'] > 0,
+        effective_token_budget=opts['token_budget'], tokenizer=opts['draft_model'],
         expected_requests=len(rows), instances=opts['num_drafts'], effective_options=opts, argv=command, bind=a.bind, port=a.port,
         host=platform.node(), cpu=platform.processor(), torch_version=torch.__version__,
         requested_compute_device=opts['target_device'] if a.role == 'cloud' else (
             'cpu' if opts.get('edge_use_cpu') else opts.get('draft_device', 'cuda:1')),
         diagnostics_dir=env.get('FASTSD_DIAGNOSTIC_DIR'), workload_sha256=opts['workload_hash'],
         arrival_seed=opts['arrival_seed'])
-    if validate:
-        manifest.update(scheduler='dynamic_fifo' if baseline else 'wrr', admission_limit='batch_tokens_kv',
-                        phase_order='serial_cache_only_then_batched_verify')
-    elif baseline:
-        manifest.update(admission_limit='batch_size_only', phase_order='serial_prefill_then_batched_verify')
-    if baseline:
-        manifest.update(baseline_scope='server_scheduler_only', scheduler='dynamic_fifo', batch_wait_ms=0,
-            memory_adaptation='lru_demand' if opts['kv_residency_budget_mb'] else 'resident')
+    manifest.update(scheduler='fifo' if fifo else 'wrr', admission_limit='batch_tokens_kv',
+                    phase_order='fused_validate', continuous_batching=True, predicted_pool=True)
     (directory/'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     result = subprocess.run(command, cwd=ROOT, env=env)
     if a.role == 'edge':

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run streaming AR, standard SD, SpecEdge and FastSD on one workload."""
+"""Compare five FastSD variants on one workload."""
 
 import argparse
 import json
@@ -25,7 +25,8 @@ from scripts.zjh_ab.latency_percentiles import read_records, successful, write_r
 from src.evaluation import DATASET_FILES
 
 
-METHODS = ("ar", "standard_sd", "specedge", "fastsd")
+from src.experiment_methods import METHODS, canonical_method
+
 MANAGED_JOB = "scripts/zjh_ab/managed_job.py"
 GPU_PROBE = """
 import ctypes
@@ -99,7 +100,7 @@ def build_commands(config, layout, manifest, method, timeout):
 
     port = int(topology.get("target_port", 18001))
     address = topology.get("target_host", "127.0.0.1")
-    fastsd, ar = method == "fastsd", method == "ar"
+    fastsd, ar = method in METHODS, method == "ar"
     if fastsd and "wait_lambda" in topology:
         coefficient = topology["wait_lambda"]
         if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
@@ -112,6 +113,17 @@ def build_commands(config, layout, manifest, method, timeout):
     switches = ["--enable_pipeline", "--enable_proactive_draft", "--enable_latency_priority", "--overlap_prefill_first_draft"] if fastsd else [
         "--no-enable_pipeline", "--no-enable_proactive_draft", "--no-enable_latency_priority", "--no-overlap_prefill_first_draft",
     ]
+    if fastsd:
+        switches = ["--enable_pipeline", "--enable_proactive_draft", "--enable_latency_priority",
+                    "--no-overlap_prefill_first_draft", "--validate_chain", "--predicted_pool",
+                    "--scheduler_policy", "fifo" if method == "fastsd_fifo" else "legacy",
+                    "--kv_prefetch_implementation", "h1",
+                    "--no-kv_prefetch" if method.endswith("_noprefetch") else "--kv_prefetch",
+                    "--kv_residency_victim_policy", "lru" if method.startswith("fastsd_lru") else "cost_minus_idle_descending"]
+        if method.startswith("fastsd_lru") and not round(float(topology.get("fastsd_kv_budget_gb", 0)) * 1024):
+            raise ValueError("LRU variants require a positive KV budget")
+    else:
+        switches += ["--no-kv_prefetch", "--kv_residency_victim_policy", "lru"]
     common = [
         "--dataset", dataset["name"], "--target_model", models["target"], "--max_tokens", generation["max_new_tokens"],
         "--temp", generation["temperature"], "--top_p", generation["top_p"],
@@ -133,8 +145,7 @@ def build_commands(config, layout, manifest, method, timeout):
         "--target_device", target_device,
         "--target_dtype", generation.get("target_dtype", settings.get("target_dtype", "float16")),
         "--kv_residency_budget_mb", 0 if ar else round(float(topology.get("fastsd_kv_budget_gb", 0)) * 1024),
-        "--kv_prefetch" if fastsd else "--no-kv_prefetch", "--kv_prefetch_mode", "overlap",
-        "--kv_residency_victim_policy", "cost_minus_idle_descending" if fastsd else "lru",
+        "--kv_prefetch_mode", "overlap",
         "--measure_energy" if topology.get("measure_energy", True) else "--no-measure_energy",
         *(["--temp", 0, "--top_p", 1, "--verify_method", "greedy"] if ar else ["--draft_model", models["node2_draft"]]),
     ])
@@ -333,9 +344,8 @@ def run(args):
         raise ValueError("use a fresh run ID containing letters, digits, dots, underscores or hyphens")
     dataset, topology, generation, specedge = (config.setdefault(key, {}) for key in ("dataset", "topology", "generation", "specedge"))
     config.update(run_id=args.run_id, canonical_prompt=True)
-    methods = ("fastsd",) if getattr(args, "methods", None) == "fastsd" else METHODS
-    if methods == ("fastsd",):
-        config["specedge_comparison"] = False
+    methods = (args.methods,) if getattr(args, "methods", None) else METHODS
+    config["specedge_comparison"] = False
     dataset.update(name=args.dataset, data_path=str(args.data_path.resolve()))
     dataset.setdefault("arrival_distribution", "poisson")
     dataset.setdefault("arrival_rate_rps", 1.6)
@@ -416,7 +426,7 @@ def main():
     parser.add_argument("--dataset", required=True, choices=sorted(DATASET_FILES))
     parser.add_argument("--data-path", required=True, type=Path, help="dataset directory or explicit JSONL file")
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--methods", choices=("fastsd",), help="run FastSD alone")
+    parser.add_argument("--methods", type=canonical_method, choices=METHODS, help="run a single FastSD variant")
     parser.add_argument("--target-ssh", help="user@target, omit when the target is local")
     parser.add_argument("--ssh-key", type=Path)
     parser.add_argument("--max-requests", type=int)

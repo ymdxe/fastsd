@@ -668,9 +668,10 @@ def parse_arguments(*, target_tokenizer_only=False):
         if args.specedge_max_context < args.max_tokens + args.gamma + 2:
             parser.error("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
     if args.predicted_pool:
-        if (args.server_sched_mode != "fastsd" or args.scheduler_policy != "legacy"
+        if (args.server_sched_mode != "fastsd" or not (args.scheduler_policy == "legacy" or
+                (args.validate_chain and args.scheduler_policy == "fifo"))
                 or args.batch_planner or args.freeze_prefetch_batch or args.prefetch_session_lookahead):
-            parser.error("--predicted_pool requires native FastSD WRR without other lookahead modes")
+            parser.error("--predicted_pool requires FastSD WRR or Validate FIFO without other lookahead modes")
         if args.kv_prefetch and args.kv_prefetch_implementation != "h1":
             parser.error("--predicted_pool uses H1 for KV prefetch")
         args.validate_batch_wait_ms = 0.0

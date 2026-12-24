@@ -57,6 +57,7 @@ except ImportError:  # lightweight entrypoint tests may stub old runtime helpers
 
     def synchronize(device: Any) -> None:
         del device
+from src.experiment_methods import fastsd_method
 from src.util import parse_arguments, seed_everything
 try:
     from src.progress_control import AheadController
@@ -3561,7 +3562,9 @@ class EdgeRunner(Decoding):
                 if fast_validate:
                     per_task.update(ahead_beta=self.args.ahead_beta)
                 if validate_chain:
-                    per_task.update(method=f"{self.args.server_sched_mode}_validate", draft_structure="single_chain",
+                    method = (fastsd_method(self.args) if fast_validate and self.args.predicted_pool
+                              else f"{self.args.server_sched_mode}_validate")
+                    per_task.update(method=method, draft_structure="single_chain",
                                     prefill_protocol="validate_chain", verify_gamma_histogram=effective_depths)
                 elif specedge:
                     per_task.update(method="specedge", draft_structure="single_chain")

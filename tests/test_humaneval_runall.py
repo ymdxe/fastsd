@@ -29,21 +29,21 @@ class HumanEvalRunallTests(unittest.TestCase):
                      "--kv-cache-budget", "--arrival", "--target-tp-size"):
             self.assertIn(flag, help_text)
         defaults = subprocess.check_output([*command, "--plan"], env=env, text=True)
-        self.assertIn("kv_budget_mib=4096 gamma=8 token_budget=288", defaults)
+        self.assertIn("kv_budget_mib=4096 gamma=8 token_budget=4096", defaults)
         self.assertIn("verify=rejection temperature=0.7", defaults)
         self.assertIn("batch_size=32", defaults)
-        self.assertIn("sd_fastsd_rate=1.6 ar_rate=1.6", defaults)
-        self.assertIn("continuous target batching (batch_size=32 token_budget=288)", defaults)
-        overrides = [*command, "--batchsize=12", "--gamma", "4", "--verify-method", "greedy",
+        self.assertIn("fastsd_rate=1.6", defaults)
+        self.assertIn("fastsd_fifo fastsd_fifo h1", defaults)
+        overrides = [*command, "--batchsize=12", "--gamma", "4", "--verify-method", "rejection",
                      "--temperature=0.2", "--kvcachebudget", "6GiB", "--arrival", "2.5",
-                     "--ar-arrival", "0.06", "--arrival-seed", "2", "--prefetch-implementation", "legacy", "--plan"]
+                     "--ar-arrival", "0.06", "--arrival-seed", "2", "--prefetch-implementation", "h1", "--plan"]
         env.update(DIAG_GAMMA="7", BATCH_SIZE="8", VERIFY_METHOD="rejection", TEMPERATURE="0.1", ARRIVAL_RATE="1.6")
         result = subprocess.check_output(overrides, env=env, text=True)
-        self.assertIn("kv_budget_mib=6144 gamma=4 token_budget=60", result)
-        self.assertIn("verify=greedy temperature=0.2", result)
-        self.assertIn("sd_fastsd_rate=2.5 ar_rate=0.06", result)
+        self.assertIn("kv_budget_mib=6144 gamma=4 token_budget=4096", result)
+        self.assertIn("verify=rejection temperature=0.2", result)
+        self.assertIn("fastsd_rate=2.5", result)
         self.assertIn("node_arrival_seeds=2/4446/5557", result)
-        self.assertIn("fastsd fastsd legacy", result)
+        self.assertIn("fastsd fastsd h1", result)
         self.assertIn("token_budget=128", subprocess.check_output(
             [*overrides, "--token-budget=128"], env=dict(env, DIAG_BUDGET="64"), text=True))
         for args, message in ((["--gamma"], "requires a value"),
@@ -75,7 +75,7 @@ class HumanEvalRunallTests(unittest.TestCase):
         self.assertIn("target_launcher=torchrun --nproc_per_node=2 --master_addr=127.0.0.1 --master_port=29517", plan)
         self.assertNotIn("target_launch_blocked", plan)
 
-    def test_plan_lists_four_modes_and_fixed_topology(self):
+    def test_plan_lists_five_modes_and_fixed_topology(self):
         env = dict(os.environ)
         for key in ("ARRIVAL_DISTRIBUTION", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_BACKEND"):
             env.pop(key, None)
@@ -83,15 +83,16 @@ class HumanEvalRunallTests(unittest.TestCase):
         self.assertIn("gpu=0 tp=1 kv_budget_mib=4096", plan)
         self.assertIn("instances=128 split=20/16/44/48 threads=4 requests=3280/2624/7216/7872 (total=20992)", plan)
         self.assertIn("dataset_assignment=replicate samples_per_draft=164", plan)
-        self.assertIn("AR: 128 edge instances (20/16/44/48), no draft model", plan)
+        self.assertNotIn("AR: ", plan)
         self.assertIn("relay_bind=0.0.0.0", plan)
         self.assertIn("target_backend=npu", plan)
         self.assertIn("target_attention_backend=npu_fused_varlen", plan)
         self.assertIn("node3_url=http://202.199.13.149:41004 node4_url=http://127.0.0.1:41003", plan)
         self.assertIn("arrival_distribution=poisson", plan)
         self.assertEqual(plan.split("label serve_mode prefetch\n")[1].splitlines(), [
-            "ar ar disabled", "standard_sd sd-cpu disabled", "fastsd fastsd h1",
-            "fastsd_no_prefetch fastsd-noprefetch disabled",
+            "fastsd fastsd h1", "fastsd_noprefetch fastsd_noprefetch disabled",
+            "fastsd_lru fastsd_lru h1", "fastsd_lru_noprefetch fastsd_lru_noprefetch disabled",
+            "fastsd_fifo fastsd_fifo h1",
         ])
 
     def test_ar_arrival_rate_can_be_overridden_without_changing_sd_rate(self):
@@ -101,7 +102,7 @@ class HumanEvalRunallTests(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertIn("sd_fastsd_rate=2.0 ar_rate=0.08", plan)
+        self.assertIn("fastsd_rate=2.0", plan)
 
     def test_abba_plan_preserves_workload_and_changes_only_prefetch_mode(self):
         env = dict(os.environ, ARRIVAL_DISTRIBUTION="poisson", ARRIVAL_RATE="1.6")
@@ -116,7 +117,7 @@ class HumanEvalRunallTests(unittest.TestCase):
         self.assertIn("arrival_distribution=poisson fastsd_rate=1.6", plan)
         self.assertEqual(plan.split("label serve_mode prefetch\n")[1].splitlines(), [
             f"{method} {mode} {implementation}"
-            for method, mode, implementation in zip(ABBA_METHODS, ("fastsd", "fastsd-noprefetch", "fastsd-noprefetch", "fastsd"), ("h1", "disabled", "disabled", "h1"))
+            for method, mode, implementation in zip(ABBA_METHODS, ("fastsd", "fastsd_noprefetch", "fastsd_noprefetch", "fastsd"), ("h1", "disabled", "disabled", "h1"))
         ])
 
     def test_abba_plan_honors_gpu_environment_and_tp_override(self):
@@ -155,7 +156,7 @@ class HumanEvalRunallTests(unittest.TestCase):
         adapter = (SCRIPTS / "client_ar.sh").read_text(encoding="utf-8")
         self.assertIn('client_script="scripts/zjh_ab/client.sh"', runner)
         self.assertIn('client_script="scripts/zjh_ab/client_ar.sh"', runner)
-        self.assertIn('exec bash "$HERE/client.sh" ar', adapter)
+        self.assertIn('exec bash "$HERE/client.sh" "${1:-ar}"', adapter)
         self.assertIn('ARRIVAL_RATE="${ARRIVAL_RATE:-${AR_ARRIVAL_RATE:-0.05}}"', adapter)
 
     def test_runall_has_ssh_capacity_reuse_reconnect_and_gpu_cleanup_guards(self):
@@ -228,7 +229,7 @@ stop_round
 set -euo pipefail
 RUNALL_SUITE=fastsd_abba REPORT_TITLE=FASTSD-ABBA
 ROUNDS=('fastsd_h1_A1 fastsd h1' 'fastsd_no_prefetch_B1 fastsd-noprefetch disabled')
-REPORT=/unused ROOT=/unused RUN_TAG=trial RUN_GAMMA=4 RUN_BUDGET=32 RUN_KV_BUDGET_MB=6144 TOTAL_REQUESTS=164
+REPORT=/unused ROOT=/unused RUN_TAG=trial TARGET_GAMMA=4 RUN_GAMMA=4 RUN_BUDGET=32 RUN_KV_BUDGET_MB=6144 TOTAL_REQUESTS=164
 TARGET_ATTENTION_BACKEND=npu_fused_varlen
 LOCAL_PY=report_stub
 log() { echo "$*" >&2; }
@@ -330,7 +331,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
                        PORT_BASE="41003", TUNNEL_BASE="41004", MANUAL_TUNNEL="0", SKIP_SYNC="0", TARGET_BACKEND="npu")
             result = subprocess.run(["bash", "-c", command, "four-node-test",
                                      "--gamma", "8", "--n1-gamma", "4", "--n3-gamma", "16", "--n4-gamma", "12",
-                                     "--batch-size", "12", "--temperature", "0.3",
+                                     "--batch-size", "12", "--token-budget", "204", "--temperature", "0.3",
                                      "--verify-method", "rejection", "--draft-top-k", "32", "--kv-cache-budget", "3G",
                                      "--prefetch-chunk-kib", "2048"], env=env, capture_output=True, text=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -343,10 +344,10 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
             self.assertRegex(trace, r"-J node2 npu .*INSTANCES=48 .*EDGE_THREADS=4 .*EDGE_MANAGED_TUNNEL=1 TARGET_URL=http://127.0.0.1:41003")
             self.assertRegex(trace, r"-J node2 npu .*TARGET_BACKEND=npu FASTSD_TARGET_DEVICE=npu:0 ASCEND_RT_VISIBLE_DEVICES=0")
             self.assertIn("TARGET_ATTENTION_BACKEND=npu_fused_varlen", trace)
-            self.assertRegex(trace, r"local .*BATCH_SIZE=12 GAMMA=4 TOKEN_BUDGET=204 .*client.sh fastsd")
-            self.assertRegex(trace, r"node2 .*BATCH_SIZE=12 GAMMA=8 TOKEN_BUDGET=204 .*client.sh fastsd")
-            self.assertRegex(trace, r"node3 .*BATCH_SIZE=12 GAMMA=16 TOKEN_BUDGET=204 .*client.sh fastsd")
-            self.assertRegex(trace, r"-J node2 npu .*BATCH_SIZE=12 GAMMA=12 TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"local .*BATCH_SIZE=12 GAMMA=4 FASTSD_WORKER_GAMMAS= TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"node2 .*BATCH_SIZE=12 GAMMA=8 FASTSD_WORKER_GAMMAS= TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"node3 .*BATCH_SIZE=12 GAMMA=16 FASTSD_WORKER_GAMMAS= TOKEN_BUDGET=204 .*client.sh fastsd")
+            self.assertRegex(trace, r"-J node2 npu .*BATCH_SIZE=12 GAMMA=12 FASTSD_WORKER_GAMMAS= TOKEN_BUDGET=204 .*client.sh fastsd")
             self.assertRegex(trace, r"-J node2 npu .*BATCH_SIZE=12 GAMMA=16 TOKEN_BUDGET=204 .*serve.sh fastsd")
             self.assertEqual(trace.count("TEMPERATURE=0.3 TOP_K=0 TOP_P=1 DRAFT_TOP_K=32 VERIFY_METHOD=rejection"), 5)
             self.assertIn("KV_RESIDENCY_BUDGET_MB=3072", trace)
@@ -476,7 +477,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
     def test_serve_npu_backend_passes_npu_device_to_cloud(self):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, NODE2_PY="/bin/echo", POWER_MONITOR="0", EXP_ROOT=directory,
-                       TARGET_BACKEND="npu", FASTSD_TARGET_DEVICE="", TARGET_TP_SIZE="1", TARGET_TP_GPUS="3",
+                       TARGET_BACKEND="npu", SESSION_IDLE_TIMEOUT="90", FASTSD_TARGET_DEVICE="", TARGET_TP_SIZE="1", TARGET_TP_GPUS="3",
                        TARGET_ATTENTION_BACKEND="npu_fused_varlen", RUN_NAME="trial")
             flags = shlex.split(subprocess.check_output(["bash", SCRIPTS / "serve.sh", "fastsd"], env=env, text=True))
             self.assertEqual(flags[flags.index("--target_device") + 1], "npu:0")
