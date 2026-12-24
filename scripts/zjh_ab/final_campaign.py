@@ -277,8 +277,18 @@ def launcher_environment(config, row, report, spec_path, tag):
         env[key] = str(value)
     if "TARGET_GPU" in model_env and "TARGET_TP_GPUS" not in model_env:
         env.pop("TARGET_TP_GPUS", None)
-        if "TARGET_TP_SIZE" not in model_env:
+        if "TARGET_TP_SIZE" not in model_env and env.get("TARGET_TP_SIZE") in (None, "", "1"):
             env["TARGET_TP_SIZE"] = "1"
+    # A stale single-device entry in a checkpoint config must not leave
+    # TARGET_TP_GPUS with fewer entries than the requested process TP world.
+    try:
+        requested_tp_size = int(env.get("TARGET_TP_SIZE", "1"))
+    except (TypeError, ValueError):
+        requested_tp_size = 1
+    if requested_tp_size > 1:
+        declared_tp_gpus = [item for item in str(env.get("TARGET_TP_GPUS", "")).split(",") if item.strip()]
+        if len(declared_tp_gpus) != requested_tp_size:
+            env["TARGET_TP_GPUS"] = ",".join(str(index) for index in range(requested_tp_size))
     if row.get("runall_controller") == "npu":
         env.update(RUNALL_CONTROLLER="npu", TARGET_BACKEND="npu")
     env.pop("N4_DRAFT_LAYOUT", None)
