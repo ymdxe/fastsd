@@ -1,9 +1,4 @@
-"""Explicit target tensor-parallel runtime helpers.
-
-CUDA distributed ranks can use Transformers' native ``tp_plan``. The
-FastSD NPU executor uses local device shards with one scheduler. This module
-validates visible device indices and records the selected placement.
-"""
+"""Single-host tensor-parallel placement and process group helpers."""
 
 from __future__ import annotations
 
@@ -15,10 +10,23 @@ import torch
 from .runtime import accelerator_runtime, device_type
 
 
+def uses_process_tp(size, device):
+    if size <= 1:
+        return False
+    if device_type(device) == "npu":
+        mode = os.environ.get("FASTSD_NPU_TP_TRANSFER", "hccl")
+        if mode not in {"hccl", "event", "sync"}:
+            raise ValueError("FASTSD_NPU_TP_TRANSFER must be hccl, event or sync")
+        return mode == "hccl"
+    return device_type(device) == "cuda"
+
+
 def configured_tp(args: Any) -> tuple[int, list[int]]:
     size = int(getattr(args, "target_tp_size", os.environ.get("TARGET_TP_SIZE", 1)))
     raw = str(getattr(args, "target_tp_gpus", os.environ.get("TARGET_TP_GPUS", "")))
     gpus = [int(part.strip()) for part in raw.split(",") if part.strip()]
+    if size > 1 and not gpus:
+        gpus = list(range(size))
     if size == 1 and not gpus:
         gpus = [0]
     if size < 1 or len(gpus) != size or len(set(gpus)) != size or min(gpus) < 0:
@@ -52,20 +60,18 @@ def torchrun_rank(size: int) -> int:
     """Validate a single-host torchrun world before starting any HTTP server."""
     needed = ("MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK", "WORLD_SIZE")
     if any(not os.environ.get(name) for name in needed):
-        raise RuntimeError("CUDA TP requires torchrun with RANK, LOCAL_RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT")
+        raise RuntimeError("Process TP requires torchrun with RANK, LOCAL_RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT")
     if not 0 < int(os.environ["MASTER_PORT"]) <= 65535:
-        raise RuntimeError("CUDA TP requires a resolved torchrun MASTER_PORT")
+        raise RuntimeError("Process TP requires a resolved torchrun MASTER_PORT")
     rank = int(os.environ["RANK"])
     if int(os.environ["WORLD_SIZE"]) != size or int(os.environ["LOCAL_RANK"]) != rank or not 0 <= rank < size:
-        raise RuntimeError("CUDA TP requires a single-host torchrun world matching TARGET_TP_SIZE")
+        raise RuntimeError("Process TP requires a single-host torchrun world matching TARGET_TP_SIZE")
     return rank
 
 
 def init_process_group_if_needed(size: int, gpus: list[int], *, device="cuda:0") -> int:
     """Bind an externally launched rank and initialize its accelerator collective."""
 
-    rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
-    local_rank = int(os.environ.get("LOCAL_RANK", rank))
     if size <= 1:
         return 0
     if not torch.distributed.is_available():
@@ -73,20 +79,12 @@ def init_process_group_if_needed(size: int, gpus: list[int], *, device="cuda:0")
     backend = {"cuda": "nccl", "npu": "hccl"}.get(device_type(device))
     if backend is None:
         raise ValueError(f"TP collective unsupported on {device}")
-    if backend == "nccl":
-        rank = local_rank = torchrun_rank(size)
-        if gpus != list(range(size)):
-            raise ValueError("CUDA TP expects visible ordinals 0..TP_SIZE-1. Select physical GPUs with CUDA_VISIBLE_DEVICES.")
+    rank = local_rank = torchrun_rank(size)
+    if gpus != list(range(size)):
+        raise ValueError("Process TP expects visible ordinals 0..TP_SIZE-1. Remap physical devices before launch.")
     runtime = accelerator_runtime(device)
-    if len(gpus) != size or len(set(gpus)) != size or not 0 <= local_rank < size:
-        raise ValueError(f"Invalid TP device list {gpus} or local rank {local_rank} for size {size}")
+    runtime.set_device(gpus[local_rank])
     if not torch.distributed.is_initialized():
-        needed = ("MASTER_ADDR", "MASTER_PORT", "RANK", "LOCAL_RANK", "WORLD_SIZE")
-        if any(name not in os.environ for name in needed) or int(os.environ["WORLD_SIZE"]) != size:
-            raise RuntimeError(
-                "TP requires a torchrun environment whose WORLD_SIZE matches TARGET_TP_SIZE"
-            )
-        runtime.set_device(gpus[local_rank])
         torch.distributed.init_process_group(
             backend=backend, rank=rank, world_size=size, timeout=timedelta(minutes=3),
         )
@@ -118,8 +116,10 @@ def memory_snapshot(gpus: list[int], *, device="cuda:0") -> dict[str, Any]:
     return result
 
 
-def target_npu_indices(device, devices=()):
+def target_npu_indices(device, devices=(), gpus=()):
     from .gpu_device_mapping import resolve_npu_indices
+    if not devices and device_type(device) == "npu" and len(gpus) > 1:
+        devices = [f"npu:{gpu}" for gpu in gpus]
     return [index for shard in (devices or (device,)) for index in resolve_npu_indices(shard)]
 
 
@@ -130,7 +130,8 @@ def target_tp_metrics(model, size, gpus):
     return {
         "size": size, "gpus": gpus,
         **({"npu_transfer": model.transfer_mode} if local_npu and hasattr(model, "transfer_mode") else {}),
-        "npu_indices": target_npu_indices(model.device, getattr(model, "tp_devices", ())),
+        **({"npu_transfer": "hccl"} if size > 1 and device_type(model.device) == "npu" and not local_npu else {}),
+        "npu_indices": target_npu_indices(model.device, getattr(model, "tp_devices", ()), gpus),
         "max_memory": memory_snapshot(
             [model.device.index] if getattr(model, "_fastsd_cuda_tp_size", 1) > 1 else gpus,
             device=model.device),

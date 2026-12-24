@@ -333,7 +333,13 @@ N1_PY="${N1_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 LOCAL_PY="${LOCAL_PY:-/home/zhangh/venvs/fastsd_cpu/bin/python}"
 GPU_PY="${GPU_PY:-/home/hdd/zhangh/envs/new_fastsd/bin/python}"
 TARGET_TP_GPUS="${TARGET_TP_GPUS:-${TARGET_GPU:-}}"
-if (( NPU_CONTROLLER )); then TARGET_TP_GPUS="${TARGET_TP_GPUS:-0}"; fi
+if (( NPU_CONTROLLER )) && [[ -z "$TARGET_TP_GPUS" ]]; then
+  if (( ${TARGET_TP_SIZE:-1} > 1 )); then
+    TARGET_TP_GPUS="$(seq -s, 0 $(( ${TARGET_TP_SIZE:-1} - 1 )))"
+  else
+    TARGET_TP_GPUS=0
+  fi
+fi
 TARGET_GPU="$TARGET_TP_GPUS"
 TARGET_MIN_FREE_MB="${TARGET_MIN_FREE_MB:-20000}"
 COLLECT_RETRIES="${COLLECT_RETRIES:-5}"
@@ -610,7 +616,9 @@ case "$TARGET_BACKEND" in
   *) log "unknown TARGET_BACKEND: $TARGET_BACKEND"; exit 2 ;;
 esac
 TP_MASTER_PORT="${TP_MASTER_PORT:-0}"
-if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+PROCESS_TP=0
+if [[ "$TARGET_BACKEND" == cuda || "${FASTSD_NPU_TP_TRANSFER:-hccl}" == hccl ]] && (( TARGET_TP_SIZE > 1 )); then
+  PROCESS_TP=1
   [[ "$TP_MASTER_PORT" =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( TP_MASTER_PORT <= 65535 )) ||
     cli_error 'TP master port must be an integer between 0 and 65535'
 fi
@@ -810,7 +818,7 @@ print_run_plan() {
       printf 'batch_planner=%s kv_restore_mode=%s\n' "$planner" "$restore"
     fi
   fi
-  if [[ "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
+  if (( PROCESS_TP )); then
     printf 'target_launcher=torchrun --nproc_per_node=%s --master_addr=127.0.0.1 --master_port=%s' \
       "$TARGET_TP_SIZE" "$TP_MASTER_PORT"
     if [[ "$TP_MASTER_PORT" == 0 ]]; then
@@ -913,6 +921,8 @@ model_hint="${model_hint##*/}"
 target_launch_error=''
 if (( MINDIE )); then
   : # The deployed service owns its model, TP and attention configuration.
+elif (( PROCESS_TP )) && [[ "$TARGET_BACKEND" == npu && ( "$TARGET_ATTENTION_BACKEND" == npu_fused_paged || "$TARGET_COMPILE" != eager || "${FINAL_METHOD:-}" == fastsd_prefetch_driven ) ]]; then
+  target_launch_error='HCCL TP requires eager varlen without prefetch_driven. Set FASTSD_NPU_TP_TRANSFER=sync for single-process TP.'
 elif [[ "${FINAL_METHOD:-}" =~ ^(fastsd_prefetch_driven|fastsd_kv_budget(_lru|_random)?)$ && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
   target_launch_error="$FINAL_METHOD supports Ascend TP and single-device CUDA"
 elif [[ "$TARGET_ATTENTION_BACKEND" == flash_attn_paged && "$TARGET_BACKEND" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
@@ -1408,7 +1418,7 @@ start_target() {
   TARGET_LOG="$GPU_EXP_ROOT/logs/${run}.target.log"
   launch_job "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$TARGET_STATE" "$TARGET_LOG" env \
     NODE2_PY="$GPU_PY" TARGET_GPU="$TARGET_GPU" TARGET_TP_SIZE="$TARGET_TP_SIZE" TARGET_TP_GPUS="$TARGET_TP_GPUS" \
-    FASTSD_NPU_TP_TRANSFER="${FASTSD_NPU_TP_TRANSFER:-event}" TP_MASTER_PORT="$TP_MASTER_PORT" \
+    FASTSD_NPU_TP_TRANSFER="${FASTSD_NPU_TP_TRANSFER:-hccl}" TP_MASTER_PORT="$TP_MASTER_PORT" \
     TARGET_MODEL_NODE2="$target_model" TARGET_BACKEND="$TARGET_BACKEND" FASTSD_TARGET_DEVICE="$target_device" "${visibility[@]}" \
     TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" TARGET_COMPILE="$TARGET_COMPILE" \
     AR_PREFILL_CHUNK_TOKENS="$AR_PREFILL_CHUNK_TOKENS" \

@@ -1,4 +1,4 @@
-"""Execute the HTTP owner's batches on every CUDA tensor-parallel rank."""
+"""Execute the HTTP owner's batches on every tensor-parallel rank."""
 
 from datetime import timedelta
 import itertools
@@ -8,6 +8,7 @@ import time
 import torch
 import torch.distributed as dist
 
+from .runtime import accelerator_runtime
 from .cache_protocol import CacheSnapshot
 from .cache_transfer import CacheTransferManager
 from .kvcache_batching import KVCacheModel_batching
@@ -24,18 +25,18 @@ class CudaTPService:
         self.lock = threading.Lock()
         self.failed = False
         # Commands carry small CPU metadata. The control group can wait during
-        # an idle HTTP period without consuming a CUDA stream or NCCL timeout.
+        # an idle HTTP period without consuming an accelerator stream or collective timeout.
         self.commands = dist.new_group(backend="gloo", timeout=timedelta(hours=24))
         ready = torch.ones(1, dtype=torch.int32, device=self.device)
         dist.all_reduce(ready)
         self.startup_collective = {"backend": dist.get_backend(), "all_reduce_sum": int(ready.item())}
         if self.startup_collective["all_reduce_sum"] != self.size:
-            raise RuntimeError("CUDA TP all_reduce failed during startup")
+            raise RuntimeError("Distributed TP all_reduce failed during startup")
         self.forwards = 0
 
     def send(self, operation, *args):
         if self.failed:
-            raise RuntimeError("CUDA TP execution already failed")
+            raise RuntimeError("Distributed TP execution already failed")
         with self.lock:
             try:
                 dist.broadcast_object_list([(operation, args)], src=0, group=self.commands)
@@ -47,7 +48,7 @@ class CudaTPService:
                 *, is_prefill=False, sample_next=True, prefetched=None, cache_only=False, logit_lengths=None):
         lengths = [res.numel() for res in residuals]
         if any(length <= 0 for length in lengths):
-            raise ValueError("CUDA TP requires nonempty forward residuals")
+            raise ValueError("Distributed TP requires nonempty forward residuals")
         caches = manager._past_key_values
         prefetched = prefetched or {}
         rows = [(pid, length, int(caches[pid].get_seq_length()) if pid in caches else 0,
@@ -78,7 +79,8 @@ class CudaTPService:
         manager.vocab_size = self.model.config.vocab_size
         manager.bounded_probabilities = True
         caches = manager._past_key_values
-        stream = torch.cuda.current_stream(self.device)
+        runtime = accelerator_runtime(self.device) or torch.cuda
+        stream = runtime.current_stream(self.device)
         transfers = CacheTransferManager(self.device, warmup_pool=False,
                                          pinned_pool_bytes=int(args.pinned_pool_mb) * 1024 ** 2)
         prefetch = CudaH1Copy(self.device)
@@ -158,7 +160,7 @@ class CudaTPService:
                             continue
                         cache = caches[pid]
                         if int(cache.get_seq_length()) < length:
-                            raise RuntimeError(f"CUDA TP cache for {pid!r} is shorter than {length}")
+                            raise RuntimeError(f"Distributed TP cache for {pid!r} is shorter than {length}")
                         if candidate is not None and candidate.tp_ticket_id == ticket_id:
                             stream.wait_event(candidate.copy_done)
                             cache = prefetch.consume(candidate, stream)
@@ -177,7 +179,7 @@ class CudaTPService:
                     for lease in leases:
                         transfers.release_consumer(lease, compute_stream=stream)
             else:
-                raise RuntimeError(f"Unknown CUDA TP command {operation!r}")
+                raise RuntimeError(f"Unknown Distributed TP command {operation!r}")
         for ticket in [*retired, *candidates.values()]:
             prefetch.finish(ticket)
             prefetch.release(ticket)
@@ -186,8 +188,8 @@ class CudaTPService:
         dist.gather_object({"rank": self.rank, "device": str(self.device), "forwards": self.forwards,
                             "h2d_bytes": transfers.metrics["h2d_bytes"] + prefetch_bytes,
                             "d2h_bytes": transfers.metrics["d2h_bytes"], "prefetch_bytes": prefetch_bytes,
-                            "max_memory_allocated": torch.cuda.max_memory_allocated(self.device),
-                            "max_memory_reserved": torch.cuda.max_memory_reserved(self.device)},
+                            "max_memory_allocated": runtime.max_memory_allocated(self.device),
+                            "max_memory_reserved": runtime.max_memory_reserved(self.device)},
                            dst=0, group=self.commands)
 
 

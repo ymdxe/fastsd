@@ -15,7 +15,7 @@ from src.gpu_device_mapping import npu_smi_chip_map, resolve_npu_indices, resolv
 from src.gpu_energy import read_npu_metric
 from src.runtime import accelerator_runtime, is_device_oom, synchronize
 from src.scheduler_runtime import set_thread_device
-from src.tp_runtime import configured_tp, init_process_group_if_needed
+from src.tp_runtime import configured_tp, init_process_group_if_needed, target_npu_indices, uses_process_tp
 
 
 class NPUAttentionContractTests(unittest.TestCase):
@@ -275,6 +275,43 @@ class NPURuntimeTests(unittest.TestCase):
             backend.device_count.return_value = 1
             with self.assertRaisesRegex(RuntimeError, "outside the visible NPU device set"):
                 configured_tp(arguments)
+
+    def test_npu_tp_defaults_to_hccl_and_maps_both_ranks(self):
+        with patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "5,7"}, clear=True):
+            self.assertTrue(uses_process_tp(2, "npu:0"))
+            self.assertFalse(uses_process_tp(1, "npu:0"))
+            self.assertEqual(target_npu_indices("npu:0", gpus=[0, 1]), [5, 7])
+            for mode in ("event", "sync"):
+                os.environ["FASTSD_NPU_TP_TRANSFER"] = mode
+                self.assertFalse(uses_process_tp(2, "npu:0"))
+                self.assertTrue(uses_process_tp(2, "cuda:0"))
+            os.environ["FASTSD_NPU_TP_TRANSFER"] = "invalid"
+            with self.assertRaises(ValueError):
+                uses_process_tp(2, "npu:0")
+
+    def test_npu_peer_loads_native_tp_plan_on_its_own_device(self):
+        from src import engine
+
+        worker = SimpleNamespace(args=SimpleNamespace(target_attention_backend="npu_fused_varlen"))
+        attn = SimpleNamespace(head_dim=8, q_proj=torch.nn.Linear(32, 16), k_proj=torch.nn.Linear(32, 8))
+        model = SimpleNamespace(device="npu:1", model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)]),
+                                config=SimpleNamespace(num_attention_heads=4, num_key_value_heads=2))
+        with (patch.dict(os.environ, FASTSD_NPU_TP_TRANSFER="hccl"),
+              patch.object(engine, "configured_tp", return_value=(2, [0, 1])),
+              patch.object(engine, "accelerator_runtime") as runtime,
+              patch.object(engine, "init_process_group_if_needed", return_value=1) as init,
+              patch.object(engine, "supports_varlen_model", return_value=True),
+              patch.object(engine, "torch", device=str),
+              patch.object(engine.AutoModelForCausalLM, "from_pretrained") as load,
+              patch("src.cuda_tp_service.CudaTPService") as service):
+            load.return_value.eval.return_value = model
+            result = engine.Decoding._load_target_model_for_service(worker, "/mock-model", "npu:0")
+            init.assert_called_once_with(2, [0, 1], device="npu:0")
+            runtime.return_value.set_device.assert_not_called()
+            self.assertEqual(load.call_args.kwargs["tp_plan"], "auto")
+            self.assertNotIn("device_map", load.call_args.kwargs)
+            service.assert_called_once_with(model)
+            self.assertEqual(result._fastsd_cuda_tp_size, 2)
 
     def test_hccl_runtime_binds_local_rank_and_checks_world_size(self):
         backend = Mock()

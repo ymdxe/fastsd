@@ -64,7 +64,7 @@ import requests
 
 from .energy_meter import EnergyControlService, EnergyServiceConfig
 from .gpu_device_mapping import resolve_target_nvml_gpu_indices
-from .tp_runtime import configured_tp, init_process_group_if_needed, target_npu_indices, target_tp_metrics
+from .tp_runtime import uses_process_tp, configured_tp, init_process_group_if_needed, target_npu_indices, target_tp_metrics
 from .fastsd_scheduler import (
     AdmissionPlan,
     cost_features,
@@ -229,7 +229,8 @@ class Decoding(ABC):
     def _load_target_model_for_service(self, model_path: str, device: str):
         tp_size, tp_gpus = configured_tp(self.args)
         runtime = accelerator_runtime(device)
-        if runtime is not None and (tp_size == 1 or device_type(device) == "npu"):
+        process_tp = uses_process_tp(tp_size, device)
+        if runtime is not None and not process_tp:
             runtime.set_device(device)
         quant_config = os.path.join(model_path, "quantize_config.json")
         if os.path.exists(quant_config):
@@ -249,7 +250,7 @@ class Decoding(ABC):
                 use_triton=False,
             )
 
-        if tp_size > 1 and device_type(device) == "npu":
+        if tp_size > 1 and not process_tp:
             from .npu_tensor_parallel import NpuQwen3TensorParallel
 
             if getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
@@ -267,15 +268,23 @@ class Decoding(ABC):
             parallel.probe()
             return parallel
         if tp_size > 1:
+            from .attention_backend import PAGED_BACKENDS
             from .cuda_tp_service import CudaTPService
 
             if getattr(self.args, "kv_batch_mode", "varlen") != "varlen":
-                raise ValueError("CUDA TP requires --kv_batch_mode varlen")
+                raise ValueError("Process TP requires --kv_batch_mode varlen")
             if (getattr(self.args, "kv_residency_budget_mb", 0) > 0 and getattr(self.args, "kv_prefetch", False)
                     and getattr(self.args, "kv_prefetch_implementation", "h1") != "h1"):
-                raise ValueError("CUDA TP requires H1 for asynchronous KV prefetch")
+                raise ValueError("Process TP requires H1 for asynchronous KV prefetch")
+            if device_type(device) == "npu" and (
+                getattr(self.args, "target_attention_backend", None) in PAGED_BACKENDS
+                or getattr(self.args, "target_compile", "eager") != "eager"
+                or getattr(self.args, "server_sched_mode", None) == "prefetch_driven"
+            ):
+                raise ValueError("HCCL TP requires eager varlen without prefetch_driven. "
+                                 "Set FASTSD_NPU_TP_TRANSFER=sync for single-process TP.")
             local_rank = init_process_group_if_needed(tp_size, tp_gpus, device=device)
-            local_device = f"cuda:{tp_gpus[local_rank]}"
+            local_device = f"{device_type(device)}:{tp_gpus[local_rank]}"
             # Some supported Transformers versions silence nonzero ranks
             # during TP loading. Restore streams for actionable worker errors.
             stdout, stderr = sys.stdout, sys.stderr
@@ -289,14 +298,14 @@ class Decoding(ABC):
                 sys.stdout, sys.stderr = stdout, stderr
             if (not supports_varlen_model(model) or model.device != torch.device(local_device)
                     or model.config.num_attention_heads % tp_size or model.config.num_key_value_heads % tp_size):
-                raise ValueError("CUDA TP needs a supported full-attention model with evenly divisible Q and KV heads")
+                raise ValueError("Process TP needs a supported full-attention model with evenly divisible Q and KV heads")
             attention = model.model.layers[0].self_attn
             for projection, total_heads in ((attention.q_proj, model.config.num_attention_heads),
                                             (attention.k_proj, model.config.num_key_value_heads)):
                 weight = projection.weight
                 local_weight = weight.to_local() if hasattr(weight, "to_local") else weight
                 if local_weight.shape[0] * tp_size != total_heads * attention.head_dim:
-                    raise RuntimeError("Transformers did not shard the attention projections for CUDA TP")
+                    raise RuntimeError("Transformers did not shard the attention projections for Process TP")
             model._fastsd_cuda_tp_size = tp_size
             self._cuda_tp = CudaTPService(model)
             return model
@@ -1131,7 +1140,7 @@ class Decoding(ABC):
             "ar_sampling": "greedy", "kv_eos_releases": 0,
             "target_attention_backend": self.args.target_attention_backend if use_varlen else None,
             "target_device": str(model_device), "target_dtype": str(target_model.dtype),
-            "target_npu_indices": target_npu_indices(model_device, tp_devices),
+            "target_npu_indices": target_npu_indices(model_device, tp_devices, tp_gpus),
         }
         if paged_pool is not None:
             metrics.update(kv_block_tokens=paged_pool.block_tokens, kv_pool_bytes=kv_budget_bytes,
@@ -1762,7 +1771,7 @@ class Decoding(ABC):
         if paged:
             scheduler_metrics.update(kv_block_tokens=paged_pool.block_tokens,
                                      kv_pool_bytes=paged_pool.capacity * paged_pool.block_bytes)
-        scheduler_metrics["target_npu_indices"] = target_npu_indices(target_model.device, tp_devices)
+        scheduler_metrics["target_npu_indices"] = target_npu_indices(target_model.device, tp_devices, tp_gpus)
         scheduler_metrics["target_model"] = str(self.args.target_model)
         task_queues = SchedulerQueues(scheduler_metrics)
         work_items = {}

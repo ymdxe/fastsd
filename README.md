@@ -35,6 +35,21 @@ FastSD 是一个面向云边协同的投机解码研究项目。边缘端运行�
 
 worker 创建 `CloudTargetWorker`，加载 tokenizer，再进入 `Decoding.run_target_process_batching()`。该循环加载 Target 模型，初始化按会话隔离的 KV Cache、任务队列、调度状态和预加载逻辑。HTTP 服务与模型执行位于不同进程，通过队列交换请求和结果。
 
+### 昇腾 910B 双卡 TP
+
+FastSD 的 910B 双卡服务默认使用 `FASTSD_NPU_TP_TRANSFER=hccl`。
+`serve.sh` 用 torchrun 启动两个 rank，Transformers 的 `tp_plan="auto"` 负责 Qwen3 分片。
+每个 rank 保存本地 KV，Gloo 传递调度命令，HCCL 负责张量通信。使用 eager 和
+`npu_fused_varlen` 或 `sdpa_per_sequence`。分页注意力、TorchAir 和
+`prefetch_driven` 仍需显式设置 `FASTSD_NPU_TP_TRANSFER=sync` 使用旧单进程实现。
+
+在 910B 主机上用小型随机 Qwen3 验证单卡与双卡的贪心输出和两卡 forward 次数。
+将 `0,1` 换成物理卡号，输出目录须尚未创建。
+
+```bash
+python scripts/zjh_ab/check_cuda_tp.py --backend npu --gpus 0,1 --waves 1 --output /tmp/fastsd-hccl-check
+```
+
 ### 边缘端
 
 `edge/edge.py` 先解析服务地址、GPU 分配等边缘参数，再调用公共参数解析器。`EdgeRunner` 加载 tokenizer 和数据，`eval()` 根据 `num_drafts` 启动多个 Draft 进程。

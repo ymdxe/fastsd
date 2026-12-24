@@ -25,7 +25,7 @@ from src.util import parse_arguments
 from src.request_validation import canonicalize_request
 from src.idempotency import IdempotencyCache, IdempotencyConflict
 from src.run_artifacts import replace_json
-from src.tp_runtime import torchrun_rank
+from src.tp_runtime import torchrun_rank, uses_process_tp
 import uvicorn
 import time
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
@@ -375,7 +375,7 @@ def _worker_entry(args, req_q: mp.Queue, resp_q: mp.Queue) -> None:
     Worker 进程入口（必须是模块级函数，便于 spawn 模式 pickle）。
     """
     mode = os.environ.get("FASTSD_TARGET_MODE", "speculative").lower()
-    cuda_tp = _uses_cuda_tp(args)
+    cuda_tp = _uses_process_tp(args)
     worker = None
     try:
         # The controller owns worker shutdown through the queue sentinel.  A
@@ -1261,11 +1261,11 @@ def _shutdown_worker_process(drain_timeout=30) -> None:
     _worker_lifecycle("worker_joined", child_pid=proc.pid, exitcode=proc.exitcode)
 
 
-def _uses_cuda_tp(args):
+def _uses_process_tp(args):
     device = getattr(args, "target_device", "cuda:0")
     if not device or device == "cuda:0":
         device = os.environ.get("FASTSD_TARGET_DEVICE", "cuda:0")
-    return int(getattr(args, "target_tp_size", 1)) > 1 and str(device).split(":", 1)[0] == "cuda"
+    return uses_process_tp(int(getattr(args, "target_tp_size", 1)), device)
 
 
 def _run_tp_peer(args):
@@ -1296,7 +1296,7 @@ def main() -> None:
     global _draft_work_queue, _validate_chain
     args = parse_arguments()
     _validate_chain = args.validate_chain
-    cuda_tp = _uses_cuda_tp(args)
+    cuda_tp = _uses_process_tp(args)
     if cuda_tp and torchrun_rank(args.target_tp_size) != 0:
         _run_tp_peer(args)
         return

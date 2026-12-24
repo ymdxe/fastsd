@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the FastSD CUDA TP HTTP path with a deterministic local Qwen3."""
+"""Validate the FastSD CUDA/NPU TP HTTP path with a deterministic local Qwen3."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -49,14 +49,14 @@ def request(port, route, data=None, timeout=60):
 
 
 @contextmanager
-def serve(output, size, batch, physical, cpu_test, mode="fastsd", budget=0):
+def serve(output, size, batch, physical, cpu_test, backend, mode="fastsd-kv-budget", budget=0):
     run = output / f"{mode}-tp{size}-batch{batch}-kv{budget}"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(os.environ, NODE2_PY=sys.executable, TARGET_TP_SIZE=str(size),
-               TARGET_TP_GPUS=",".join(physical[:size]), TARGET_BACKEND="cuda",
-               FASTSD_TARGET_DEVICE="cuda:0", TARGET_ATTENTION_BACKEND="sdpa_per_sequence",
+               TARGET_TP_GPUS=",".join(physical[:size]), TARGET_BACKEND=backend,
+               FASTSD_TARGET_DEVICE=f"{backend}:0", TARGET_ATTENTION_BACKEND="sdpa_per_sequence",
                TARGET_MODEL_NODE2=str(output / "model"), DRAFT_MODEL=str(output / "model"),
                EXP_ROOT=str(output), RUN_NAME=run.name, FASTSD_FINAL_METRICS="0",
                FASTSD_FINAL_TRACE_DIR=str(run / "target" / "final_trace"),
@@ -67,6 +67,8 @@ def serve(output, size, batch, physical, cpu_test, mode="fastsd", budget=0):
                KV_PREFETCH_IMPLEMENTATION="h1", CLOUD_SERVICE_HOST="127.0.0.1",
                CLOUD_SERVICE_PORT=str(port), OMP_NUM_THREADS="1",
                TP_MASTER_PORT=os.environ.get("TP_MASTER_PORT", "0"))
+    if backend == "npu":
+        env.update(ASCEND_RT_VISIBLE_DEVICES=env["TARGET_TP_GPUS"], FASTSD_NPU_TP_TRANSFER="hccl")
     if cpu_test:
         # Keep the launcher unchanged. These shims substitute the CPU test
         # entry for the model process, including the torchrun spawn workers.
@@ -178,13 +180,23 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new results directory")
     parser.add_argument("--waves", type=int, default=3, help="measured waves per batch size")
     parser.add_argument("--cpu-test", action="store_true", help="exercise the test-only Gloo adapter")
+    parser.add_argument("--backend", choices=("cuda", "npu"), default="cuda")
     args = parser.parse_args()
+    if args.cpu_test and args.backend != "cuda":
+        parser.error("--cpu-test uses the CUDA test adapter")
+    collective = "gloo" if args.cpu_test else ("hccl" if args.backend == "npu" else "nccl")
     physical = args.gpus.split(",")
     if len(physical) != 2 or len(set(physical)) != 2 or not all(p.isdecimal() for p in physical):
         parser.error("--gpus must contain two distinct physical GPU indices")
     if args.waves <= 0:
         parser.error("--waves must be positive")
-    if not args.cpu_test:
+    if args.backend == "npu":
+        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = args.gpus
+        import torch
+        import torch_npu
+        if torch.npu.device_count() != 2:
+            parser.error("two visible Ascend NPUs required")
+    elif not args.cpu_test:
         os.environ.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=args.gpus)
         import torch
         if torch.cuda.device_count() != 2:
@@ -195,7 +207,7 @@ def main():
     output.mkdir(parents=True)
     write_checkpoint(output / "model")
     prompt = [3, 5, 7, 9] * 5
-    with serve(output, 1, 16, physical, args.cpu_test) as (port, _):
+    with serve(output, 1, 16, physical, args.cpu_test, args.backend) as (port, _):
         reference, _ = speculative_request(port, "reference", prompt)
         accepted_reference, _ = speculative_request(port, "accepted", prompt, first_draft=reference[0][1])
         assert accepted_reference[0][0] > len(prompt)
@@ -206,7 +218,7 @@ def main():
         writer.writeheader()
         for batch in (16, 32):
             measurements = []
-            with serve(output, 2, batch, physical, args.cpu_test) as (port, target):
+            with serve(output, 2, batch, physical, args.cpu_test, args.backend) as (port, target):
                 assert speculative_request(port, "reference", prompt)[0] == reference
                 assert speculative_request(port, "accepted", prompt, first_draft=reference[0][1])[0] == accepted_reference
                 offered = 2 * batch
@@ -219,13 +231,13 @@ def main():
                         elapsed = time.monotonic() - started
                         assert all(result == reference for result, _ in responses)
                         tokens = sum(count for _, count in responses)
-                        measurements.append(dict(backend="gloo" if args.cpu_test else "nccl",
+                        measurements.append(dict(backend=collective,
                             tp_size=2, batch_size=batch, wave=wave, requests=offered, generated_tokens=tokens,
                             seconds=elapsed, requests_per_s=offered / elapsed, output_tokens_per_s=tokens / elapsed))
             tp = scheduler_metrics(target)["target_tp"]
             peer, = tp["worker_ranks"]
             assert peer["rank"] == 1 and peer["forwards"] == tp["rank0_forwards"] >= 8, tp
-            assert tp["startup_collective"] == {"backend": "gloo" if args.cpu_test else "nccl",
+            assert tp["startup_collective"] == {"backend": collective,
                                                 "all_reduce_sum": 2}, tp
             max_batch = largest_batch(target)
             print(f"TP=2 batch cap {batch}, largest scheduled batch {max_batch}, peer forwards {peer['forwards']}")

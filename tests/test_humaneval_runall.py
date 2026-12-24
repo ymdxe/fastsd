@@ -62,7 +62,10 @@ class HumanEvalRunallTests(unittest.TestCase):
         self.assertIn("gpu=5,7 tp=2", plan)
         self.assertIn("target_backend=npu", plan)
         self.assertNotIn("target_launch_blocked", plan)
-        self.assertNotIn("target_launcher=torchrun", plan)
+        self.assertIn("target_launcher=torchrun --nproc_per_node=2", plan)
+        legacy = subprocess.check_output([*command, "--target-backend", "npu", "--plan"],
+                                         env=dict(env, FASTSD_NPU_TP_TRANSFER="sync"), text=True)
+        self.assertNotIn("target_launcher=torchrun", legacy)
 
     def test_qwen32b_plan_accepts_cuda_tensor_parallel_devices(self):
         env = {"PATH": os.environ["PATH"], "TARGET_BACKEND": "cuda", "TARGET_TP_SIZE": "2",
@@ -473,6 +476,21 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
                     self.assertEqual("--rdzv_endpoint=127.0.0.1:0" in flags, port == "0")
                     self.assertIn("cloud/cloud_service.py", flags)
                     self.assertEqual(flags[flags.index("--target_tp_gpus") + 1], "0,1")
+
+    def test_serve_npu_tp_uses_torchrun_with_visible_ordinals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = Path(directory) / "torchrun"
+            launcher.write_text('#!/bin/bash\nprintf "%s\\n" "$ASCEND_RT_VISIBLE_DEVICES" "$FASTSD_TARGET_DEVICE" "$TARGET_TP_GPUS" "$@"\n')
+            launcher.chmod(0o755)
+            python = Path(directory) / "python"
+            python.symlink_to(sys.executable)
+            env = dict(PATH=os.environ["PATH"], NODE2_PY=str(python), POWER_MONITOR="0",
+                       EXP_ROOT=directory, TARGET_BACKEND="npu", TARGET_TP_SIZE="2", TARGET_TP_GPUS="5,7")
+            flags = subprocess.check_output(["bash", SCRIPTS / "serve.sh", "fastsd"],
+                                            env=env, text=True).splitlines()
+            self.assertEqual(flags[:3], ["5,7", "npu:0", "0,1"])
+            self.assertIn("--nproc_per_node=2", flags)
+            self.assertIn("cloud/cloud_service.py", flags)
 
     def test_serve_npu_backend_passes_npu_device_to_cloud(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -139,9 +139,9 @@ if [[ "$CASE" == vllm-ar ]]; then
 fi
 
 TARGET_LAUNCH=("$NODE2_PY")
-if [[ "${TARGET_BACKEND:-cuda}" == cuda ]] && (( TARGET_TP_SIZE > 1 )); then
-  if [[ "$FASTSD_TARGET_DEVICE" != cuda:0 ]]; then
-    echo 'CUDA TP requires FASTSD_TARGET_DEVICE=cuda:0 after device remapping' >&2
+if (( TARGET_TP_SIZE > 1 )) && [[ "${TARGET_BACKEND:-cuda}" == cuda || "${FASTSD_NPU_TP_TRANSFER:-hccl}" == hccl ]]; then
+  if [[ "$FASTSD_TARGET_DEVICE" != "${TARGET_BACKEND:-cuda}:0" ]]; then
+    echo 'TP requires logical device 0 after device remapping' >&2
     exit 2
   fi
   TP_MASTER_PORT="${TP_MASTER_PORT:-0}"
