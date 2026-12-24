@@ -12,8 +12,7 @@ et `$FASTSD_EXP` to the local fastsd experiment root, then run this command. The
 
 ```powershell
 & (Join-Path $FASTSD_EXP '.sched-test-env\Scripts\python.exe') -m unittest tests.test_validate_fused tests.test_predicted_pool tests.test_npu_runtime
-```
-Result: `Ran 51 tests in 6.378s`, `OK (skipped=6)` for the focused suites. Adding `tests.test_final_campaign` is blocked on Windows because that module imports POSIX-only `fcntl`, so it must be run on Linux/NPU CPU-only staging. Python compilation passed for the modified Python files. `bash -n` passed for `runall_five.sh`, `client.sh`, `serve.sh`, and `ssh_tunnel_guard.sh` after LF normalization. The venv has no `pytest` module, so the unittest command is the available equivalent.
+```\n\nResult: `Ran 51 tests in 6.378s`, `OK (skipped=6)` for the focused suites. Adding `tests.test_final_campaign` is blocked on Windows because that module imports POSIX-only `fcntl`, so it must be run on Linux/NPU CPU-only staging. Python compilation passed for the modified Python files. `bash -n` passed for `runall_five.sh`, `client.sh`, `serve.sh`, and `ssh_tunnel_guard.sh` after LF normalization. The venv has no `pytest` module, so the unittest command is the available equivalent.
 
 ## Cluster and transport gate
 
@@ -68,7 +67,7 @@ python scripts/zjh_ab/final_campaign.py four_methods --plan --config configs/eva
 python scripts/zjh_ab/final_campaign.py four_methods --plan --config configs/evaluation/fastsd_phase1.json --workload M4 --method target_only --method standard_sd --method specedge_validate --method fastsd --arrival 0.16 --kv-budget-mb 5120 --batch-size 32 --token-budget 4096 --gamma-policy '{"default":8,"nodes":{"node1":2,"node2":4,"node3":8}}' --draft-split 4,4,8,0 --measurement-mode snapshot --duration-s 600 --warmup-s 60 --max-round-s 900 --snapshot-lookback-s 600
 ```
 
-For the Standard SD row, add `BATCH_SIZE=1 EDGE_BATCH_SIZE=1` to the environment before running that row. Phase A is 16 windows, about 2 h 40 min of measured time at 600 s each. Setup, model loading, readiness, and cleanup make a realistic estimate 3.5ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ4.5 h when the cards are available.
+For the Standard SD row, add `BATCH_SIZE=1 EDGE_BATCH_SIZE=1` to the environment before running that row. Phase A is 16 windows, about 2 h 40 min of measured time at 600 s each. Setup, model loading, readiness, and cleanup make a realistic estimate 3.5ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“4.5 h when the cards are available.
 
 Phase B runs only C2 and C4 ablations:
 
@@ -77,7 +76,7 @@ python scripts/zjh_ab/final_campaign.py four_methods --plan --config configs/eva
 python scripts/zjh_ab/final_campaign.py four_methods --plan --config configs/evaluation/fastsd_phase1.json --workload M4 --method fastsd_noprefetch --method fastsd_fifo --arrival 0.16 --kv-budget-mb 5120 --batch-size 32 --token-budget 4096 --gamma-policy '{"default":8,"nodes":{"node1":2,"node2":4,"node3":8}}' --draft-split 4,4,8,0 --measurement-mode snapshot --duration-s 600 --warmup-s 60 --max-round-s 900 --snapshot-lookback-s 600
 ```
 
-Phase B is 4 windows, about 40 min measured and 1ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ1.5 h including setup. Total estimated active time is roughly 4.5ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ6 h, excluding NeuBox queue delay.
+Phase B is 4 windows, about 40 min measured and 1ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“1.5 h including setup. Total estimated active time is roughly 4.5ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“6 h, excluding NeuBox queue delay.
 
 SSH fallback uses the same commands with `DIRECT_TARGET=0`, `MANUAL_TUNNEL=0`, and the configured `GPU_HOST`, `N1_HOST`, `N2_HOST`, and `N3_HOST` SSH aliases. Do not use a direct command against port 8001 until firewalld has explicitly opened it.
 
