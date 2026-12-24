@@ -367,3 +367,30 @@ class ValidateIntegration(unittest.TestCase):
         prefetch.discard_candidates([2], wait=True)
         self.assertEqual(prefetch.reserved_bytes, 0)
         self.assertFalse(prefetch.tickets)
+
+    def test_h1_forward_abandonment_is_nonblocking_and_keeps_claimed_ticket(self):
+        residency = engine.CacheResidency()
+        cache = SimpleNamespace(get_seq_length=lambda: 4)
+        driver = Mock()
+        driver.ready.side_effect = lambda ticket: ticket.copy_done.is_set()
+        driver.copy_ms.return_value = 1.
+        prefetch = H1Prefetcher(residency=residency, manager=None, get_cache=lambda pid: cache,
+                                driver=driver, max_bytes=192, metrics={})
+        for pid in (1, 2):
+            snapshot = residency.snapshot_locked(pid, cache)
+            ticket = H1Ticket(pid, snapshot, object(), threading.Event(), None, 64,
+                              time.perf_counter(), state='copying', fenced=True)
+            prefetch.tickets[pid] = residency.candidates[pid] = ticket
+            prefetch.reserved_bytes += 64
+        prefetch.tickets[1].copy_done.set()
+        claimed = prefetch.claim(1, prefetch.tickets[1].snapshot)
+        self.assertIsNotNone(claimed)
+        abandoned = prefetch.abandon_unclaimed()
+        self.assertEqual(abandoned, 64)
+        self.assertIn(1, prefetch.tickets)
+        self.assertEqual(prefetch.tickets[1].state, 'claimed')
+        self.assertNotIn(2, residency.candidates)
+        self.assertEqual(prefetch.tickets[2].state, 'draining')
+        prefetch.tickets[2].copy_done.set()
+        prefetch.retire(prefetch.tickets[2])
+        self.assertEqual(prefetch.reserved_bytes, 64)

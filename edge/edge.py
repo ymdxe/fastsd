@@ -435,6 +435,7 @@ class EdgeClient:
         timing_priority: bool = False,
         clock_uncertainty_limit_ms: float = 10.0,
         clock_recovery_log: str | None = None,
+        simulated_transfer_delay_ms: float = 0.0,
     ):
         self.server_url = server_url.rstrip("/")
         self.timeout = timeout
@@ -450,6 +451,7 @@ class EdgeClient:
         self.clock_uncertainty_ns = 0
         self.clock_uncertainty_limit_ms = float(clock_uncertainty_limit_ms)
         self.clock_recovery_log = clock_recovery_log
+        self.simulated_transfer_delay_ms = max(0.0, float(simulated_transfer_delay_ms))
         self._clock_lock = threading.RLock()
         self._last_clock_calibration = {}
         self._clock_calibrated_at = None
@@ -566,6 +568,8 @@ class EdgeClient:
                 self._request_bytes += len(body)
                 self._rpc_count += 1
             try:
+                if self.simulated_transfer_delay_ms:
+                    time.sleep(self.simulated_transfer_delay_ms / 1000.0)
                 response = getattr(self, session_attr).post(
                     url, data=body, headers={"Content-Type": "application/json"},
                     timeout=self.timeout)
@@ -624,6 +628,8 @@ class EdgeClient:
 
     def health(self) -> Dict[str, Any]:
         url = f"{self.server_url}/health"
+        if self.simulated_transfer_delay_ms:
+            time.sleep(self.simulated_transfer_delay_ms / 1000.0)
         response = self.session.get(url, timeout=self.timeout)
         with self._stats_lock:
             self._response_bytes += len(response.content)
@@ -665,6 +671,8 @@ class EdgeClient:
         position = 0
         response_bytes = 0
         edge_send_time_ns = time.time_ns()
+        if self.simulated_transfer_delay_ms:
+            time.sleep(self.simulated_transfer_delay_ms / 1000.0)
         with self.session.post(f"{self.server_url}{path}", data=body,
                                headers={"Content-Type": "application/json"},
                                timeout=self.timeout, stream=True) as response:
@@ -1863,7 +1871,8 @@ class EdgeRunner(Decoding):
             client = MindIEClient(self.args.server_url, timeout=self.args.request_timeout,
                                   temperature=self.args.temp, top_k=self.args.top_k, top_p=self.args.top_p)
         else:
-            client = EdgeClient(self.args.server_url, timeout=self.args.request_timeout)
+            client = EdgeClient(self.args.server_url, timeout=self.args.request_timeout,
+                                simulated_transfer_delay_ms=getattr(self.args, "simulated_transfer_delay_ms", 0.0))
 
         def generate(prompt, task_id, seed, recorder=None):
             options = {"on_token": recorder.record} if recorder is not None else {}
@@ -1942,6 +1951,7 @@ class EdgeRunner(Decoding):
         client = EdgeClient(
             self.args.server_url,
             timeout=self.args.request_timeout,
+            simulated_transfer_delay_ms=getattr(self.args, "simulated_transfer_delay_ms", 0.0),
             clock_uncertainty_limit_ms=float(getattr(self.args, "timing_max_clock_uncertainty_ms", 100.0)),
         )
         try:
@@ -2491,6 +2501,7 @@ class EdgeRunner(Decoding):
         client = EdgeClient(
             self.args.server_url,
             timeout=self.args.request_timeout,
+            simulated_transfer_delay_ms=getattr(self.args, "simulated_transfer_delay_ms", 0.0),
             timing_priority=bool(
                 getattr(self.args, "enable_latency_priority", False)
                 and self.args.server_sched_mode == "fastsd"
@@ -3663,6 +3674,8 @@ def parse_edge_arguments() -> argparse.Namespace:
     edge_parser.add_argument("--dataset-assignment", choices=("replicate", "shard", "assign", "central"), default="shard")
     edge_parser.add_argument("--server_url", type=str, default="http://127.0.0.1:8001")
     edge_parser.add_argument("--request_timeout", type=float)
+    edge_parser.add_argument("--simulated_transfer_delay_ms", type=float,
+                             default=float(os.environ.get("FASTSD_SIMULATED_TRANSFER_DELAY_MS", "0")))
     edge_parser.add_argument("--edge_gpu_start", type=int, default=0)
     edge_parser.add_argument("--edge_gpus", type=int, default=1)
     edge_parser.add_argument("--edge_backend", choices=("cuda", "npu"), default="cuda")
@@ -3694,6 +3707,7 @@ def parse_edge_arguments() -> argparse.Namespace:
 
     base_args.server_url = edge_args.server_url
     base_args.request_timeout = edge_args.request_timeout
+    base_args.simulated_transfer_delay_ms = edge_args.simulated_transfer_delay_ms
     base_args.edge_gpu_start = edge_args.edge_gpu_start
     base_args.edge_gpus = edge_args.edge_gpus
     base_args.edge_backend = edge_args.edge_backend

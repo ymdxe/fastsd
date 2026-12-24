@@ -536,6 +536,19 @@ class H1Prefetcher:
                 break
         return discarded
 
+    def abandon_unclaimed(self):
+        """Drop the previous lookahead without waiting on its DMA fences.
+
+        Claimed tickets belong to the admitted forward and are left intact.
+        Unclaimed tickets are unpublished immediately.  A copy that is still
+        in flight remains in ``draining`` until its completion event fires, so
+        its destination and reservation cannot be released early.
+        """
+        with self.lock:
+            pids = [pid for pid, ticket in self.tickets.items()
+                    if ticket.state not in {"claimed", "reclaiming"}]
+        return self.discard_candidates(pids, wait=False, demand=False)
+
     def reclaim_paged_candidates(self, pool, demand, protected):
         """Release unmatched speculative pages when a real batch needs them."""
         protected = set(protected)

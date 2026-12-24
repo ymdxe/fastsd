@@ -411,6 +411,8 @@ SSH_CHECK_SSHD="${SSH_CHECK_SSHD:-1}"
 SSH_MIN_MAXSTARTUPS="${SSH_MIN_MAXSTARTUPS:-5}"
 SSH_MIN_MAXSESSIONS="${SSH_MIN_MAXSESSIONS:-4}"
 MANUAL_TUNNEL="${MANUAL_TUNNEL:-0}"
+DIRECT_TARGET="${DIRECT_TARGET:-0}"
+TARGET_DIRECT_HOST="${TARGET_DIRECT_HOST:-219.216.64.157}"
 # Default name for this diagnostic campaign; callers may override RUN_TAG.
 RUN_TAG="${RUN_TAG:-h1_pair_$(date +%Y%m%d_%H%M%S)}"
 SYNC_ONLY="${SYNC_ONLY:-0}"
@@ -1368,6 +1370,7 @@ cleanup_tunnels() {
 ensure_round_ports_free() {
   local wait_seconds="${1:-0}" failed=0
   (( MINDIE )) || check_host_port "$GPU_HOST" "$GPU_PY" "$GPU_REPO" "$PORT" target "$wait_seconds" || failed=1
+  (( DIRECT_TARGET )) && return "$failed"
   if (( NPU_CONTROLLER )); then
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then
       (( ! N1_DRAFTS )) || check_host_port "$N1_HOST" "$N1_PY" "$N1_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
@@ -1390,6 +1393,8 @@ ensure_round_ports_free() {
 
 start_target() {
   local run="$1" gamma="$2" budget="$3" case_name="$4" rate="$5" idle="$6" online="$7" residency_budget="${8:-2048}"
+  local target_bind_host=127.0.0.1
+  (( DIRECT_TARGET )) && target_bind_host=0.0.0.0
   local target_instances="$TOTAL_DRAFTS"
   local request_timeout="${FASTSD_REQUEST_TIMEOUT_S:-86400}"
   local target_device="${FASTSD_TARGET_DEVICE:-cuda:0}" target_monitor="$POWER_MONITOR" energy="$MEASURE_ENERGY"
@@ -1449,7 +1454,7 @@ start_target() {
     FASTSD_WINDOW_ROUND="$WINDOW_MODE" FASTSD_TOKEN_SNAPSHOT="$TOKEN_SNAPSHOT" FASTSD_FULL_DATASET="$FULL_MODE" \
     "${draft_work_env[@]}" \
     POWER_MONITOR="$target_monitor" POWER_SAMPLE_INTERVAL_MS="$POWER_SAMPLE_INTERVAL_MS" \
-    CLOUD_SERVICE_HOST=127.0.0.1 CLOUD_SERVICE_PORT="$PORT" \
+    CLOUD_SERVICE_HOST="$target_bind_host" CLOUD_SERVICE_PORT="$PORT" \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     bash scripts/zjh_ab/serve.sh "$case_name" || return 1
   # Readiness is checked once after both tunnels exist.  Doing it here as
@@ -1479,6 +1484,15 @@ start_edge() {
   local run="$1" gamma="$2" budget="$3" case_name="$4" arrival_rate="${5:-$ARRIVAL_RATE}" node="${6:-}"
   local request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
   local client_script="scripts/zjh_ab/client.sh"
+  local simulated_delay_ms="${SIMULATED_TRANSFER_DELAY_MS:-}"
+  if [[ -z "$simulated_delay_ms" ]]; then
+    case "$node" in
+      node1) simulated_delay_ms=0 ;;
+      node2) simulated_delay_ms=50 ;;
+      node3) simulated_delay_ms=100 ;;
+      *) simulated_delay_ms=0 ;;
+    esac
+  fi
   local worker_setting="N${node#node}_WORKER_GAMMAS" worker_depths=""
   if [[ -n "$GAMMA_RUNTIME_JSON" ]]; then
     worker_depths="${!worker_setting}"
@@ -1512,7 +1526,8 @@ start_edge() {
     "${window_env[@]}" \
     "${device_env[@]}" \
     FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
-    EDGE_REQUEST_TIMEOUT_S="$request_timeout" AR_REQUEST_TIMEOUT_S="$AR_REQUEST_TIMEOUT_S" EDGE_MANAGED_TUNNEL=1 \
+    EDGE_REQUEST_TIMEOUT_S="$request_timeout" AR_REQUEST_TIMEOUT_S="$AR_REQUEST_TIMEOUT_S" \
+    FASTSD_SIMULATED_TRANSFER_DELAY_MS="$simulated_delay_ms" EDGE_SIMULATED_TRANSFER_DELAY_MS="$simulated_delay_ms" EDGE_MANAGED_TUNNEL=1 \
     TARGET_URL="$url" RUN_TIMEOUT_S="$ROUND_TIMEOUT" HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-900}" \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     bash "$client_script" "$case_name"
@@ -1990,7 +2005,16 @@ run_round() {
   # older runner); report it, never kill an arbitrary port owner.
   local n1_url="http://127.0.0.1:$TUNNEL_PORT" n2_url="http://127.0.0.1:$PORT" n4_url="${N4_TARGET_URL:-http://127.0.0.1:$PORT}"
   local health_url="$n1_url"
-  if (( NPU_CONTROLLER )); then
+  if (( DIRECT_TARGET )); then
+    n1_url="http://${TARGET_DIRECT_HOST}:$PORT"
+    n2_url="$n1_url"
+    n3_url="$n1_url"
+    n4_url="$n1_url"
+    health_url="$n1_url"
+  fi
+  if (( DIRECT_TARGET )); then
+    log "direct target mode: ${TARGET_DIRECT_HOST}:$PORT"
+  elif (( NPU_CONTROLLER )); then
     n2_url="http://127.0.0.1:$TUNNEL_PORT"
     health_url="http://127.0.0.1:$PORT"
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then

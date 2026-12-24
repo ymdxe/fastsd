@@ -1824,7 +1824,10 @@ class Decoding(ABC):
         inline_budget_prefetch = use_h1_prefetch and cuda_tp is None and not prefetch_driven
         # A single non-paged consumer stream can depend directly on the H1 fence.
         # Paged reclaim and TP need host-visible completion on every shard.
-        stream_wait_h1 = fast_validate and inline_budget_prefetch and tp_size == 1 and not paged and compute_stream is not None
+        # Forward admission never fences the compute stream on an unfinished
+        # speculative copy.  A pending candidate is retired by ``claim`` and
+        # the normal demand-restore path supplies the cache synchronously.
+        stream_wait_h1 = False
         session_lookahead_requested = bool(getattr(self.args, "prefetch_session_lookahead", False))
         session_lookahead = session_lookahead_requested and inline_budget_prefetch and residency_manager.active
         scheduler_metrics.update(prefetch_session_lookahead_requested=session_lookahead_requested,
@@ -1835,6 +1838,28 @@ class Decoding(ABC):
         h1_prefetch = None
         prefetch_reclaim = {"required_free": 0}
         budget_reclaim_lock = threading.Lock()
+        def forward_budget_context():
+            """Admit forward without waiting behind speculative reclaim.
+
+            Prefetch is speculative.  If its budget section is occupied when a
+            ready forward arrives, discard unclaimed tickets and continue with
+            the forward path immediately.  In-flight DMA remains fenced by the
+            prefetcher and is reclaimed by its normal collector.
+            """
+            if budget_reclaim_lock.acquire(blocking=False):
+                return budget_reclaim_lock
+            if h1_prefetch is not None:
+                abandoned = h1_prefetch.abandon_unclaimed()
+                if abandoned:
+                    scheduler_metrics["prefetch_forward_abandons"] = (
+                        scheduler_metrics.get("prefetch_forward_abandons", 0) + 1)
+                    scheduler_metrics["prefetch_forward_abandoned_bytes"] = (
+                        scheduler_metrics.get("prefetch_forward_abandoned_bytes", 0) + abandoned)
+            scheduler_metrics["prefetch_forward_lock_contentions"] = (
+                scheduler_metrics.get("prefetch_forward_lock_contentions", 0) + 1)
+            # No lock is returned on contention.  The operations below use the
+            # residency lock internally and must never wait for prefetch.
+            return nullcontext()
         scheduler_metrics["kv_prefetch_implementation"] = prefetch_implementation
         if use_h1_prefetch:
             scheduler_metrics.update(prefetch_lookahead_rounds=1, prefetch_horizon_limit=1,
@@ -2627,16 +2652,15 @@ class Decoding(ABC):
                 started = time.perf_counter()
                 # Evict before touching this batch: victims are chosen outside
                 # the active/reserved set and never include a batch pid.
-                if (h1_prefetch is not None and residency_manager.active and (paged or inline_budget_prefetch)
-                        and not stream_wait_h1 and not batch[0].get("_device_ready_plan")):
-                    for pid in proc_ids:
-                        wait_ns = time.time_ns()
-                        if h1_prefetch.wait_for_candidate(pid):
-                            DIAG.kv_io_host_wait(wait_ns, "h2d", "paged_prefetch_wait" if paged
-                                                 else "budget_prefetch_wait")
+                if (h1_prefetch is not None and residency_manager.active
+                        and (paged or inline_budget_prefetch)
+                        and not batch[0].get("_device_ready_plan")):
+                    # A previous-round copy is speculative.  Unpublish it
+                    # without waiting so forward can use demand restore now.
+                    h1_prefetch.abandon_unclaimed()
                 if paged:
                     lock_started = time.perf_counter()
-                    with budget_reclaim_lock:
+                    with forward_budget_context():
                         lock_wait_ms = (time.perf_counter() - lock_started) * 1000
                         extra = discard_conflicting_prefetch(batch, budget_extra_for(batch), None)
                         with cache_lock:
@@ -2650,7 +2674,7 @@ class Decoding(ABC):
                                 h1_prefetch.reclaim_paged_candidates(paged_pool, demand, proc_ids)
                 elif residency_manager.active:
                     lock_started = time.perf_counter()
-                    with budget_reclaim_lock:
+                    with forward_budget_context():
                         lock_wait_ms = (time.perf_counter() - lock_started) * 1000
                         extra = budget_extra_for(batch)
                         if (session_lookahead or fast_validate or pools is not None) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
@@ -3397,6 +3421,7 @@ class Decoding(ABC):
         # Service EWMA drives lookahead timing and FastSD-Validate batch waits.
         forward_time_state = {"seconds": None, "samples": 0}
         prediction_state = {"batch": None}
+        last_pool_prefetch_signature = None
 
         def observe_forward_duration(duration_s):
             duration = max(0.001, min(float(duration_s), 10.0))
@@ -3842,6 +3867,7 @@ class Decoding(ABC):
                                          m.slot, m.item.category, m.score) for m in added])
 
         def prefetch_pool(job, items=None):
+            nonlocal last_pool_prefetch_signature
             if (not prefetch_enabled or not residency_manager.active or not transfers.enabled
                     or transfers.mode != "overlap" or not residency_manager.cpu_resident_count()):
                 return
@@ -3849,6 +3875,12 @@ class Decoding(ABC):
                 items = pools.available()
             if not items:
                 return
+            signature = (task_queues.version, plan_sequence["tick"],
+                         tuple(item.proc_id for item in items),
+                         h1_prefetch.reserved_bytes if h1_prefetch is not None else 0)
+            if signature == last_pool_prefetch_signature:
+                return
+            last_pool_prefetch_signature = signature
             scheduler_metrics["prefetch_refresh_count"] += 1
             if inline_budget_prefetch:
                 submitted = prepare_budget_prefetch(job.plan if job else None, job, pool_items=items)
