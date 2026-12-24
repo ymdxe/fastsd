@@ -201,6 +201,11 @@ ARGS=(
 )
 if [[ -n "${EDGE_BATCH_SIZE:-}" ]]; then
   ARGS+=(--edge_batch_size "$EDGE_BATCH_SIZE")
+  # Per-worker mode uses one in-flight request per slot; make this explicit
+  # so older util.py defaults cannot leave max_inflight>1 with batch_size=1.
+  if [[ "$EDGE_BATCH_SIZE" == "1" ]]; then
+    ARGS+=(--edge_max_inflight_per_slot 1)
+  fi
 fi
 if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != vllm-ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
   ARGS+=(--draft_model "$DRAFT_MODEL")
