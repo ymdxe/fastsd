@@ -364,6 +364,7 @@ if (( ${DIRECT_TARGET:-0} )) && [[ -n "${DIRECT_TARGET_PORT:-}" ]]; then
 fi
 TUNNEL_BASE="${TUNNEL_BASE:-40004}"
 TUNNEL_PORT="${TUNNEL_PORT:-$TUNNEL_BASE}"
+RELAY_PORT="${RELAY_PORT:-$((TUNNEL_BASE + 10))}"
 N2_TUNNEL_PORT="${N2_TUNNEL_PORT:-$TUNNEL_BASE}"
 N3_TUNNEL_PORT="${N3_TUNNEL_PORT:-$TUNNEL_BASE}"
 if (( NODE4_TARGET && ! NPU_CONTROLLER )); then
@@ -1397,9 +1398,8 @@ ensure_round_ports_free() {
   (( DIRECT_TARGET )) && return "$failed"
   if (( NPU_CONTROLLER )); then
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then
-      (( ! N1_DRAFTS )) || check_host_port "$N1_HOST" "$N1_PY" "$N1_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
-      (( ! N2_DRAFTS )) || check_host_port "$N2_HOST" "$N2_PY" "$N2_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
-      (( ! N3_DRAFTS )) || check_host_port "$N3_HOST" "$N3_PY" "$N3_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
+      (( ! N1_DRAFTS && ! N2_DRAFTS && ! N3_DRAFTS )) || check_host_port "$N1_HOST" "$N1_PY" "$N1_REPO" "$TUNNEL_PORT" tunnel "$wait_seconds" || failed=1
+      (( ! N1_DRAFTS && ! N2_DRAFTS && ! N3_DRAFTS )) || check_host_port "$N1_HOST" "$N1_PY" "$N1_REPO" "$RELAY_PORT" relay "$wait_seconds" || failed=1
     fi
     return "$failed"
   fi
@@ -1499,6 +1499,12 @@ start_reverse_guard() {
   local directory="$GPU_EXP_ROOT/$run"
   launch_job local "$LOCAL_PY" "$ROOT" "$directory/$node.reverse.job.json" "$GPU_EXP_ROOT/logs/$run.$node.reverse.log" \
     env SSH_CONFIG_FILE="$SSH_CONFIG_FILE" bash scripts/zjh_ab/ssh_tunnel_guard.sh "$host" "$TUNNEL_PORT" "$PORT" 2 127.0.0.1 '' reverse
+}
+
+start_relay() {
+  local run="$1" port="$2"
+  launch_job "$N1_HOST" "$N1_PY" "$N1_REPO" "$N1_EXP_ROOT/$run/relay.job.json" "$N1_EXP_ROOT/logs/${run}.relay.log" \
+    python3 scripts/zjh_ab/tcp_relay.py 10.66.0.3 "$port" "$TUNNEL_PORT"
 }
 
 start_edge() {
@@ -2053,12 +2059,12 @@ run_round() {
   if (( DIRECT_TARGET )); then
     log "direct target mode: ${TARGET_DIRECT_HOST}:$PORT"
   elif (( NPU_CONTROLLER )); then
-    n2_url="http://127.0.0.1:$TUNNEL_PORT"
+    n2_url="http://10.66.0.3:$RELAY_PORT"
+    n3_url="http://10.66.0.3:$RELAY_PORT"
     health_url="http://127.0.0.1:$PORT"
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then
-      (( ! N1_DRAFTS )) || start_reverse_guard "$N1_HOST" node1 "$run" || return 1
-      (( ! N2_DRAFTS )) || start_reverse_guard "$N2_HOST" node2 "$run" || return 1
-      (( ! N3_DRAFTS )) || start_reverse_guard "$N3_HOST" node3 "$run" || return 1
+      (( ! N1_DRAFTS && ! N2_DRAFTS && ! N3_DRAFTS )) || start_reverse_guard "$N1_HOST" node1 "$run" || return 1
+      (( ! N1_DRAFTS && ! N2_DRAFTS && ! N3_DRAFTS )) || start_relay "$run" "$RELAY_PORT" || return 1
     fi
   else
     if [[ "$MANUAL_TUNNEL" != 1 ]]; then
