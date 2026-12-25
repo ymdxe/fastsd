@@ -15,6 +15,6 @@ async def relay(reader, writer):
     writer.close(); peer_writer.close()
 async def main():
     server = await asyncio.start_server(relay, LISTEN_HOST, LISTEN_PORT)
-    async with server: await server.serve_forever()
+    await server.serve_forever()
 loop = asyncio.get_event_loop()
 loop.run_until_complete(main())
