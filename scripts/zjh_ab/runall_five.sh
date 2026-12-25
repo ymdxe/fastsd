@@ -45,7 +45,7 @@ ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses 
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
-duration-s|DURATION_S|enable fixed-duration final round, 600ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“2700 seconds (snapshot default 2400)
+duration-s|DURATION_S|enable fixed-duration final round, 600ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
@@ -568,7 +568,12 @@ FASTSD_IDEMPOTENCY_TTL_S="${FASTSD_IDEMPOTENCY_TTL_S:-1800}"
 
 SSH_CONTROL_DIR="${SSH_CONTROL_DIR:-$ROOT/runtime/ssh-control}"
 export SSH_CONTROL_DIR
-SSH_OPTS=(
+SSH_CONFIG_FILE="${SSH_CONFIG_FILE:-$HOME/.local/share/fastsd-console/ssh-config}"
+SSH_OPTS=()
+if [[ -r "$SSH_CONFIG_FILE" ]]; then
+  SSH_OPTS+=(-F "$SSH_CONFIG_FILE")
+fi
+SSH_OPTS+=(
   -o BatchMode=yes
   -o TCPKeepAlive=yes
   -o ServerAliveInterval=15
