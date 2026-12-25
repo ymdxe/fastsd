@@ -182,7 +182,7 @@ RUN_TIMEOUT_S=3600
                     env = launcher_environment(self.config, row, output, output / "spec.json", "test")
                     plan = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
                                                    cwd=ROOT, env=env, text=True, timeout=15)
-                    validate = True
+                    validate = method in {"specedge_validate", "fastsd", "fastsd_noprefetch", "fastsd_fifo"}
                     prefetch = fastsd and not method.endswith("_noprefetch")
                     case = method
                     self.assertIn(f"{method} {case} {'h1' if prefetch else 'disabled'}", plan.splitlines())
@@ -201,17 +201,18 @@ RUN_TIMEOUT_S=3600
                     position = args.index("--kv_residency_victim_policy")
                     expected_policy = row["kv_victim_policy"] if fastsd else "lru"
                     self.assertEqual(args[position + 1], expected_policy)
-                    mode = "fastsd" if fastsd else "standard_sd"
+                    mode = {"target_only": "vanilla", "standard_sd": "standard_sd", "specedge_validate": "specedge"}.get(method, "fastsd")
                     self.assertEqual(args[args.index("--server_sched_mode") + 1], mode)
                     self.assertIn("--kv_prefetch" if prefetch else "--no-kv_prefetch", args)
                     self.assertNotIn("--no-kv_prefetch" if prefetch else "--kv_prefetch", args)
                     self.assertEqual("--validate_chain" in args, validate)
-                    self.assertEqual("--predicted_pool" in args, method in METHODS)
+                    predicted = method.startswith("fastsd")
+                    self.assertEqual("--predicted_pool" in args, predicted)
                     del args[position:position+2]
                     policy = args.index("--scheduler_policy") + 1
                     self.assertEqual(args[policy], "fifo" if method == "fastsd_fifo" else "legacy")
                     args[policy] = "legacy"
-                    if method in METHODS:
+                    if predicted:
                         self.assertTrue(row["continuous_batching"])
                         self.assertEqual(row["pool_capacity"], row["batch_size"])
                         self.assertIn("continuous_batching=1 predicted_pool=1", plan)
