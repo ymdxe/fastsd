@@ -14,6 +14,8 @@ CASE="${1:?usage: client.sh <fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_nopr
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=params.env
 source "$HERE/params.env"
+DRY_RUN="${DRY_RUN:-0}"
+export no_proxy="${no_proxy:-127.0.0.1,localhost,10.66.0.3}" NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,10.66.0.3}"
 
 # Dual-edge / Poisson overrides (safe defaults preserve the old single-edge run).
 DATA_PATH="${DATA_PATH:-data}"
