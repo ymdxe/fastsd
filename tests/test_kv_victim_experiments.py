@@ -199,7 +199,8 @@ RUN_TIMEOUT_S=3600
                     args = shlex.split(launch)
                     self.assertEqual(args.count("--kv_residency_victim_policy"), 1)
                     position = args.index("--kv_residency_victim_policy")
-                    self.assertEqual(args[position + 1], row["kv_victim_policy"])
+                    expected_policy = row["kv_victim_policy"] if fastsd else "lru"
+                    self.assertEqual(args[position + 1], expected_policy)
                     mode = "fastsd" if fastsd else "standard_sd"
                     self.assertEqual(args[args.index("--server_sched_mode") + 1], mode)
                     self.assertIn("--kv_prefetch" if prefetch else "--no-kv_prefetch", args)
