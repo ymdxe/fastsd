@@ -59,7 +59,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
     full = stage == "four_methods" and config.get("measurement_mode") == "full"
     if stage == "four_methods" and not full:
         window = {key: config.get(key, default) for key, default in WINDOW_DEFAULTS.items()}
-        window["grace_s"] = 0  # The snapshot is the end of the workload.
+        window["grace_s"] = config.get("grace_s", 0)
         validate_window(**window)
         lookback = config.get("snapshot_lookback_s", min(SNAPSHOT_LOOKBACK_DEFAULT_S, window["duration_s"] - window["warmup_s"]))
         if type(lookback) is not int or not 1 <= lookback <= window["duration_s"] - window["warmup_s"]:

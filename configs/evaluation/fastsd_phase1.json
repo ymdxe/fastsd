@@ -131,7 +131,7 @@
   "duration_s": 900,
   "warmup_s": 0,
   "grace_s": 20,
-  "measurement_mode": "full",
+  "measurement_mode": "snapshot",
   "kv_prefetch_implementation": "h1",
   "kv_prefetch_rate_mb_s": 0,
   "kv_prefetch_idle_rate_mb_s": 0,
