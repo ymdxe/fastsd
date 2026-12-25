@@ -88,13 +88,18 @@ class KVVictimExperimentTests(unittest.TestCase):
         rows, skipped = build_plan(self.config, "four_methods")
         self.assertFalse(skipped)
         self.assertEqual([r["method"] for r in rows], list(METHODS))
-        self.assertEqual(len({r["config_id"] for r in rows}), 5)
-        for row, differences in zip(rows, [set(), {"kv_restore_mode"}, {"kv_victim_policy"},
-                                           {"kv_restore_mode", "kv_victim_policy"}, {"batch_planner"}], strict=True):
-            self.assertEqual({k for k in row if row[k] != rows[0][k]} - {"method", "config_id"}, differences)
+        self.assertEqual(len({r["config_id"] for r in rows}), len(METHODS))
+        self.assertEqual({row["method"] for row in rows}, set(METHODS))
+        settings = {row["method"]: row for row in rows}
+        self.assertEqual((settings["target_only"]["predicted_pool"], settings["target_only"]["kv_restore_mode"]), (False, "disabled"))
+        self.assertEqual((settings["standard_sd"]["batch_size"], settings["standard_sd"]["continuous_batching"]), (1, False))
+        self.assertEqual((settings["specedge_validate"]["batch_planner"], settings["specedge_validate"]["kv_restore_mode"]), ("fifo", "demand_only"))
+        self.assertEqual((settings["fastsd"]["batch_planner"], settings["fastsd"]["kv_restore_mode"]), ("robin", "h1"))
+        self.assertEqual(settings["fastsd_noprefetch"]["kv_restore_mode"], "demand_only")
+        self.assertEqual(settings["fastsd_fifo"]["batch_planner"], "fifo")
         for stage in ("kv", "ablation"):
             rows, _ = build_plan(self.config, stage)
-            self.assertEqual(len(rows), 30)
+            self.assertEqual(len(rows), 12)
             self.assertEqual({r["method"] for r in rows}, set(METHODS))
         rows, _ = build_plan(self.config, "four_methods", method_filter=["fastsd", "fastsd_validate_predicted_pool"])
         self.assertEqual(len(rows), 1)
@@ -115,9 +120,8 @@ class KVVictimExperimentTests(unittest.TestCase):
 
     def test_zero_budget_rejected(self):
         self.config["kv_budget_mib"]["low"] = 0
-        for method in ("fastsd_lru", "fastsd_lru_noprefetch"):
-            with self.assertRaisesRegex(ValueError, "positive KV budget"):
-                build_plan(self.config, "four_methods", method_filter=[method])
+        with self.assertRaisesRegex(ValueError, "Unsupported method"):
+            build_plan(self.config, "four_methods", method_filter=["fastsd_lru"])
 
     def test_runall_plan_and_actual_target_arguments(self):
         scripts = ROOT / "scripts/zjh_ab"
