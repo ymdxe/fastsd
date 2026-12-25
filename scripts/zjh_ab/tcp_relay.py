@@ -10,11 +10,11 @@ async def relay(reader, writer):
             data = await src.read(65536)
             if not data: break
             dst.write(data); await dst.drain()
-    tasks = [asyncio.create_task(pipe(reader, peer_writer)), asyncio.create_task(pipe(peer_reader, writer))]
+    tasks = [asyncio.ensure_future(pipe(reader, peer_writer)), asyncio.ensure_future(pipe(peer_reader, writer))]
     await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     writer.close(); peer_writer.close()
 async def main():
     server = await asyncio.start_server(relay, LISTEN_HOST, LISTEN_PORT)
-    await server.serve_forever()
+    await asyncio.Event().wait()
 loop = asyncio.get_event_loop()
 loop.run_until_complete(main())
