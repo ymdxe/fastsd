@@ -1498,7 +1498,7 @@ start_reverse_guard() {
   local host="$1" node="$2" run="$3"
   local directory="$GPU_EXP_ROOT/$run"
   launch_job local "$LOCAL_PY" "$ROOT" "$directory/$node.reverse.job.json" "$GPU_EXP_ROOT/logs/$run.$node.reverse.log" \
-    bash scripts/zjh_ab/ssh_tunnel_guard.sh "$host" "$TUNNEL_PORT" "$PORT" 2 127.0.0.1 '' reverse
+    env SSH_CONFIG_FILE="$SSH_CONFIG_FILE" bash scripts/zjh_ab/ssh_tunnel_guard.sh "$host" "$TUNNEL_PORT" "$PORT" 2 127.0.0.1 '' reverse
 }
 
 start_edge() {
