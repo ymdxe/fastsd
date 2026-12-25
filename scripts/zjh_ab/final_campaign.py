@@ -602,7 +602,7 @@ def main():
                 config["snapshot_lookback_s"] = args.snapshot_lookback_s
             elif os.environ.get("SNAPSHOT_LOOKBACK_S"):
                 config["snapshot_lookback_s"] = int(os.environ["SNAPSHOT_LOOKBACK_S"])
-            config["grace_s"] = 0
+            config.setdefault("grace_s", 0)
             validate_window(**{key: config[key] for key in WINDOW_DEFAULTS})
     elif args.measurement_mode or overrides or args.arrival is not None or args.snapshot_lookback_s is not None:
         parser.error("round timing options apply to four_methods")
