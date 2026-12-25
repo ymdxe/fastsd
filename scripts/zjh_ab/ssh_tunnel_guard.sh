@@ -12,6 +12,9 @@ FORWARD_FLAG=-L
 if [[ "${7:-local}" == reverse ]]; then
   FORWARD_FLAG=-R
 fi
+SSH_CONFIG_FILE="${SSH_CONFIG_FILE:-$HOME/.local/share/fastsd-console/ssh-config}"
+SSH_CONFIG=()
+[[ -r "$SSH_CONFIG_FILE" ]] && SSH_CONFIG=(-F "$SSH_CONFIG_FILE")
 ROUTE=()
 if [[ "$JUMP_HOST" == none ]]; then
   ROUTE=(-o ProxyCommand=none -o ProxyJump=none)
@@ -22,6 +25,7 @@ fi
 trap 'exit 143' INT TERM HUP
 while :; do
   ssh -N -T \
+    "${SSH_CONFIG[@]}" \
     "${ROUTE[@]}" \
     -o ControlMaster=no -o ControlPath=none \
     -o ExitOnForwardFailure=yes \
