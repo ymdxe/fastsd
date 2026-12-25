@@ -59,8 +59,7 @@ def configuration(directory, *, target):
         integration=dict(method=OFFLOAD, dataset=env['DATASET'], canonical_prompt=True, campaign=True,
                          workload_hash=env['SPECEDGE_CAMPAIGN_WORKLOAD'], arrival_distribution='campaign',
                          dataset_file='', completion_dir=str(directory),
-                         warmup_requests=int(env.get('WARMUP_REQUESTS', '0')),
-                         mt_bench_turn_policy='first_turn_only' if env.get('MT_BENCH_TURNS') == '1' else 'multi_turn'),
+                         warmup_requests=int(env.get('WARMUP_REQUESTS', '0'))),
     )
 
 
@@ -80,9 +79,7 @@ def read_records(path, dataset, node, worker, count, assignment):
         raise ValueError(f'SpecEdge does not support dataset assignment {assignment!r}')
     for row in owned:
         record = dict(row, global_index=row['campaign_index'], dataset=dataset)
-        if dataset == 'mt_bench':
-            record.update(prompt=row['turns'][0], reference={'turns': row['turns']})
-        elif dataset in {'gsm8k', 'mgsm'}:
+        if dataset == 'gsm8k':
             record['prompt'] = row['question'].strip()
         yield record
 

@@ -21,6 +21,14 @@ ABBA_METHODS = ("fastsd_h1_A1", "fastsd_no_prefetch_B1", "fastsd_no_prefetch_B2"
 
 
 class HumanEvalRunallTests(unittest.TestCase):
+    @staticmethod
+    def serve_script(directory):
+        # Exercise the public defaults without sourcing a developer's local settings.
+        script = Path(directory) / "serve.sh"
+        shutil.copyfile(SCRIPTS / "serve.sh", script)
+        shutil.copyfile(SCRIPTS / "params.env.example", script.with_name("params.env"))
+        return script
+
     def test_five_cli_defaults_and_overrides_without_cluster_env(self):
         command = ["bash", SCRIPTS / "runall_five.sh"]
         env = {"PATH": os.environ["PATH"]}
@@ -55,7 +63,7 @@ class HumanEvalRunallTests(unittest.TestCase):
             self.assertIn(message, result.stderr)
 
     def test_qwen32b_plan_accepts_npu_tensor_parallel_devices(self):
-        command = ["bash", SCRIPTS / "runall_five.sh", "--suite", "final", "--dataset", "mgsm",
+        command = ["bash", SCRIPTS / "runall_five.sh", "--suite", "final", "--dataset", "gsm8k",
                    "--target-model", "/models/Qwen3-32B", "--target-tp-size", "2", "--target-tp-gpus", "5,7"]
         env = {"PATH": os.environ["PATH"]}
         plan = subprocess.check_output([*command, "--target-backend", "npu", "--plan"], env=env, text=True)
@@ -71,7 +79,7 @@ class HumanEvalRunallTests(unittest.TestCase):
         env = {"PATH": os.environ["PATH"], "TARGET_BACKEND": "cuda", "TARGET_TP_SIZE": "2",
                "TARGET_TP_GPUS": "2,3"}
         plan = subprocess.check_output(["bash", SCRIPTS / "runall_five.sh", "--suite", "final",
-                                        "--dataset", "mgsm", "--target-model", "/models/Qwen3-32B",
+                                        "--dataset", "gsm8k", "--target-model", "/models/Qwen3-32B",
                                         "--tp-master-port", "29517", "--plan"], env=env, text=True)
         self.assertIn("gpu=2,3 tp=2", plan)
         self.assertIn("target_backend=cuda", plan)
@@ -443,7 +451,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
                                EXP_ROOT=directory, RUN_NAME=case, TARGET_GPU="0", TARGET_TP_SIZE="1",
                                TARGET_TP_GPUS="0", KV_RESIDENCY_BUDGET_MB=budget, DRAFT_MODEL="draft",
                                KV_PREFETCH_IMPLEMENTATION=implementation, TEMPERATURE="0.7", TOP_K="10", TOP_P="0.9")
-                    flags = shlex.split(subprocess.check_output(["bash", SCRIPTS / "serve.sh", case],
+                    flags = shlex.split(subprocess.check_output(["bash", self.serve_script(directory), case],
                                                                env=env, text=True))
                     self.assertIn("--kv_prefetch" if prefetch else "--no-kv_prefetch", flags)
                     self.assertIn("--measure_energy", flags)
@@ -465,7 +473,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
                        TARGET_TP_SIZE="2", TARGET_TP_GPUS="2,3")
             for mode, port in (("ar", "29517"), ("sd-cpu", "0"), ("fastsd", "0")):
                 with self.subTest(mode=mode, port=port):
-                    result = subprocess.run(["bash", SCRIPTS / "serve.sh", mode],
+                    result = subprocess.run(["bash", self.serve_script(directory), mode],
                                             env=dict(env, TP_MASTER_PORT=port),
                                             check=True, text=True, capture_output=True)
                     flags = result.stdout.splitlines()
@@ -486,7 +494,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
             python.symlink_to(sys.executable)
             env = dict(PATH=os.environ["PATH"], NODE2_PY=str(python), POWER_MONITOR="0",
                        EXP_ROOT=directory, TARGET_BACKEND="npu", TARGET_TP_SIZE="2", TARGET_TP_GPUS="5,7")
-            flags = subprocess.check_output(["bash", SCRIPTS / "serve.sh", "fastsd"],
+            flags = subprocess.check_output(["bash", self.serve_script(directory), "fastsd"],
                                             env=env, text=True).splitlines()
             self.assertEqual(flags[:3], ["5,7", "npu:0", "0,1"])
             self.assertIn("--nproc_per_node=2", flags)
@@ -497,7 +505,7 @@ wait_edges trial_fastsd_h1_A1 || wait_status=$?
             env = dict(os.environ, NODE2_PY="/bin/echo", POWER_MONITOR="0", EXP_ROOT=directory,
                        TARGET_BACKEND="npu", SESSION_IDLE_TIMEOUT="90", FASTSD_TARGET_DEVICE="", TARGET_TP_SIZE="1", TARGET_TP_GPUS="3",
                        TARGET_ATTENTION_BACKEND="npu_fused_varlen", RUN_NAME="trial")
-            flags = shlex.split(subprocess.check_output(["bash", SCRIPTS / "serve.sh", "fastsd"], env=env, text=True))
+            flags = shlex.split(subprocess.check_output(["bash", self.serve_script(directory), "fastsd"], env=env, text=True))
             self.assertEqual(flags[flags.index("--target_device") + 1], "npu:0")
             self.assertEqual(flags[flags.index("--target_attention_backend") + 1], "npu_fused_varlen")
             self.assertEqual(flags[flags.index("--session_idle_timeout") + 1], "90")

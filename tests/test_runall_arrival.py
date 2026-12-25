@@ -38,7 +38,7 @@ class ArrivalSweepTests(unittest.TestCase):
             command = ["bash", str(arrival.ROOT / "scripts/zjh_ab/runall_arrival.sh"), "--plan", "--rates", "1.6,2.4",
                        "--port-base", "42003", "--tunnel-base", "42004",
                        "--reports-dir", str(directory / "reports")]
-            environment = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
+            environment = {**os.environ, "DATASET_ASSIGNMENT": "shard", "PATH": f"{directory}:{os.environ['PATH']}",
                            "SSH_CONTROL_DIR": str(directory / "ssh-control")}
             first = subprocess.check_output(command, cwd=directory, env=environment, text=True)
             second = subprocess.check_output(command, cwd=directory, env=environment, text=True)
@@ -61,7 +61,7 @@ class ArrivalSweepTests(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_sweep_uses_node_split_and_threads_from_environment(self):
-        topology = dict(TOTAL_DRAFTS="120", N1_DRAFTS="18", N2_DRAFTS="14", N3_DRAFTS="42", N4_DRAFTS="46",
+        topology = dict(DATASET_ASSIGNMENT="shard", TOTAL_DRAFTS="120", N1_DRAFTS="18", N2_DRAFTS="14", N3_DRAFTS="42", N4_DRAFTS="46",
                         N1_REQUESTS="30", N2_REQUESTS="32", N3_REQUESTS="50", N4_REQUESTS="52", EDGE_THREADS="3")
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, topology):
             _, report, rounds = arrival.build_plan(self.arguments(Path(temporary), [1.6]))

@@ -16,7 +16,7 @@ from src.experiment_datasets import DATASETS, NODES, PERFORMANCE_DATASETS, WORKE
 def read_dataset(dataset, source):
     rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines() if line.strip()]
     fields = {
-        "gsm8k": ("question",), "mgsm": ("question",), "mt_bench": ("turns",),
+        "gsm8k": ("question",),
         "humaneval": ("prompt",), **dict.fromkeys(PERFORMANCE_DATASETS, ("sample_id", "prompt")),
     }[dataset]
     if not rows or any(not row.get(field) for row in rows for field in fields):

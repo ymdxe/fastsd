@@ -181,7 +181,6 @@ fi
 ARGS=(
   --case "$CASE"
   --dataset "$DATASET" --data_path "$DATA_PATH"
-  --mt_bench_turns "$MT_BENCH_TURNS"
   --arrival_distribution "$ARRIVAL_DISTRIBUTION"
   --arrival_rate "$ARRIVAL_RATE"
   --arrival_seed "$ARRIVAL_SEED"

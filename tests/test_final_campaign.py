@@ -131,8 +131,8 @@ class FinalCampaignTests(unittest.TestCase):
             source = directory / "sample.jsonl"
             source.write_text('{"question_id": 1, "question": "first"}\n'
                               '{"question_id": 1, "question": "second"}\n')
-            one = shard("mgsm", source, directory / "one", 2.0, 12, [4, 0, 0, 0])
-            two = shard("mgsm", source, directory / "two", 2.0, 12, [2, 0, 2, 0])
+            one = shard("gsm8k", source, directory / "one", 2.0, 12, [4, 0, 0, 0])
+            two = shard("gsm8k", source, directory / "two", 2.0, 12, [2, 0, 2, 0])
             self.assertEqual(len({row["sample_id"] for row in one}), 4)
             self.assertEqual([row["scheduled_arrival_s"] for row in one],
                              [row["scheduled_arrival_s"] for row in two])
@@ -278,15 +278,15 @@ class FinalCampaignTests(unittest.TestCase):
     def test_dataset_placement_shares_arrival_order_and_request_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cases = {"humaneval": (1, {"prompt": "write code"}), "mgsm": (2, {"question": "solve"}),
-                     "mt_bench": (3, {"turns": ["start", "continue"]}), "gsm8k": (4, {"question": "count"})}
+            cases = {"humaneval": (1, {"prompt": "write code"}), "sharegpt": (2, {"prompt": "solve"}),
+                     "longbench": (3, {"prompt": "continue"}), "gsm8k": (4, {"question": "count"})}
             sources = {}
             for name, (count, sample) in cases.items():
                 path = root / f"{name}.jsonl"
-                path.write_text("".join(json.dumps(dict(sample, task_id=i)) + "\n" for i in range(count)))
+                path.write_text("".join(json.dumps(dict(sample, task_id=i, sample_id=str(i))) + "\n" for i in range(count)))
                 sources[name] = str(path)
-            placement = dict(default="humaneval", nodes={"node2": "mgsm", "node4": "gsm8k"},
-                             workers={"node4": {"0-0": "mt_bench"}}, sources=sources)
+            placement = dict(default="humaneval", nodes={"node2": "sharegpt", "node4": "gsm8k"},
+                             workers={"node4": {"0-0": "longbench"}}, sources=sources)
             split = [1, 1, 0, 2]
             self.config.update(dataset_placement=placement, mechanism_drafts=4)
             self.config["draft_splits"]["4"] = split
@@ -298,7 +298,7 @@ class FinalCampaignTests(unittest.TestCase):
             expected = None
             for row in runs:
                 self.assertEqual(row["request_split"], [1, 2, 0, 7])
-                self.assertEqual(row["worker_dataset_map"]["node4"], ["mt_bench", "gsm8k"])
+                self.assertEqual(row["worker_dataset_map"]["node4"], ["longbench", "gsm8k"])
                 output = root / row["method"]
                 replicate("humaneval", source, output, row["offered_rate_rps"], row["seed"], split, placement=placement)
                 manifest = json_lines(output / "all/humaneval.jsonl")
@@ -316,7 +316,7 @@ class FinalCampaignTests(unittest.TestCase):
                         self.assertEqual(json.loads((output / node / f"arrivals-{worker}.json").read_text()),
                                          [[item["campaign_index"], item["scheduled_arrival_s"]] for item in entries])
             with self.assertRaisesRegex(ValueError, "overlapping"):
-                resolve_placement("humaneval", source, split, dict(workers={"node4": {"0": "mgsm", "0-1": "gsm8k"}}))
+                resolve_placement("humaneval", source, split, dict(workers={"node4": {"0": "sharegpt", "0-1": "gsm8k"}}))
 
     def test_four_methods_pass_node_gammas_and_measure_active_depth(self):
         self.config.update(gamma=8, batch_size=32, token_budget=None)

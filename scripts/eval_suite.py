@@ -50,7 +50,6 @@ from baselines.specedge.integration.settings import (
 ANALYSIS_METHODS = (*LEGACY_ANALYSIS_METHODS, *SPECEDGE_METHODS)
 from src.evaluation import (
     DATASET_FILES,
-    fixed_history_workload,
     load_canonical_jsonl,
     load_evaluation_records,
     workload_fingerprint,
@@ -428,10 +427,7 @@ def specedge_settings(config):
         for key in ("max_n_beams", "max_branch_width", "tree_budget"):
             if key not in settings or int(settings[key]) < 1:
                 raise ValueError(f"draft_structure=tree requires a positive specedge.{key}")
-    turn_policy = settings.get("mt_bench_turn_policy", "multi_turn")
-    if turn_policy not in {"first_turn_only", "multi_turn"}:
-        raise ValueError("invalid specedge.mt_bench_turn_policy")
-    return {**settings, "method": method, "draft_structure": structure, "mt_bench_turn_policy": turn_policy,
+    return {**settings, "method": method, "draft_structure": structure,
             "tokens": tokens, "explicit_tokens": explicit_tokens, "offload": offload}
 
 
@@ -552,7 +548,6 @@ def render_specedge_config(
             f"  canonical_prompt: {json.dumps(bool(config.get('specedge_comparison') or config.get('canonical_prompt')))}",
             f"  method: {_yaml_scalar(settings['method'])}",
             f"  dataset: {_yaml_scalar(config['dataset'].get('name', 'fastsd_external'))}",
-            f"  mt_bench_turn_policy: {settings['mt_bench_turn_policy']}",
             f"  model_pair: {json.dumps(settings.get('model_pair') or dict(target=target_model, draft=settings.get('draft_model', config['models'].get('draft', draft_model))))}",
             f"  commands_path: {_yaml_scalar(linux_root / 'commands.txt')}",
             f"  status_path: {_yaml_scalar(linux_root / 'run_status.jsonl')}",
@@ -626,18 +621,7 @@ def prepare(config_path: str, *, methods_override=None) -> int:
     fastsd_only = bool(methods_override) and set(methods_override).issubset(METHODS)
     settings = {} if fastsd_only else specedge_settings(config)
     formal = not fastsd_only and config.get("specedge_comparison", False)
-    fixed_history = dataset["name"] == "mt_bench" and dataset.get("fixed_history_path")
-    if fixed_history:
-        histories = json.loads((REPO_ROOT / dataset["fixed_history_path"]).read_text(encoding="utf-8"))
-        records = fixed_history_workload(records, histories, arrival_rate=dataset["arrival_rate_rps"],
-                                         arrival_seed=dataset["arrival_seed"],
-                                         arrival_distribution=dataset.get("arrival_distribution", "immediate"))
     fingerprint = workload_fingerprint(records, generation)
-    multi_turn = not (fastsd_only or formal or fixed_history) and dataset["name"] == "mt_bench" and settings["mt_bench_turn_policy"] == "multi_turn"
-    specedge_fingerprint = (
-        workload_fingerprint(records, {**generation, "mt_bench_turn_policy": "multi_turn"})
-        if multi_turn else fingerprint
-    )
     require_unique_sample_ids(
         {
             "sample_id": record.sample_id
@@ -658,9 +642,9 @@ def prepare(config_path: str, *, methods_override=None) -> int:
     write_text_once(layout["canonical"], canonical_payload)
     copy_file_once(raw_source, layout["raw_input"])
     if not fastsd_only:
-        write_text_once(layout["specedge_config"], render_specedge_config(config, specedge_fingerprint, layout))
+        write_text_once(layout["specedge_config"], render_specedge_config(config, fingerprint, layout))
         write_text_once(layout["node2_specedge_config"],
-                        render_specedge_config(config, specedge_fingerprint, layout, host_role="node2"))
+                        render_specedge_config(config, fingerprint, layout, host_role="node2"))
     max_new_tokens = int(generation.get("max_new_tokens", 0))
     if formal:
         evaluation_scope = "performance"
@@ -673,7 +657,7 @@ def prepare(config_path: str, *, methods_override=None) -> int:
     methods = methods_override or [configured_specedge if method == "specedge_cpu_adapted" else method for method in FOUR_METHODS]
     git_info = {"fastsd": git_sha(REPO_ROOT)}
     official_root = REPO_ROOT / "baselines" / "specedge" / "official"
-    git_info["specedge_official"] = git_sha(official_root)
+    git_info["specedge_official"] = git_sha(official_root) if (official_root / ".git").exists() else None
     manifest = {
         "schema_version": 2,
         "specedge_comparison": formal,
@@ -687,13 +671,9 @@ def prepare(config_path: str, *, methods_override=None) -> int:
         "models_by_host": model_paths,
         "generation": generation,
         "specedge_method": configured_specedge,
-        "specedge_workload_hash": None if fastsd_only else specedge_fingerprint,
+        "specedge_workload_hash": None if fastsd_only else fingerprint,
         "instances": int(config["topology"].get("instances", config["topology"].get("draft_workers", len(draft_devices)))),
         "evaluation_scope": evaluation_scope,
-        "mt_bench_turn_policy": (
-            "fixed_history" if fixed_history else "first_turn_only" if dataset["name"] == "mt_bench" else "not_applicable"
-        ),
-        "specedge_mt_bench_turn_policy": settings.get("mt_bench_turn_policy") if dataset["name"] == "mt_bench" else "not_applicable",
         "canonical_dataset": str(layout["node3_canonical"]),
         "canonical_dataset_by_host": {
             "node3": str(layout["node3_canonical"]),
@@ -1193,7 +1173,7 @@ def normalize_specedge(input_dir: Path, manifest: dict[str, Any], method=None) -
         native = json.loads(metadata.read_text(encoding="utf-8"))
         if native.get("method") != OFFICIAL or native.get("official_revision") != OFFICIAL_REVISION:
             raise ValueError("only native cycle logs at the pinned revision can be labeled specedge_official")
-        native_dataset = {"mtbench": "mt_bench"}.get(native.get("dataset"), native.get("dataset"))
+        native_dataset = native.get("dataset")
         if native_dataset != manifest.get("dataset", {}).get("name"):
             raise ValueError("native SpecEdge dataset differs from the requested dataset")
         if local_files:
@@ -1320,10 +1300,10 @@ def normalize(config_path: str, method: str, input_path: str, *, code_runner_ima
         if (formal or dataset in PERFORMANCE_DATASETS
                 or record.get("output_text") is None or record.get("reference") is None):
             continue
-        output = [turn["output_text"] for turn in record.get("turns", [])] if dataset == "mt_bench" else record["output_text"]
+        output = record["output_text"]
         quality = adapter.evaluate(record, output, executor=executor)
         record["quality"] = quality
-        field = {"pass@1": "pass_at_1", "numeric_exact_match": "numeric_exact_match", "mt_bench_judge": "judge_score"}[quality["metric"]]
+        field = {"pass@1": "pass_at_1", "numeric_exact_match": "numeric_exact_match"}[quality["metric"]]
         if quality["score"] is not None or field == "numeric_exact_match":
             record[field] = quality["score"]
     energy_payload = None
@@ -1368,8 +1348,6 @@ def normalize(config_path: str, method: str, input_path: str, *, code_runner_ima
         metadata.update({key: records[0].get(key) for key in RESULT_FIELDS if key not in {"method", "dataset", "ttft_fallback_to_e2e", "draft_device", "accept_rate", "accept_length"}})
         if method == OFFICIAL:
             metadata.update(latency_basis=records[0].get("latency_basis"), workload_parity="recorded" if formal else "not_certified")
-        elif dataset == "mt_bench":
-            metadata["mt_bench_turn_policy"] = manifest.get("specedge_mt_bench_turn_policy", "multi_turn")
     if formal:
         metadata.update({key: records[0][key] for key in COMPARISON_FIELDS if key != "input_ids_sha256"})
         metadata["specedge_comparison"] = True

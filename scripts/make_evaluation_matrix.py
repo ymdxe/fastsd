@@ -26,7 +26,7 @@ DATASET_MATRIX = {
     "sharegpt": 110,
     "longbench": 80,
 }
-DATASET_SUFFIXES = tuple(f"_{name}" for name in (*DATASET_MATRIX, "mgsm", "mt_bench"))
+DATASET_SUFFIXES = tuple(f"_{name}" for name in DATASET_MATRIX)
 
 
 def stable_run_id(base_run_id: str, dataset_name: str) -> str:
@@ -64,7 +64,6 @@ def generate_matrix(base_path: str | Path, output_dir: str | Path, data_root: st
             **config.get("metadata", {}),
             "matrix_template": str(base_path),
             "matrix_dataset": dataset_name,
-            "mt_bench_turn_policy": "not_applicable",
         }
         output_path = output_dir / f"{config['run_id']}.json"
         write_json_once(output_path, config)
@@ -74,7 +73,6 @@ def generate_matrix(base_path: str | Path, output_dir: str | Path, data_root: st
                 "max_requests": max_requests,
                 "run_id": config["run_id"],
                 "config": str(output_path),
-                "mt_bench_turn_policy": "not_applicable",
             }
         )
 

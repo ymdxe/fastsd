@@ -136,7 +136,6 @@ class KVVictimExperimentTests(unittest.TestCase):
 EXP_ROOT="${EXP_ROOT:-/tmp}"
 RUN_NAME=test
 DATASET=humaneval
-MT_BENCH_TURNS=1
 TARGET_MODEL=target
 TARGET_MODEL_NODE2=target
 DRAFT_MODEL=draft

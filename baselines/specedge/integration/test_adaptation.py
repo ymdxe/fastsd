@@ -50,21 +50,8 @@ class DatasetTests(unittest.TestCase):
         adapter = ADAPTERS["gsm8k"]
         self.assertEqual(adapter.evaluate({"reference": "3+4\n#### 7"}, "step 1: \\boxed{7.0}")["score"], 1)
 
-    def test_mgsm(self):
-        adapter = ADAPTERS["mgsm"]
         self.assertEqual(adapter.evaluate({"reference": "1,204"}, "答案：1204</s> 枝:10")["score"], 1)
         self.assertEqual(adapter.evaluate({"reference": "3"}, "unknown")["score"], 0)
-
-    def test_mt_bench_history_uses_observed_reply(self):
-        adapter = ADAPTERS["mt_bench"]
-        record = dict(reference=dict(turns=["first?", "second?"]))
-        calls = []
-        tokenizer = SimpleNamespace(apply_chat_template=lambda messages, **kwargs: calls.append((messages, kwargs)))
-        adapter.build_prompt(record, tokenizer, chat=True, history=["actual answer"])
-        messages, options = calls[0]
-        self.assertEqual([message["content"] for message in messages], ["first?", "actual answer", "second?"])
-        self.assertFalse(options["enable_thinking"])
-        self.assertEqual(adapter.evaluate(record, ["a", "b"], judge=lambda _record, _outputs: 7)["score"], 7)
 
 
 class ConfigTests(unittest.TestCase):

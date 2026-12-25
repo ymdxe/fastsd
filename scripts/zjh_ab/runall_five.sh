@@ -522,7 +522,7 @@ if [[ "${FINAL_METRICS:-0}" != 1 ]] && (( N1_DRAFTS < 1 || N2_DRAFTS < 1 || N3_D
 fi
 (( EDGE_THREADS > 0 && TOTAL_DRAFTS > 0 )) || cli_error 'EDGE_THREADS and TOTAL_DRAFTS must be positive'
 if [[ "$FINAL_METRICS" == 1 ]]; then
-  [[ "$DATASET" =~ ^(humaneval|gsm8k|sharegpt|longbench|mgsm|mt_bench)$ && "$ARRIVAL_DISTRIBUTION" == poisson ]] ||
+  [[ "$DATASET" =~ ^(humaneval|gsm8k|sharegpt|longbench)$ && "$ARRIVAL_DISTRIBUTION" == poisson ]] ||
     cli_error 'final metrics require a supported dataset and Poisson arrivals'
   for node in N1 N2 N3 N4; do
     drafts="${node}_DRAFTS" requests="${node}_REQUESTS"
@@ -1424,7 +1424,6 @@ start_target() {
     TARGET_ATTENTION_BACKEND="$TARGET_ATTENTION_BACKEND" TARGET_COMPILE="$TARGET_COMPILE" \
     AR_PREFILL_CHUNK_TOKENS="$AR_PREFILL_CHUNK_TOKENS" \
     DATASET="$DATASET" \
-    MT_BENCH_TURNS=1 \
     SESSION_IDLE_TIMEOUT="${SESSION_IDLE_TIMEOUT:-0}" \
     EXP_ROOT="$GPU_EXP_ROOT" RUN_NAME="$run" \
     FASTSD_IDEMPOTENCY_MAX_ENTRIES="$FASTSD_IDEMPOTENCY_MAX_ENTRIES" \
@@ -1499,7 +1498,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \

@@ -238,7 +238,7 @@ async def warmup_specedge(records, new_client) -> int:
     config.max_new_tokens = 1
     try:
         for warmup_idx in range(count):
-            warmup_client = new_client(records[0], ())
+            warmup_client = new_client(records[0])
             await warmup_client.generate_exact(-1 - warmup_idx)
     finally:
         config.max_new_tokens = original_max_new_tokens
@@ -301,7 +301,7 @@ async def main():
     differences = [key for key, value in expected.items() if run.get(key) != value]
     if differences:
         raise ValueError(f"client/server config mismatch: {', '.join(differences)}")
-    chat = os.environ["SPECEDGE_DATASET"] == "mt_bench" if campaign else handshake["chat"]
+    chat = False if campaign else handshake["chat"]
     if target_only:
         tokenizer_path = run["tokenizer"]
         architecture = model_config(run["target_model"])
@@ -326,9 +326,9 @@ async def main():
     sampling_device = (npu_sampling_device(config.device)
                        if config.device.type == "npu" and run["verify_method"] == "rejection" else config.device)
 
-    def new_client(record, history):
+    def new_client(record):
         adapter: DatasetAdapter = ADAPTERS[record["dataset"]]
-        prompt = adapter.build_prompt(record, tokenizer, chat=chat, history=history)
+        prompt = adapter.build_prompt(record, tokenizer, chat=chat)
         wire_dtype = util.convert_dtype(run["target_dtype"])
         if target_only:
             validator = ExplicitSpecEdgeGrpcClient(config.host, torch.device("cpu"), wire_mask_dtype=wire_dtype, verifier_budget=0)
@@ -393,47 +393,30 @@ async def main():
             recorder = (final_metrics.TokenRecorder(completion_dir, campaign_worker, record, origin,
                                                     worker_start=request_start)
                         if campaign else None)
-            adapter = ADAPTERS[record["dataset"]]
-            completions = []
-            output_token_ids = []
-            turn_results = []
-            drafted_tokens = accepted_tokens = verify_steps = 0
-            first_token_time = None
             transport_stats = dict(request_bytes=0, response_bytes=0, rpc_count=0)
             io_stats = empty_stats()
-            turn_count = adapter.turn_count(record)
-            if os.environ.get("SPECEDGE_MT_BENCH_TURN_POLICY") == "first_turn_only":
-                turn_count = 1
-            for turn in range(turn_count):
-                client = new_client(record, completions)
-                prompt_ids = client._prefix_tokens[0].tolist()
-                preceding_tokens = len(output_token_ids)
-                if recorder is None:
-                    await client.generate_exact(int(record["global_index"]))
-                else:
-                    recorder.progress("input", time.monotonic(), input_token_count=len(prompt_ids))
-                    await client.generate_exact(int(record["global_index"]),
-                                                on_token=lambda at, n: recorder.record(at, preceding_tokens + n))
-                if first_token_time is None:
-                    first_token_time = client.first_token_time
-                ids = client._prefix_tokens[0, client._num_original_tokens :].tolist()
-                completion = DatasetAdapter.extract_answer(adapter, tokenizer.decode(ids, skip_special_tokens=True)) if record["dataset"] == "mt_bench" else tokenizer.decode(ids, skip_special_tokens=True)
-                completions.append(completion)
-                prompt_hash = token_ids_hash(prompt_ids)
-                turn_results.append(dict(turn_index=turn, output_text=completion, output_token_ids=ids,
-                                         input_ids_sha256=prompt_hash, input_token_count=len(prompt_ids)))
-                output_token_ids.extend(ids)
-                drafted_tokens += client.drafted_tokens
-                accepted_tokens += client.accepted_tokens
-                verify_steps += client.verify_steps
-                if not native:
-                    for key, value in client._validator.snapshot_stats().items():
-                        transport_stats[key] += value
-                    if run["offload"] and not client._validator.io_stall.get("io_stall_available"):
-                        raise RuntimeError("missing SpecEdge offload metrics")
-                    for key, value in client._validator.io_stall.items():
-                        if key != "io_stall_available":
-                            io_stats[key] += value
+            client = new_client(record)
+            prompt_ids = client._prefix_tokens[0].tolist()
+            if recorder is None:
+                await client.generate_exact(int(record["global_index"]))
+            else:
+                recorder.progress("input", time.monotonic(), input_token_count=len(prompt_ids))
+                await client.generate_exact(int(record["global_index"]), on_token=recorder.record)
+            first_token_time = client.first_token_time
+            output_token_ids = client._prefix_tokens[0, client._num_original_tokens :].tolist()
+            completion = tokenizer.decode(output_token_ids, skip_special_tokens=True)
+            prompt_hash = token_ids_hash(prompt_ids)
+            drafted_tokens = client.drafted_tokens
+            accepted_tokens = client.accepted_tokens
+            verify_steps = client.verify_steps
+            if not native:
+                for key, value in client._validator.snapshot_stats().items():
+                    transport_stats[key] += value
+                if run["offload"] and not client._validator.io_stall.get("io_stall_available"):
+                    raise RuntimeError("missing SpecEdge offload metrics")
+                for key, value in client._validator.io_stall.items():
+                    if key != "io_stall_available":
+                        io_stats[key] += value
             completion_time = time.monotonic()
             request_e2e_ms = (completion_time - request_start) * 1000.0
             generated_tokens = len(output_token_ids)
@@ -459,7 +442,7 @@ async def main():
                 "e2e_ms": request_e2e_ms,
                 "request_e2e_ms": request_e2e_ms,
                 "generated_tokens": generated_tokens,
-                "input_token_count": sum(turn["input_token_count"] for turn in turn_results),
+                "input_token_count": len(prompt_ids),
                 **io_stats,
                 "io_stall_restore_count": io_stats["restores"],
                 "request_throughput_tok_s": generated_tokens / (request_e2e_ms / 1000.0) if request_e2e_ms > 0 else None,
@@ -467,14 +450,15 @@ async def main():
                 "ttft_basis": final_metrics.TTFT_BASIS,
                 "ttft_fallback_to_e2e": ttft_fallback,
                 "tpot_ms": tpot_ms,
-                "output_text": completions[0] if len(completions) == 1 else "\n\n".join(completions),
+                "output_text": completion,
                 "output_token_ids": output_token_ids,
-                "turns": turn_results,
+                "turns": [dict(turn_index=0, output_text=completion, output_token_ids=output_token_ids,
+                               input_ids_sha256=prompt_hash, input_token_count=len(prompt_ids))],
                 "drafted_tokens": drafted_tokens,
                 "accepted_tokens": accepted_tokens,
                 "verify_steps": verify_steps,
                 "acceptance_rate": accepted_tokens / drafted_tokens if drafted_tokens else 0.0,
-                "input_ids_sha256": turn_results[0]["input_ids_sha256"],
+                "input_ids_sha256": prompt_hash,
                 "eos_token_ids": signature["eos"]["effective"],
                 "stop_policy": "eos",
                 "accept_rate": accepted_tokens / drafted_tokens if drafted_tokens else 0.0,

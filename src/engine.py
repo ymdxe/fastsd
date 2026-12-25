@@ -347,7 +347,7 @@ class Decoding(ABC):
             from baselines.specedge.integration.modeling import load_tokenizer, model_config
 
             architecture = model_config(self.args.target_model)
-            chat = architecture.model_type == "qwen3" or self.args.dataset == "mt_bench"
+            chat = architecture.model_type == "qwen3"
             prompt_tokenizer, signature = load_tokenizer(
                 self.args.target_model, comparison_path, architecture, chat=chat,
             )
@@ -681,11 +681,9 @@ class Decoding(ABC):
 
             if self.args.dataset == "gsm8k":
                 input_text = sample["question"].strip() # for gsm8k dataset
-            elif self.args.dataset == "humaneval":
-                input_text = sample["prompt"].strip() # for humaneval dataset
-            elif self.args.dataset == "mt_bench":
-                sample["task_id"] = idx
-                input_text = sample["turns"][0].strip() # for mt_bench dataset
+            else:
+                input_text = sample["prompt"].strip()
+            sample.setdefault("task_id", sample.get("sample_id", idx))
 
             input_ids = tokenizer.encode(input_text, return_tensors="pt").to(draft_model.device)
             prefix = input_ids.clone()

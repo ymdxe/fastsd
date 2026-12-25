@@ -1,74 +1,34 @@
-# SpecEdge 官方基线复现
+# SpecEdge 实验路径
 
-本目录把论文 *SpecEdge: Scalable Edge-Assisted Serving Framework for Interactive LLMs*
-的官方实现作为 FastSD 的独立基线接入。官方源码位于 `official/`，以 Git submodule
-固定到：
+FastSD 在昇腾 910B 上使用自行复现的 [SpecEdge-Sched](../../src/specedge_scheduler.py)。
+它在 FastSD 的执行后端实现动态 FIFO 组批，调用入口是
+[engine.py](../../src/engine.py#L4837) 中的 `run_dynamic_fifo`。
+这组实验比较服务端调度策略，结果应标为 `specedge_sched`。
+详见[调度基线说明](../../docs/SPECEDGE_SCHEDULER_BASELINE.md)。
 
-```text
-https://github.com/kaist-ina/specedge.git
-1edcaf02ffc41a7b57726450c5357ed216a3b9bc
-```
+| 路径 | 是否需要官方源码 | 适用范围 |
+| --- | --- | --- |
+| SpecEdge-Sched | 否 | 910B 上的自研调度基线 |
+| 官方原版 | 是 | 固定版本只支持 CUDA，缺少张量并行（TP）和 KV offload，无法直接用于本项目的 910B 实验 |
+| adapted | 是 | 复用上游组件的独立适配实验，详见[适配说明](integration/README.md) |
 
-这里保留两条清晰边界：
+运行 adapted 路径时，多个客户端进程可能使 grpcio 线程总数过高。
+遇到线程创建失败时，检查各进程的线程数、系统任务数限制和客户端并发数。
+这是适配路径的运行资源问题。判断原版是否适合 910B 时，应看设备和内存管理能力。
 
-- `official/` 是论文作者发布的实现，不在 FastSD 中复制或改写其核心算法。
-- 本目录其余文件只提供版本检查、论文参数配置和复现说明，不把 FastSD 内部推理路径称为 SpecEdge 官方结果。
+## 可选的上游对照
 
-面向当前 FastSD 数据集和四方法对比的运行时适配器位于 `integration/`。它负责读取
-统一 canonical JSONL、按多个边缘 client 分片、复现泊松到达、精确记录 TTFT/TPOT 和
-导出生成文本；官方 `official/` 子模块保持不变。完整流程见
-[`docs/FOUR_METHOD_EVALUATION.md`](../../docs/FOUR_METHOD_EVALUATION.md)。
+日常运行和 CI 无需下载上游源码。`integration/` 还包含 FastSD 使用的数据集、
+采样和模型配置工具。仅在单独运行上游对照或 adapted 实验时，才需要在
+`baselines/specedge/official/` 准备以下版本。该目录由 Git 忽略。
 
-当 draft device 是 CPU 时，`integration/cpu_adapter.py` 提供
-`CPUCompatibleSpecEdgeEngine` 和 CPU-safe timing boundary；它复用官方模型、KV cache、
-Tree、SpecExec 和 proactive draft 调用协议，不构造一次性 `/generate` worker。网络侧的
-`integration/wire_codec.py` 显式负责 bf16 mask 的 uint16 raw-byte cast，目标端仍使用官方
-gRPC 服务。适配结果使用 `specedge_adapted` 或 `specedge_single_chain_adapted`，不可写成
-`specedge_official`。配置、运行命令、预算、TP2 和 offload 状态见
-[`integration/README.md`](integration/README.md)。
-
-最终实验的独立配置位于 `configs/final/`：Qwen3-8B/Qwen3-0.6B on A5000 24GB，以及
-Qwen3-32B/Qwen3-1.7B on A100 80GB。官方实现不含 TP 或 offload；适配层提供独立的
-Qwen3 双卡路径，但仍需在两张实卡上验证。服务器准备清单见
-[`docs/specedge_server_todo.md`](../../docs/specedge_server_todo.md)。
-
-## 当前 Windows 本地状态
-
-Windows 本地可以完成源码获取、版本固定、配置检查和 Python 语法编译；不能据此声称
-论文端到端系统或性能已经复现。官方启动路径使用 Linux Bash、SSH、CUDA Graph、gRPC
-以及多 GPU：服务端是 A100 40GB（32B 模型使用 A100 80GB），边缘侧按并发请求数配置
-`batch size x 2` 张消费级 GPU，论文主实验使用 RTX 4090，平均网络 RTT 为 14.07 ms。
-
-先运行本地检查：
-
-```powershell
+```bash
+git clone https://github.com/kaist-ina/specedge.git baselines/specedge/official
+git -C baselines/specedge/official checkout --detach 1edcaf02ffc41a7b57726450c5357ed216a3b9bc
 python baselines/specedge/repro.py doctor
-python baselines/specedge/repro.py paper-matrix
-python baselines/specedge/repro.py recommend-depth --verify-ms 94.2 --draft-ms 11 --rtt-ms 15
-python -m unittest tests.test_specedge_repro -v
-python scripts/run_tests.py
 ```
 
-`doctor` 在 Windows 上会给出运行时警告，但只要官方源码、固定提交和六份配置正确，
-本地集成检查应通过。统一入口在 FastSD 的 Python 3.10 环境中会跳过官方源码编译，
-因为官方源码使用 Python 3.14 语法。GitHub CI 用 Linux 跑调度回归，并在 Python 3.14 下运行官方源码检查。
-通过 `python scripts/run_tests.py --strict-official --test-python <FastSD环境的Python路径>`
-指定装有 CPU 测试依赖的独立解释器。`--test-pattern` 可重复指定 CPU 测试范围，默认发现所有测试。
-`doctor --strict-runtime` 用于完整 Linux GPU 运行环境，会把缺少的运行时条件视为失败。
-
-## 获取子模块
-
-新克隆 FastSD 时：
-
-```bash
-git clone --recurse-submodules <fastsd-repository-url>
-```
-
-已有克隆中：
-
-```bash
-git submodule update --init --recursive
-```
+以下配置仅用于独立对照。使用上游源码前请查阅对应版本的 LICENSE。
 
 ## 论文对齐配置
 
@@ -137,9 +97,3 @@ python src/metric/server_only.py -d result/paper/server_only_qwen3_14b_1.7b --gp
 ```
 
 32B target 对应 A100 80GB，指标命令的 GPU 参数改为 `A100-80`。
-
-## 许可证
-
-官方 `pyproject.toml` 写有 `license = "MIT"`，但仓库根目录 `LICENSE` 实际限制为研究、
-评估和教育用途，商业部署需要另行许可。集成保留官方子模块及其许可证；使用时应以
-`official/LICENSE` 的具体条款为准。

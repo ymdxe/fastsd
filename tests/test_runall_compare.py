@@ -16,13 +16,13 @@ class RunallCompareTests(unittest.TestCase):
         config_file = root / "baselines/specedge/integration/qwen3.comparison.example.json"
         config = json.loads(config_file.read_text())
         config["repo_path_linux"] = str(root)
-        config["dataset"]["name"] = "mgsm"
+        config["dataset"]["name"] = "gsm8k"
         layout = runall_compare.eval_suite.output_layout(config)
         manifest = {"instances": 128, "workload_hash": "test-workload"}
 
         for method in runall_compare.METHODS:
             target, edge, _, _ = runall_compare.build_commands(config, layout, manifest, method, 600)
-            self.assertEqual(edge[edge.index("--dataset") + 1], "mgsm")
+            self.assertEqual(edge[edge.index("--dataset") + 1], "gsm8k")
             self.assertEqual(edge[edge.index("--num_drafts") + 1], "128")
             self.assertIn(str(layout["canonical"]), edge)
             self.assertIn("test-workload", edge)

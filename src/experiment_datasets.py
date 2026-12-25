@@ -7,7 +7,7 @@ from pathlib import Path
 
 PERFORMANCE_DATASETS = ("sharegpt", "longbench")
 MAIN_DATASETS = ("humaneval", "gsm8k", *PERFORMANCE_DATASETS)
-DATASETS = (*MAIN_DATASETS, "mgsm", "mt_bench")
+DATASETS = MAIN_DATASETS
 NODES = ("node1", "node2", "node3", "node4")
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_DATASETS_FILE = "worker-datasets.json"

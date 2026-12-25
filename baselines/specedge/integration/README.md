@@ -1,5 +1,10 @@
 # SpecEdge in the FastSD evaluation suite
 
+This optional path needs the [upstream checkout](../README.md).
+The FastSD scheduler reproduction runs independently. In adapted deployments,
+grpcio threads can accumulate across client processes. Check thread counts and
+process limits when increasing concurrency.
+
 Use `qwen3.eval.example.json` with `scripts/eval_suite.py prepare` and `plan`.
 Set host-local model/tokenizer paths, interpreters, and `topology.instances`;
 the number of `specedge_draft_devices` must match. Run the generated server
@@ -54,13 +59,7 @@ Paths and BF16/FP16 are configurable; CPU draft defaults to FP32.
 
 HumanEval and MBPP pass@1 require explicit isolated execution at normalization
 (`--code-runner-image` with a pre-pulled image containing Python and `timeout`).
-GSM8K/MGSM use numeric answers. MT-Bench uses observed prior replies and emits
-per-turn output for judging; no judge score is inferred. For a first-turn-only
-FastSD comparison, set `specedge.mt_bench_turn_policy` to `first_turn_only`.
-For the performance comparison, set `dataset.fixed_history_path` to a JSON
-map from MT-Bench sample ID to the list of previous assistant replies. Every
-turn is an independent scheduled request whose prompt contains the same
-preceding turns in both implementations. Normalization saves generated text
+GSM8K uses numeric answers. Normalization saves generated text
 and token IDs for every dataset. Performance runs skip quality execution.
 
 ## No-offload and memory boundary
