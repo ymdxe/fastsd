@@ -1513,8 +1513,10 @@ start_edge() {
   shift 10
   local run="$1" gamma="$2" budget="$3" case_name="$4" arrival_rate="${5:-$ARRIVAL_RATE}" node="${6:-}"
   local request_timeout="${EDGE_REQUEST_TIMEOUT_S:-86400}"
-  local edge_target_model="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}"
-  [[ "$edge_target_model" == */* ]] || edge_target_model="/mnt/nfs0/zhangh/models/$edge_target_model"
+  local edge_target_model="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" edge_models_dir="/mnt/nfs0/zhangh/models"
+  [[ "$node" == node2 ]] && edge_models_dir="/vol1/zhangh/models"
+  local edge_target_name="${edge_target_model##*/}"
+  edge_target_model="$edge_models_dir/$edge_target_name"
   local client_script="scripts/zjh_ab/client.sh"
   local simulated_delay_ms="${SIMULATED_TRANSFER_DELAY_MS:-}"
   local edge_threads="$EDGE_THREADS"
@@ -1557,7 +1559,7 @@ start_edge() {
                 FASTSD_WORKER_DEVICES="$N4_WORKER_DEVICES")
   fi
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
-    NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
+    NODE3_PY="$py" MODELS="$edge_models_dir" DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="$edge_target_model" DRAFT_MODEL="$model" \
     EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
