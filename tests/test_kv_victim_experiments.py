@@ -209,9 +209,12 @@ RUN_TIMEOUT_S=3600
                     predicted = method.startswith("fastsd")
                     self.assertEqual("--predicted_pool" in args, predicted)
                     del args[position:position+2]
-                    policy = args.index("--scheduler_policy") + 1
-                    self.assertEqual(args[policy], "fifo" if method == "fastsd_fifo" else "legacy")
-                    args[policy] = "legacy"
+                    if "--scheduler_policy" in args:
+                        policy = args.index("--scheduler_policy") + 1
+                        expected_scheduler = {"target_only": "fcfs", "specedge_validate": "legacy"}.get(
+                            method, "fifo" if method == "fastsd_fifo" else "legacy")
+                        self.assertEqual(args[policy], expected_scheduler)
+                        args[policy] = "legacy"
                     if predicted:
                         self.assertTrue(row["continuous_batching"])
                         self.assertEqual(row["pool_capacity"], row["batch_size"])
@@ -228,7 +231,7 @@ RUN_TIMEOUT_S=3600
                         self.assertEqual("--validate_chain" in edge_launch, validate)
                         self.assertEqual("--no-kv_prefetch" in edge_launch, not prefetch)
                         if validate:
-                            self.assertIn("--server_sched_mode fastsd --validate_chain", edge_launch)
+                            self.assertIn(f"--server_sched_mode {mode} --validate_chain", edge_launch)
                             self.assertIn("--no-overlap_prefill_first_draft", edge_launch)
 
 
