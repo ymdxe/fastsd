@@ -152,7 +152,11 @@ class FinalCampaignTests(unittest.TestCase):
                 self.assertNotIn("snapshot_lookback_s", row)
                 env = launcher_environment(self.config, row, ROOT, ROOT / "spec", "fixture")
                 self.assertEqual(env["MEASUREMENT_MODE"], "full")
-                for key in ("DURATION_S", "SNAPSHOT_LOOKBACK_S", "FASTSD_WINDOW_DURATION_S",
+                self.assertEqual(env["DURATION_S"], "5")
+                self.assertEqual(env["WARMUP_S"], "60")
+                self.assertEqual(env["GRACE_S"], "0")
+                self.assertEqual(env["MAX_ROUND_S"], "3600")
+                for key in ("SNAPSHOT_LOOKBACK_S", "FASTSD_WINDOW_DURATION_S",
                             "FASTSD_ROUND_HARD_EPOCH", "FASTSD_REPORT_DURATION_S"):
                     self.assertNotIn(key, env)
                 env["LOCAL_PY"] = sys.executable
@@ -292,7 +296,7 @@ class FinalCampaignTests(unittest.TestCase):
             self.config["draft_splits"]["4"] = split
             self.config["workloads"]["M4"]["dataset_source"] = sources["humaneval"]
             runs, skipped = build_plan(self.config, "four_methods")
-            self.assertEqual(len(runs), 5)
+            self.assertEqual(len(runs), len(METHODS))
             self.assertFalse(skipped)
             source = Path(sources["humaneval"])
             expected = None
