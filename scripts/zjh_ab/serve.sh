@@ -155,12 +155,17 @@ if (( TARGET_TP_SIZE > 1 )) && [[ "${TARGET_BACKEND:-cuda}" == cuda || "${FASTSD
   fi
   NODE2_PY_PATH=$(command -v "$NODE2_PY")
   TORCHRUN="$(dirname "$NODE2_PY_PATH")/torchrun"
-  if [[ ! -x "$TORCHRUN" ]]; then
-    echo "torchrun is missing next to $NODE2_PY_PATH" >&2
-    exit 2
+  if [[ -x "$TORCHRUN" ]]; then
+    TORCHRUN_CMD=("$TORCHRUN")
+  elif [[ -x "${FASTSD_TORCHRUN:-/home/zhangh/venvs/fastsd_npu/bin/torchrun}" ]]; then
+    TORCHRUN_CMD=("${FASTSD_TORCHRUN:-/home/zhangh/venvs/fastsd_npu/bin/torchrun}")
+  else
+    # The NPU wrapper is not next to the venv's torchrun when it is used as
+    # NODE2_PY; run the same distributed entry through that interpreter.
+    TORCHRUN_CMD=("$NODE2_PY_PATH" -m torch.distributed.run)
   fi
   export PYTHON_EXEC="$NODE2_PY_PATH"
-  TARGET_LAUNCH=("$TORCHRUN" --nproc_per_node="$TARGET_TP_SIZE" --nnodes=1
+  TARGET_LAUNCH=("${TORCHRUN_CMD[@]}" --nproc_per_node="$TARGET_TP_SIZE" --nnodes=1
                  --master_addr=127.0.0.1 --master_port="$TP_MASTER_PORT")
   if [[ "$TP_MASTER_PORT" == 0 ]]; then
     # Static rendezvous would pass MASTER_PORT=0 on to every rank.

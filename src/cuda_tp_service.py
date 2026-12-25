@@ -7,6 +7,9 @@ import time
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as functional
+
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from .runtime import accelerator_runtime
 from .cache_protocol import CacheSnapshot
@@ -14,6 +17,45 @@ from .cache_transfer import CacheTransferManager
 from .kvcache_batching import KVCacheModel_batching
 from .kvcache_varlen import varlen_generate
 from .minimal_prefetch import CudaH1Copy
+
+
+# On the NPU build, torch.nn.functional.linear with a mixture of DTensor
+# weights and inputs is decomposed to aten.matmul, whose DTensor sharding
+# strategy is not registered.  The standard DTensor TP hooks still transform
+# the inputs correctly; only the final linear kernel needs to use aten.mm,
+# which does have a sharding strategy.  Keep this compatibility shim local to
+# the process-TP service and transparent for non-DTensor weights.
+_ORIGINAL_LINEAR = functional.linear
+
+
+def _linear_with_dtensor(input, weight, bias=None):
+    if not isinstance(weight, DTensor):
+        return _ORIGINAL_LINEAR(input, weight, bias)
+    if not isinstance(input, DTensor):
+        # Column-wise weights expect replicated input; row-wise weights expect
+        # the local input shard.  Normally the TP pre-hook already did this.
+        rowwise = any(
+            isinstance(placement, Shard) and placement.dim in (1, -1)
+            for placement in weight.placements
+        )
+        input = DTensor.from_local(
+            input,
+            weight.device_mesh,
+            [Shard(-1) if rowwise else Replicate()],
+            run_check=False,
+        )
+    if input.ndim == 2:
+        output = torch.mm(input, weight.t())
+    else:
+        original_shape = input.shape
+        output = torch.mm(input.reshape(-1, original_shape[-1]), weight.t())
+        output = output.reshape(*original_shape[:-1], output.shape[-1])
+    if bias is not None:
+        output = output + bias
+    return output
+
+
+functional.linear = _linear_with_dtensor
 
 
 class CudaTPService:

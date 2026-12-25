@@ -1628,7 +1628,9 @@ class Decoding(ABC):
                 else:
                     probe_npu_fused_attention(**probe_args)
                 attention_info["target_attention_preflight_passed"] = True
-            if device.type == "npu" and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0:
+            if (device.type == "npu"
+                    and int(getattr(self.args, "kv_residency_budget_mb", 0)) > 0
+                    and cuda_tp is None):
                 if tp_devices:
                     # Peer preflight may leave the calling thread on the peer.
                     check_npu_kv_transport(device, primary_device=target_model.device)

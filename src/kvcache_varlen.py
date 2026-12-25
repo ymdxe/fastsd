@@ -275,6 +275,18 @@ def _varlen_generate(
         for rank, (shard, local_normed) in enumerate(zip(shards, inputs, strict=True)):
             attn = shard.self_attn
             local_cos, local_sin = rotary[rank]
+            if layer_idx == 0 and os.environ.get("FASTSD_DEBUG_TP") == "1":
+                print(
+                    "[TPDBG]",
+                    f"rank={rank}",
+                    f"input={type(local_normed).__name__}",
+                    f"input_placements={getattr(local_normed, 'placements', None)}",
+                    f"q_plan={getattr(attn.q_proj, '_hf_tp_plan', None)}",
+                    f"q_prehooks={len(attn.q_proj._forward_pre_hooks)}",
+                    f"weight={type(attn.q_proj.weight).__name__}",
+                    f"weight_placements={getattr(attn.q_proj.weight, 'placements', None)}",
+                    flush=True,
+                )
             q = attn.q_proj(local_normed).view(-1, n_heads, head_dim)
             k = attn.k_proj(local_normed).view(-1, n_kv_heads, head_dim)
             v = attn.v_proj(local_normed).view(-1, n_kv_heads, head_dim)
