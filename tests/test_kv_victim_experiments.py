@@ -99,7 +99,7 @@ class KVVictimExperimentTests(unittest.TestCase):
         self.assertEqual(settings["fastsd_fifo"]["batch_planner"], "fifo")
         for stage in ("kv", "ablation"):
             rows, _ = build_plan(self.config, stage)
-            self.assertEqual(len(rows), 12)
+            self.assertEqual(len(rows), 36)
             self.assertEqual({r["method"] for r in rows}, set(METHODS))
         rows, _ = build_plan(self.config, "four_methods", method_filter=["fastsd", "fastsd_validate_predicted_pool"])
         self.assertEqual(len(rows), 1)
