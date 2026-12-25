@@ -158,11 +158,22 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                         "dataset_size": dataset_size,
                         "cpu_model_expected": cpu["cpu_model"] if cpu else None,
                         "gamma": gamma, "batch_size": batch_size, "token_budget": token_budget,
-                        "edge_threads": config["edge_threads"], "max_tokens": 16 if stage == "smoke" else config["max_tokens"],
+                        "edge_threads": config["edge_threads"],
+                        "edge_batch_workers": config.get("n1_edge_workers", 4),
+                        "n1_edge_threads": config.get("n1_edge_threads", 8),
+                        "n2_edge_threads": config.get("n2_edge_threads", 10),
+                        "n3_edge_threads": config.get("n3_edge_threads", 16),
+                        "n1_edge_workers": config.get("n1_edge_workers", 4),
+                        "n2_edge_workers": config.get("n2_edge_workers", 4),
+                        "n3_edge_workers": config.get("n3_edge_workers", 8),
+                        "n1_simulated_delay_ms": config.get("n1_simulated_delay_ms", 0),
+                        "n2_simulated_delay_ms": config.get("n2_simulated_delay_ms", 50),
+                        "n3_simulated_delay_ms": config.get("n3_simulated_delay_ms", 100),
+                        "max_tokens": 16 if stage == "smoke" else config["max_tokens"],
                         "warmup_requests_per_worker": 0 if window else config["warmup_requests"],
                         "requests": sum(requests), "draft_split": split,
                         "request_split": requests,
-                        "kv_budget_mib": config["kv_budget_mib"][pressure]}
+                        "kv_budget_mib": model.get("kv_budget_mib", config["kv_budget_mib"][pressure])}
             if full:
                 settings["measurement_mode"] = "full"
             if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
@@ -245,6 +256,7 @@ def launcher_environment(config, row, report, spec_path, tag):
     if row["stage"] == "four_methods":
         if row.get("measurement_mode") == "full":
             env["MEASUREMENT_MODE"] = "full"
+            env.update({key.upper(): str(config.get(key, default)) for key, default in WINDOW_DEFAULTS.items()})
         else:
             env.update({key.upper(): str(row[key]) for key in WINDOW_DEFAULTS})
             env["SNAPSHOT_LOOKBACK_S"] = str(row["snapshot_lookback_s"])
@@ -256,8 +268,14 @@ def launcher_environment(config, row, report, spec_path, tag):
         "TOTAL_REQUESTS": str(row["requests"]), "DATASET_ASSIGNMENT": row["dataset_assignment"], "ARRIVAL_DISTRIBUTION": "poisson", "ARRIVAL_SCOPE": "total",
         "ARRIVAL_RATE": str(row["offered_rate_rps"]), "ARRIVAL_SEED": str(row["seed"]), "SEED": str(row["seed"]),
         "DIAG_GAMMA": str(row["gamma"]), "DIAG_BUDGET": str(row["token_budget"]),
-        "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
+        "DIAG_KV_BUDGET_MB": str(model.get("kv_budget_mib", row["kv_budget_mib"]) or 0), "KV_PREFETCH_MB": str(model.get("h1_prefetch_mib", config.get("h1_prefetch_mib", 1024))),
+        "KV_PREFETCH_IMPLEMENTATION": str(config.get("kv_prefetch_implementation", "h1")),
+        "SSH_CONTROL_DIR": str(config.get("ssh_control_dir", "/tmp/fastsd_ssh_ctl")),
+        "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
         "EDGE_THREADS": str(row["edge_threads"]), "BATCH_SIZE": str(row["batch_size"]),
+        "N1_EDGE_THREADS": str(row["n1_edge_threads"]), "N2_EDGE_THREADS": str(row["n2_edge_threads"]), "N3_EDGE_THREADS": str(row["n3_edge_threads"]),
+        "N1_EDGE_BATCH_WORKERS": str(row["n1_edge_workers"]), "N2_EDGE_BATCH_WORKERS": str(row["n2_edge_workers"]), "N3_EDGE_BATCH_WORKERS": str(row["n3_edge_workers"]),
+        "N1_SIMULATED_TRANSFER_DELAY_MS": str(row["n1_simulated_delay_ms"]), "N2_SIMULATED_TRANSFER_DELAY_MS": str(row["n2_simulated_delay_ms"]), "N3_SIMULATED_TRANSFER_DELAY_MS": str(row["n3_simulated_delay_ms"]),
         "MAX_TOKENS": str(row["max_tokens"]), "WARMUP_REQUESTS": str(row["warmup_requests_per_worker"]),
         "EDGE_TARGET_MODEL": model.get("edge_target_path", target), "TARGET_MODEL_NODE2": model.get("target_path", target),
         "N4_TARGET_MODEL": model.get("n4_target_path", model.get("target_path", target)),
@@ -265,6 +283,12 @@ def launcher_environment(config, row, report, spec_path, tag):
         **{key.upper(): str(row[key]) for key in ("verify_method", "temperature", "top_k", "top_p",
                                                  "draft_top_k", "target_dtype", "draft_dtype", "stop_policy")},
     })
+    if row["method"] == "standard_sd":
+        env.update(EDGE_BATCH_SIZE="1", EDGE_MAX_INFLIGHT_PER_SLOT="1", BATCH_SIZE="1")
+    elif row["method"] in {"fastsd", "fastsd_noprefetch", "fastsd_fifo", "specedge_validate"}:
+        env["EDGE_BATCH_SIZE"] = str(row["batch_size"])
+        env["EDGE_BATCH_WORKERS"] = str(row["edge_batch_workers"])
+
     for node, drafts in enumerate(row["draft_split"], 1):
         requests = row["request_split"][node - 1] if row["request_split"] is not None else drafts * row["dataset_size"]
         env.update({f"N{node}_DRAFTS": str(drafts), f"N{node}_REQUESTS": str(requests),

@@ -1,38 +1,144 @@
 {
   "models_root": "/home/zhangh/models",
-  "priority_workloads": ["M1", "M2", "M3", "M4"],
-  "mechanism_drafts": 16,
-  "draft_splits": {"16": [4, 4, 8, 0]},
-  "base_rate_rps": 0.16,
+  "priority_workloads": [
+    "M1",
+    "M2",
+    "M3",
+    "M4"
+  ],
+  "mechanism_drafts": 32,
+  "draft_splits": {
+    "32": [
+      8,
+      8,
+      16,
+      0
+    ]
+  },
+  "base_rate_rps": 0.2,
   "edge_threads": 16,
   "max_tokens": 400,
   "warmup_requests": 0,
   "repetitions": 1,
-  "seed": 1234,
+  "seed": 2026,
   "slo_rounding_ms": 1,
-  "kv_budget_mib": {"low": 1536, "high": 1536},
+  "kv_budget_mib": {
+    "low": 1536,
+    "high": 1536
+  },
   "cpu_profiles": {
-    "node1": {"node": 1, "drafts": 4, "gamma": 2, "cpu_model": ""},
-    "node2": {"node": 2, "drafts": 4, "gamma": 4, "cpu_model": ""},
-    "node3": {"node": 3, "drafts": 8, "gamma": 8, "cpu_model": ""}
+    "node1": {
+      "node": 1,
+      "drafts": 8,
+      "gamma": 2,
+      "cpu_model": "",
+      "edge_threads": 8,
+      "edge_workers": 4,
+      "slots": 8,
+      "simulated_delay_ms": 0
+    },
+    "node2": {
+      "node": 2,
+      "drafts": 8,
+      "gamma": 4,
+      "cpu_model": "",
+      "edge_threads": 10,
+      "edge_workers": 4,
+      "slots": 8,
+      "simulated_delay_ms": 50
+    },
+    "node3": {
+      "node": 3,
+      "drafts": 16,
+      "gamma": 8,
+      "cpu_model": "",
+      "edge_threads": 16,
+      "edge_workers": 8,
+      "slots": 16,
+      "simulated_delay_ms": 100
+    }
   },
   "workloads": {
     "M1": {
-      "target": "Qwen3-8B", "draft": "Qwen3-0.6B", "dataset": "gsm8k", "main_requests": 96,
-      "node1_draft_path": "/home/zhangh/models/Qwen3-0.6B", "node2_draft_path": "/home/zhangh/models/Qwen3-0.6B-Base", "node3_draft_path": "/home/zhangh/models/Qwen3-0.6B"
+      "target": "Qwen3-8B",
+      "draft": "Qwen3-0.6B",
+      "dataset": "gsm8k",
+      "main_requests": 96,
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
+      "node2_draft_path": "/vol1/zhangh/models/Qwen3-0.6B-Base",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
+      "kv_budget_mib": 1536,
+      "h1_prefetch_mib": 512,
+      "timeout_s": 60,
+      "token_budget": 8192
     },
     "M2": {
-      "target": "Qwen3-32B", "draft": "Qwen3-1.7B-Base", "dataset": "sharegpt", "main_requests": 96,
-      "node1_draft_path": "/home/zhangh/models/Qwen3-1.7B-Base", "node2_draft_path": "/home/zhangh/models/Qwen3-1.7B-FP8", "node3_draft_path": "/home/zhangh/models/Qwen3-1.7B",
-      "npu_launcher_env": {"TARGET_TP_SIZE": 2, "TARGET_TP_GPUS": "0,1"}
+      "target": "Qwen3-32B",
+      "draft": "Qwen3-1.7B-Base",
+      "dataset": "sharegpt",
+      "main_requests": 96,
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B-Base",
+      "node2_draft_path": "/vol1/zhangh/models/Qwen3-1.7B-FP8",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B",
+      "npu_launcher_env": {
+        "TARGET_TP_SIZE": 2,
+        "TARGET_TP_GPUS": "0,1"
+      },
+      "kv_budget_mib": 1536,
+      "h1_prefetch_mib": 2048,
+      "timeout_s": 360,
+      "token_budget": 8192
     },
     "M3": {
-      "target": "Llama-2-7b-hf", "draft": "TinyLlama-1.1B-python-v0.1", "dataset": "longbench", "main_requests": 96,
-      "node1_draft_path": "/home/zhangh/models/TinyLlama-1.1B-python-v0.1", "node2_draft_path": "/home/zhangh/models/TinyLlama-1.1B-1T-OpenOrca", "node3_draft_path": "/home/zhangh/models/TinyLlama-1.1B-Chat-v1.0"
+      "target": "Llama-2-7b-hf",
+      "draft": "TinyLlama-1.1B-python-v0.1",
+      "dataset": "longbench",
+      "main_requests": 96,
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/TinyLlama-1.1B-python-v0.1",
+      "node2_draft_path": "/vol1/zhangh/models/TinyLlama-1.1B-1T-OpenOrca",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/TinyLlama-1.1B-Chat-v1.0",
+      "kv_budget_mib": 12288,
+      "h1_prefetch_mib": 3072,
+      "timeout_s": 60,
+      "token_budget": 4096
     },
     "M4": {
-      "target": "deepseek-coder-6.7b-instruct", "draft": "deepseek-coder-1.3b-base", "dataset": "humaneval", "main_requests": 96,
-      "node1_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-base", "node2_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-instruct", "node3_draft_path": "/home/zhangh/models/deepseek-coder-1.3b-base-safetensors"
+      "target": "deepseek-coder-6.7b-instruct",
+      "draft": "deepseek-coder-1.3b-base",
+      "dataset": "humaneval",
+      "main_requests": 96,
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-base",
+      "node2_draft_path": "/vol1/zhangh/models/deepseek-coder-1.3b-instruct",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-base-safetensors",
+      "kv_budget_mib": 5120,
+      "h1_prefetch_mib": 2048,
+      "timeout_s": 60,
+      "token_budget": 8192
     }
-  }
+  },
+  "n1_edge_threads": 8,
+  "n2_edge_threads": 10,
+  "n3_edge_threads": 16,
+  "n1_edge_workers": 4,
+  "n2_edge_workers": 4,
+  "n3_edge_workers": 8,
+  "batch_size": 16,
+  "token_budget": 8192,
+  "temperature": 0.7,
+  "top_p": 0.8,
+  "top_k": 0,
+  "draft_top_k": 8,
+  "duration_s": 900,
+  "warmup_s": 0,
+  "grace_s": 20,
+  "measurement_mode": "full",
+  "kv_prefetch_implementation": "h1",
+  "kv_prefetch_rate_mb_s": 0,
+  "kv_prefetch_idle_rate_mb_s": 0,
+  "kv_prefetch_online_fraction": 1.0,
+  "ssh_control_dir": "/tmp/fastsd_ssh_ctl",
+  "n1_simulated_delay_ms": 0,
+  "n2_simulated_delay_ms": 50,
+  "n3_simulated_delay_ms": 100,
+  "h1_prefetch_mib": 1024
 }

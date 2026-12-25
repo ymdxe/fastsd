@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# client.sh — run the draft edge on node3 against an already-running target.
+# client.sh â€” run the draft edge on node3 against an already-running target.
 #
 #   ./client.sh sd-cpu
 #   ./client.sh fastsd
@@ -126,6 +126,10 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
+elif [[ "$CASE" == standard_sd ]]; then
+  EXTRA=(--profile vanilla --server_sched_mode standard_sd --no-enable_pipeline
+         --no-enable_proactive_draft --no-enable_latency_priority
+         --no-overlap_prefill_first_draft --no-kv_prefetch)
 elif [[ "$CASE" =~ ^(fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo|specedge_validate)$ ]]; then
   EXTRA=(--profile custom --server_sched_mode "${CASE%%_*}" --validate_chain
          --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft --no-pipeline_gamma_adapt)
@@ -201,6 +205,9 @@ ARGS=(
 )
 if [[ -n "${EDGE_BATCH_SIZE:-}" ]]; then
   ARGS+=(--edge_batch_size "$EDGE_BATCH_SIZE")
+  if [[ -n "${EDGE_BATCH_WORKERS:-}" ]]; then
+    ARGS+=(--edge_batch_workers "$EDGE_BATCH_WORKERS")
+  fi
   # Per-worker mode uses one in-flight request per slot; make this explicit
   # so older util.py defaults cannot leave max_inflight>1 with batch_size=1.
   if [[ "$EDGE_BATCH_SIZE" == "1" ]]; then

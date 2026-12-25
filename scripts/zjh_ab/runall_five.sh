@@ -45,7 +45,7 @@ ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses 
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
-duration-s|DURATION_S|enable fixed-duration final round, 600–2700 seconds (snapshot default 2400)
+duration-s|DURATION_S|enable fixed-duration final round, 600â€“2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
@@ -1299,9 +1299,11 @@ check_cpu_host() {
     log "CPU preflight failed: node=$role host=$host probe=$output"
     return 1
   fi
-  local required=$((instances * host_threads))
+  local workers_var="N${role#node}_EDGE_BATCH_WORKERS"
+  local engine_workers="${!workers_var:-$instances}"
+  local required=$((engine_workers * host_threads))
   LC_ALL=C awk -v role="$role" -v host="$machine" -v cpus="$nproc" -v load1="$load1" \
-    -v instances="$instances" -v threads="$host_threads" -v required="$required" \
+    -v instances="$engine_workers" -v threads="$host_threads" -v required="$required" \
     -v reserve="$CPU_RESERVE_CORES" -v warn_only="$CPU_LOAD_WARN_ONLY" '
       BEGIN {
         free = (load1 < cpus) ? cpus - load1 : 0
@@ -1505,11 +1507,18 @@ start_edge() {
   local client_script="scripts/zjh_ab/client.sh"
   local simulated_delay_ms="${SIMULATED_TRANSFER_DELAY_MS:-}"
   local edge_threads="$EDGE_THREADS"
+  local edge_batch_workers="${EDGE_BATCH_WORKERS:-}"
   case "$node" in
-    node1) edge_threads="${N1_EDGE_THREADS:-$EDGE_THREADS}" ;;
-    node2) edge_threads="${N2_EDGE_THREADS:-$EDGE_THREADS}" ;;
-    node3) edge_threads="${N3_EDGE_THREADS:-$EDGE_THREADS}" ;;
-    node4) edge_threads="${N4_EDGE_THREADS:-$EDGE_THREADS}" ;;
+    node1) edge_threads="${N1_EDGE_THREADS:-$EDGE_THREADS}"; edge_batch_workers="${N1_EDGE_BATCH_WORKERS:-$edge_batch_workers}" ;;
+    node2) edge_threads="${N2_EDGE_THREADS:-$EDGE_THREADS}"; edge_batch_workers="${N2_EDGE_BATCH_WORKERS:-$edge_batch_workers}" ;;
+    node3) edge_threads="${N3_EDGE_THREADS:-$EDGE_THREADS}"; edge_batch_workers="${N3_EDGE_BATCH_WORKERS:-$edge_batch_workers}" ;;
+    node4) edge_threads="${N4_EDGE_THREADS:-$EDGE_THREADS}"; edge_batch_workers="${N4_EDGE_BATCH_WORKERS:-$edge_batch_workers}" ;;
+  esac
+  local node_delay_ms="${SIMULATED_TRANSFER_DELAY_MS:-}"
+  case "$node" in
+    node1) node_delay_ms="${N1_SIMULATED_TRANSFER_DELAY_MS:-${node_delay_ms:-0}}" ;;
+    node2) node_delay_ms="${N2_SIMULATED_TRANSFER_DELAY_MS:-${node_delay_ms:-50}}" ;;
+    node3) node_delay_ms="${N3_SIMULATED_TRANSFER_DELAY_MS:-${node_delay_ms:-100}}" ;;
   esac
   if [[ -z "$simulated_delay_ms" ]]; then
     case "$node" in
@@ -1539,7 +1548,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" MT_BENCH_TURNS=1 REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \
@@ -1553,7 +1562,7 @@ start_edge() {
     "${device_env[@]}" \
     FASTSD_FINAL_GATE_TIMEOUT_S="$READY_TIMEOUT" WARMUP_REQUESTS="${WARMUP_REQUESTS:-0}" \
     EDGE_REQUEST_TIMEOUT_S="$request_timeout" AR_REQUEST_TIMEOUT_S="$AR_REQUEST_TIMEOUT_S" \
-    FASTSD_SIMULATED_TRANSFER_DELAY_MS="$simulated_delay_ms" EDGE_SIMULATED_TRANSFER_DELAY_MS="$simulated_delay_ms" EDGE_MANAGED_TUNNEL=1 \
+    FASTSD_SIMULATED_TRANSFER_DELAY_MS="$node_delay_ms" EDGE_SIMULATED_TRANSFER_DELAY_MS="$node_delay_ms" EDGE_MANAGED_TUNNEL=1 \
     TARGET_URL="$url" RUN_TIMEOUT_S="$ROUND_TIMEOUT" HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-900}" \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     bash "$client_script" "$case_name"
