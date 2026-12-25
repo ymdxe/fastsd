@@ -45,7 +45,7 @@ ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses 
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
-duration-s|DURATION_S|enable fixed-duration final round, 600Ã¢â‚¬â€œ2700 seconds (snapshot default 2400)
+duration-s|DURATION_S|enable fixed-duration final round, 600ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
@@ -737,14 +737,10 @@ case "$RUNALL_SUITE" in
   final)
     REPORT_TITLE=FINAL
     [[ "${FINAL_METRICS:-0}" == 1 ]] || { log 'final suite requires FASTSD_FINAL_METRICS=1'; exit 2; }
-    if [[ "$FINAL_METHOD" == target_only || "$FINAL_METHOD" == standard_sd || "$FINAL_METHOD" == specedge_validate ]]; then
-      ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
-    elif [[ "$FINAL_METHOD" == *_lru* ]]; then
-      (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
-    fi
-    if [[ "$FINAL_METHOD" == *_noprefetch ]]; then
+    if [[ "$FINAL_METHOD" == target_only || "$FINAL_METHOD" == standard_sd || "$FINAL_METHOD" == specedge_validate || "$FINAL_METHOD" == *_noprefetch ]]; then
       ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
     else
+      [[ "$FINAL_METHOD" != *_lru* ]] || (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
       [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
       ROUNDS=("$FINAL_METHOD $FINAL_METHOD h1")
     fi
