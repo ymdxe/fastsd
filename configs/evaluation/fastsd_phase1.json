@@ -140,5 +140,11 @@
   "n1_simulated_delay_ms": 0,
   "n2_simulated_delay_ms": 50,
   "n3_simulated_delay_ms": 100,
-  "h1_prefetch_mib": 1024
+  "h1_prefetch_mib": 1024,
+  "node_gammas": {
+    "node1": 2,
+    "node2": 4,
+    "node3": 8,
+    "node4": 8
+  }
 }
