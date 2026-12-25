@@ -45,7 +45,7 @@ ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses 
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
-duration-s|DURATION_S|enable fixed-duration final round, 600â€“2700 seconds (snapshot default 2400)
+duration-s|DURATION_S|enable fixed-duration final round, 600Ã¢â‚¬â€œ2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
@@ -856,7 +856,9 @@ print_run_plan() {
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
     local planned_prefetch="$KV_PREFETCH_IMPLEMENTATION"
-    if [[ "${FINAL_METHOD:-}" == *_noprefetch ]]; then planned_prefetch=disabled; fi
+    if [[ "${FINAL_METHOD:-}" == *_noprefetch || "${FINAL_METHOD:-}" == target_only || "${FINAL_METHOD:-}" == standard_sd || "${FINAL_METHOD:-}" == specedge_validate ]]; then
+      planned_prefetch=disabled
+    fi
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
       "$planned_prefetch" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
