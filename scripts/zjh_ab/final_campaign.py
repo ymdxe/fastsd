@@ -284,8 +284,9 @@ def launcher_environment(config, row, report, spec_path, tag):
                                                  "draft_top_k", "target_dtype", "draft_dtype", "stop_policy")},
     })
     if row["method"] == "standard_sd":
+        edge_bs = max(2, int(config.get("batch_size", 16)))
         env.update(
-            EDGE_BATCH_SIZE=str(row["batch_size"]),
+            EDGE_BATCH_SIZE=str(edge_bs),
             EDGE_BATCH_WORKERS=str(row["edge_batch_workers"]),
             EDGE_MAX_INFLIGHT_PER_SLOT="1",
             BATCH_SIZE="1",
