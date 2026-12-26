@@ -187,7 +187,6 @@ fi
 ARGS=(
   --case "$CASE"
   --dataset "$DATASET" --data_path "$DATA_PATH"
-  --mt_bench_turns "$MT_BENCH_TURNS"
   --arrival_distribution "$ARRIVAL_DISTRIBUTION"
   --arrival_rate "$ARRIVAL_RATE"
   --arrival_seed "$ARRIVAL_SEED"
@@ -212,9 +211,13 @@ if [[ -n "${EDGE_BATCH_SIZE:-}" ]]; then
   fi
   # Per-worker mode uses one in-flight request per slot; make this explicit
   # so older util.py defaults cannot leave max_inflight>1 with batch_size=1.
-  if [[ "$EDGE_BATCH_SIZE" == "1" ]]; then
+  if [[ -n "${EDGE_MAX_INFLIGHT_PER_SLOT:-}" ]]; then
+    ARGS+=(--edge_max_inflight_per_slot "$EDGE_MAX_INFLIGHT_PER_SLOT")
+  elif [[ "$EDGE_BATCH_SIZE" == "1" ]]; then
     ARGS+=(--edge_max_inflight_per_slot 1)
   fi
+elif [[ -n "${EDGE_MAX_INFLIGHT_PER_SLOT:-}" ]]; then
+  ARGS+=(--edge_max_inflight_per_slot "$EDGE_MAX_INFLIGHT_PER_SLOT")
 fi
 if [[ "$CASE" != mindie && "$CASE" != ar && "$CASE" != vllm-ar && "$CASE" != target-only && "$CASE" != target_only ]]; then
   ARGS+=(--draft_model "$DRAFT_MODEL")

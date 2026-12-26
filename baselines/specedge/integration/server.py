@@ -445,7 +445,7 @@ def init_adapted(config, architecture, devices, recv_queue, resp_queue, npu_runt
     server = config["server"]
     dtype = official_server.config.dtype
     integration = config["integration"]
-    chat = integration.get("dataset") == "mt_bench" or (architecture.model_type == "qwen3" and not integration.get("campaign"))
+    chat = (architecture.model_type == "qwen3" and not integration.get("campaign"))
     tokenizer, signature = load_tokenizer(server["target_model"], server.get("tokenizer", server["target_model"]), architecture, chat=chat)
     model = load_model(server["target_model"], architecture, devices[0] if len(devices) == 1 else "cpu", dtype)
     if paged_kv_enabled(config):
@@ -522,7 +522,7 @@ def inference_worker(config_path, config, devices, method, recv_queue, resp_queu
             handshake = {}
             if config.get("integration"):
                 integration = config["integration"]
-                chat = integration.get("dataset") == "mt_bench" or (architecture.model_type == "qwen3" and not integration.get("campaign"))
+                chat = (architecture.model_type == "qwen3" and not integration.get("campaign"))
                 tokenizer, signature = load_tokenizer(server["target_model"], server.get("tokenizer", server["target_model"]), architecture, chat=chat)
                 util.load_dataset = lambda *_args, **_kwargs: []
                 util.load_tokenizer = lambda _path: tokenizer

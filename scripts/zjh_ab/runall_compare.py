@@ -165,7 +165,7 @@ def build_commands(config, layout, manifest, method, timeout):
         *cpu_prefix, edge_python, "edge/edge.py", *common, "--case", method,
         "--specedge-comparison", "--server_url", f"http://{address}:{port}", "--request_timeout", str(timeout),
         "--dataset_file", str(layout["canonical"]), "--workload_hash", manifest["workload_hash"],
-        "--exp_name", str(layout["local_root"] / method / "edge"), "--max_tasks_per_draft", "0", "--mt_bench_turns", "1",
+        "--exp_name", str(layout["local_root"] / method / "edge"), "--max_tasks_per_draft", "0",
         "--arrival_distribution", dataset["arrival_distribution"], "--arrival_rate", dataset["arrival_rate_rps"],
         "--arrival_seed", dataset["arrival_seed"], "--edge_threads", draft_threads, *placement,
         *([] if ar else ["--draft_model", models["node3_draft"], "--draft_dtype", settings.get("draft_dtype", "auto"),
@@ -352,8 +352,6 @@ def run(args):
     dataset.setdefault("arrival_seed", 42)
     if args.max_requests is not None:
         dataset["max_requests"] = args.max_requests
-    if args.dataset == "mt_bench" and not dataset.get("fixed_history_path"):
-        specedge["mt_bench_turn_policy"] = "first_turn_only"
     check_comparison_sampling(generation["temperature"], generation["top_p"], generation["top_k"], generation.get("verify_method"))
     if generation.get("stop_policy", "eos") != "eos":
         raise ValueError("runall_compare uses EOS stopping for all methods")

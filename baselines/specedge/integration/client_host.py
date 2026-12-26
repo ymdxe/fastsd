@@ -88,7 +88,6 @@ def _client_environment(config: dict, client_idx: int, device: str, start_epoch:
             "arrival_distribution", "immediate"
         ),
         "FASTSD_EVAL_WARMUP_REQUESTS": integration.get("warmup_requests", 0),
-        "SPECEDGE_MT_BENCH_TURN_POLICY": integration.get("mt_bench_turn_policy", "multi_turn"),
         })
     return {key: str(value) for key, value in values.items()}
 

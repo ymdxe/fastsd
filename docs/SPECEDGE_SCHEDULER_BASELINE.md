@@ -1,6 +1,11 @@
-# SpecEdge-Sched 云端调度基线（历史记录）
+# SpecEdge-Sched 云端调度基线
 
-以下命令对应历史版本。当前双端启动脚本使用 [FastSD 五种方法](fastsd_final_experiments.md#fastsd-五种方法)。
+910B 实验使用 FastSD 自行实现的 [动态 FIFO 调度器](../src/specedge_scheduler.py)，无需下载官方源码。
+固定版本的官方实现只支持 CUDA，缺少 TP 和 KV offload。另一路 adapted 实验使用了上游组件，
+其 grpcio 线程数随并发增加可能造成资源压力。详见[路径说明](../baselines/specedge/README.md)。
+
+下文的命令和分离 RPC 配置属于历史版本。当前双端启动脚本使用 [FastSD 五种方法](fastsd_final_experiments.md#fastsd-五种方法)。
+其中 `fastsd_fifo` 仍使用预测池，和 `--server_sched_mode specedge` 的动态 FIFO 是两条不同的执行路径。
 
 `--server_sched_mode specedge` 在 FastSD 的共享执行后端复现 SpecEdge 服务端的 dynamic FIFO 组批。实验标识为 `specedge_sched`，图例为 **SpecEdge-Sched**。本次实现基于 FastSD `f1ecb87cff7f26a8d5aeade616656c0fb2a9348c`。组批条件与阶段顺序来自官方 `InferenceController.loop`、`_check_batch_condition` 和 `_inference`。[SpecEdge 固定版本源码](https://github.com/kaist-ina/specedge/blob/1edcaf02ffc41a7b57726450c5357ed216a3b9bc/src/strategy/server_verify/specexec/grpc.py)
 

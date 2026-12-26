@@ -67,6 +67,7 @@
       "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
       "node2_draft_path": "/vol1/zhangh/models/Qwen3-0.6B-Base",
       "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
+      "node4_draft_path": "/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/Qwen3-0.6B",
       "kv_budget_mib": 1536,
       "h1_prefetch_mib": 512,
       "timeout_s": 60,
@@ -80,6 +81,7 @@
       "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B-Base",
       "node2_draft_path": "/vol1/zhangh/models/Qwen3-1.7B-FP8",
       "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B",
+      "node4_draft_path": "/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/Qwen3-1.7B-Base",
       "npu_launcher_env": {
         "TARGET_TP_SIZE": 2,
         "TARGET_TP_GPUS": "0,1"
@@ -97,6 +99,7 @@
       "node1_draft_path": "/mnt/nfs0/zhangh/models/TinyLlama-1.1B-python-v0.1",
       "node2_draft_path": "/vol1/zhangh/models/TinyLlama-1.1B-1T-OpenOrca",
       "node3_draft_path": "/mnt/nfs0/zhangh/models/TinyLlama-1.1B-Chat-v1.0",
+      "node4_draft_path": "/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/TinyLlama-1.1B-python-v0.1",
       "kv_budget_mib": 12288,
       "h1_prefetch_mib": 3072,
       "timeout_s": 60,
@@ -110,6 +113,7 @@
       "node1_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-base",
       "node2_draft_path": "/vol1/zhangh/models/deepseek-coder-1.3b-instruct",
       "node3_draft_path": "/mnt/nfs0/zhangh/models/deepseek-coder-1.3b-base-safetensors",
+      "node4_draft_path": "/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/deepseek-coder-1.3b-base",
       "kv_budget_mib": 5120,
       "h1_prefetch_mib": 2048,
       "timeout_s": 60,

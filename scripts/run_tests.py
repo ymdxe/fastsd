@@ -1,9 +1,4 @@
-"""Run the repository-wide CPU/static integration test suite.
-
-The runner intentionally does not install or execute heavyweight GPU model stacks.
-It verifies FastSD's unit tests and the pinned SpecEdge source/config integration.
-Under Python 3.14 it also compiles the complete official SpecEdge source.
-"""
+"""Run CPU regressions and compile local helpers. Upstream checks are opt-in."""
 
 from __future__ import annotations
 
@@ -45,8 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    official_python = sys.version_info[:2] == (3, 14)
-    if args.strict_official and not official_python:
+    if args.strict_official and sys.version_info[:2] != (3, 14):
         print(
             "[FAIL] --strict-official requires Python 3.14; "
             f"current interpreter is {sys.version.split()[0]}"
@@ -61,10 +55,6 @@ def main(argv: list[str] | None = None) -> int:
         for pattern in args.test_pattern or ["test*.py"]
     ]
     checks += [
-        (
-            "SpecEdge pinned-source and paper-config doctor",
-            [sys.executable, "baselines/specedge/repro.py", "doctor"],
-        ),
         (
             "FastSD SpecEdge integration helper compilation",
             [
@@ -92,7 +82,11 @@ def main(argv: list[str] | None = None) -> int:
             ],
         ),
     ]
-    if official_python:
+    if args.strict_official:
+        checks.append((
+            "Optional upstream revision and configuration checks",
+            [sys.executable, "baselines/specedge/repro.py", "doctor"],
+        ))
         checks.append(
             (
                 "Official SpecEdge Python 3.14 source compilation",
@@ -105,13 +99,6 @@ def main(argv: list[str] | None = None) -> int:
                 ],
             )
         )
-    else:
-        print(
-            "[SKIP] Official SpecEdge source compilation requires Python 3.14; "
-            f"current interpreter is {sys.version.split()[0]}",
-            flush=True,
-        )
-
     passed = True
     for label, command in checks:
         passed = run(label, command) and passed

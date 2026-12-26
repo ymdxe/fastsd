@@ -284,7 +284,12 @@ def launcher_environment(config, row, report, spec_path, tag):
                                                  "draft_top_k", "target_dtype", "draft_dtype", "stop_policy")},
     })
     if row["method"] == "standard_sd":
-        env.update(EDGE_BATCH_SIZE="1", EDGE_MAX_INFLIGHT_PER_SLOT="1", BATCH_SIZE="1")
+        env.update(
+            EDGE_BATCH_SIZE=str(row["batch_size"]),
+            EDGE_BATCH_WORKERS=str(row["edge_batch_workers"]),
+            EDGE_MAX_INFLIGHT_PER_SLOT="1",
+            BATCH_SIZE="1",
+        )
     elif row["method"] in {"fastsd", "fastsd_noprefetch", "fastsd_fifo", "specedge_validate"}:
         env["EDGE_BATCH_SIZE"] = str(row["batch_size"])
         env["EDGE_BATCH_WORKERS"] = str(row["edge_batch_workers"])

@@ -796,7 +796,7 @@ def _last_number(value: Any) -> str | None:
 
 
 def exact_match_quality(records: list[dict[str, Any]], dataset: str) -> float | None:
-    if dataset not in {"gsm8k", "mgsm"}:
+    if dataset != "gsm8k":
         return None
     scored = 0
     correct = 0
@@ -828,18 +828,6 @@ def pass_at_1_quality(records: list[dict[str, Any]], dataset: str) -> float | No
         if isinstance(value, bool):
             values.append(float(value))
         elif isinstance(value, (int, float)):
-            values.append(float(value))
-    return statistics.mean(values) if values else None
-
-
-def mt_bench_judge_quality(records: list[dict[str, Any]], dataset: str) -> float | None:
-    """Return a score only when an external judge explicitly supplied one."""
-    if dataset != "mt_bench":
-        return None
-    values = []
-    for record in records:
-        value = record.get("judge_score", record.get("mt_bench_score"))
-        if isinstance(value, (int, float)):
             values.append(float(value))
     return statistics.mean(values) if values else None
 
@@ -958,11 +946,9 @@ def summarize_requests(
         "quality_exact_match": exact_match_quality(request_records, dataset),
         "quality_pass_at_1": pass_at_1_quality(request_records, dataset),
         "humaneval_pass_at_1": pass_at_1_quality(request_records, dataset) if dataset == "humaneval" else None,
-        "mt_bench_judge_score": mt_bench_judge_quality(request_records, dataset),
         "quality_metric": (
-            "numeric_answer_accuracy" if dataset in {"gsm8k", "mgsm"}
+            "numeric_answer_accuracy" if dataset == "gsm8k"
             else "pass@1" if dataset in {"humaneval", "mbpp"}
-            else "judge_score" if dataset == "mt_bench"
             else "unset"
         ),
         "metric_definitions": {

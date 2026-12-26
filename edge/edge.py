@@ -1149,7 +1149,7 @@ class EdgeRunner(Decoding):
         from baselines.specedge.integration.modeling import compare_token_signatures, load_tokenizer, model_config
 
         architecture = model_config(self.args.target_model)
-        self._comparison_chat = architecture.model_type == "qwen3" or self.args.dataset == "mt_bench"
+        self._comparison_chat = architecture.model_type == "qwen3"
         target_path = os.environ.get("FASTSD_COMPARISON_TOKENIZER", self.args.target_model)
         draft_path = os.environ.get("FASTSD_COMPARISON_DRAFT_TOKENIZER", self.args.draft_model)
         self._comparison_tokenizer, target_signature = load_tokenizer(
@@ -1171,30 +1171,7 @@ class EdgeRunner(Decoding):
                 self._prepare_comparison_tokenizer()
             prompt = ADAPTERS[dataset].build_prompt(sample, self._comparison_tokenizer, chat=self._comparison_chat)
             return self._comparison_tokenizer.encode(prompt, return_tensors="pt")
-        if dataset != "mt_bench":
-            return tokenizer.encode(input_text, return_tensors="pt")
-
-        messages = [{"role": "user", "content": input_text}]
-        template_args = {
-            "tokenize": True,
-            "add_generation_prompt": True,
-            "return_tensors": "pt",
-        }
-        try:
-            input_ids = tokenizer.apply_chat_template(
-                messages,
-                enable_thinking=False,
-                **template_args,
-            )
-        except TypeError:
-            # Older compatible tokenizers may not expose Qwen3's
-            # enable_thinking switch, but still require the chat template.
-            input_ids = tokenizer.apply_chat_template(messages, **template_args)
-        if not torch.is_tensor(input_ids):
-            input_ids = torch.tensor(input_ids, dtype=torch.long)
-        if input_ids.dim() == 1:
-            input_ids = input_ids.unsqueeze(0)
-        return input_ids
+        return tokenizer.encode(input_text, return_tensors="pt")
 
     def postprocess(self, input_text, output_text):
         return output_text
@@ -1224,32 +1201,7 @@ class EdgeRunner(Decoding):
                 sample["prompt"].strip(),
                 str(sample.get("task_id", f"humaneval-{proc_id}-{idx}")),
             )
-        if dataset == "mgsm":
-            return (
-                sample["question"].strip(),
-                str(sample.get("task_id", sample.get("question_id", f"mgsm-{proc_id}-{idx}"))),
-            )
-        turn_index = max(0, min(int(getattr(self.args, "mt_bench_turns", 1)) - 1, len(sample.get("turns", [])) - 1))
-        turns = sample.get("turns") or [""]
-        return (
-            turns[turn_index].strip(),
-            str(sample.get("task_id", f"mtbench-{proc_id}-{idx}")),
-        )
-
-    def _expand_mt_bench_samples(self, samples: list[dict], dataset=None) -> list[dict]:
-        """Materialize MT-Bench single/dual turn workloads deterministically."""
-        if (dataset or self.args.dataset) != "mt_bench" or int(getattr(self.args, "mt_bench_turns", 1)) != 2:
-            return samples
-        expanded = []
-        for sample in samples:
-            turns = sample.get("turns") or []
-            for turn_index in range(min(2, len(turns))):
-                item = dict(sample)
-                item["prompt"] = str(turns[turn_index])
-                item["sample_id"] = f"{sample.get('task_id', sample.get('sample_id', len(expanded)))}-turn{turn_index + 1}"
-                item["task_id"] = item["sample_id"]
-                expanded.append(item)
-        return expanded
+        raise ValueError(f"Unsupported raw dataset: {dataset}")
 
     def _make_draft_cache(
         self,
@@ -1852,13 +1804,7 @@ class EdgeRunner(Decoding):
         from src.mindie_client import MindIEClient
 
         def format_prompt(sample, index):
-            prompt, task_id = self._sample_prompt(sample, proc_id, index)
-            if sample.get("dataset", self.args.dataset) == "mt_bench":
-                prompt = self.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}], tokenize=False,
-                    add_generation_prompt=True, enable_thinking=False,
-                )
-            return prompt, task_id
+            return self._sample_prompt(sample, proc_id, index)
 
         mindie = self.args.case == "mindie"
         vllm = self.args.case == "vllm-ar"
@@ -2199,7 +2145,6 @@ class EdgeRunner(Decoding):
             return cache[source]
         with source.open(encoding="utf-8") as stream:
             samples = [{**json.loads(line), "dataset": dataset} for line in stream if line.strip()]
-        samples = self._expand_mt_bench_samples(samples, dataset)
         if cache is not None:
             cache[source] = samples
         return samples

@@ -12,28 +12,20 @@ CODE_BLOCK = re.compile(r"```(?:python|py)?[ \t]*\n(.*?)(?:```|\Z)", re.S | re.I
 class DatasetAdapter:
     stop_markers = ("<|im_end|>", "<|eot_id|>", "</s>")
 
-    def build_prompt(self, record, tokenizer, *, chat, history=()):
-        messages = self.messages(record, history)
+    def build_prompt(self, record, tokenizer, *, chat):
         if not chat:
-            if len(messages) != 1:
-                raise ValueError("multi-turn evaluation requires a chat template")
-            return messages[0]["content"]
+            return record["prompt"]
         return tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False,
+            [{"role": "user", "content": record["prompt"]}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False,
         )
-
-    def messages(self, record, history):
-        return [{"role": "user", "content": record["prompt"]}]
-
-    def turn_count(self, record):
-        return 1
 
     def extract_answer(self, text):
         for marker in self.stop_markers:
             text = text.split(marker, 1)[0]
         return text.strip()
 
-    def evaluate(self, record, output, *, executor=None, judge=None):
+    def evaluate(self, record, output, *, executor=None):
         raise NotImplementedError
 
 
@@ -61,7 +53,7 @@ class CodeAdapter(DatasetAdapter):
         fenced = CODE_BLOCK.search(text)
         return (fenced[1] if fenced else text).strip("\r\n")
 
-    def evaluate(self, record, output, *, executor=None, judge=None):
+    def evaluate(self, record, output, *, executor=None):
         if executor is None:
             return {"metric": "pass@1", "score": None, "reason": "isolated executor required"}
         return {"metric": "pass@1", "score": int(executor(self.program(record, self.extract_answer(output))))}
@@ -87,31 +79,8 @@ class MBPPAdapter(CodeAdapter):
         return "\n".join([reference.get("test_setup_code") or "", code, *tests, ""])
 
 
-class MTBenchAdapter(DatasetAdapter):
-    def turn_count(self, record):
-        if "fixed_messages" in record["reference"]:
-            return 1
-        return len(record["reference"]["turns"])
-
-    def messages(self, record, history):
-        if "fixed_messages" in record["reference"]:
-            return record["reference"]["fixed_messages"]
-        turns = record["reference"]["turns"]
-        if len(history) >= len(turns):
-            raise ValueError("MT-Bench history already contains all turns")
-        messages = []
-        for index, response in enumerate(history):
-            messages.extend([{"role": "user", "content": turns[index]}, {"role": "assistant", "content": response}])
-        return [*messages, {"role": "user", "content": turns[len(history)]}]
-
-    def evaluate(self, record, output, *, executor=None, judge=None):
-        if not isinstance(output, list) or len(output) != self.turn_count(record):
-            return {"metric": "mt_bench_judge", "score": None, "reason": "missing turns"}
-        return {"metric": "mt_bench_judge", "score": judge(record, output) if judge else None, "completed_turns": len(output)}
-
-
-ADAPTERS = {"humaneval": HumanEvalAdapter(), "gsm8k": NumericAdapter(), "mgsm": NumericAdapter(),
-            "mt_bench": MTBenchAdapter(), "mbpp": MBPPAdapter(),
+ADAPTERS = {"humaneval": HumanEvalAdapter(), "gsm8k": NumericAdapter(),
+            "mbpp": MBPPAdapter(),
             "sharegpt": DatasetAdapter(), "longbench": DatasetAdapter()}
 
 

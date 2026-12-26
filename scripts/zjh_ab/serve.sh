@@ -155,12 +155,17 @@ if (( TARGET_TP_SIZE > 1 )) && [[ "${TARGET_BACKEND:-cuda}" == cuda || "${FASTSD
   fi
   NODE2_PY_PATH=$(command -v "$NODE2_PY")
   TORCHRUN="$(dirname "$NODE2_PY_PATH")/torchrun"
-  if [[ ! -x "$TORCHRUN" ]]; then
-    echo "torchrun is missing next to $NODE2_PY_PATH" >&2
-    exit 2
+  if [[ -x "$TORCHRUN" ]]; then
+    TORCHRUN_CMD=("$TORCHRUN")
+  elif [[ -x "${FASTSD_TORCHRUN:-/home/zhangh/venvs/fastsd_npu/bin/torchrun}" ]]; then
+    TORCHRUN_CMD=("${FASTSD_TORCHRUN:-/home/zhangh/venvs/fastsd_npu/bin/torchrun}")
+  else
+    # The NPU wrapper is not next to the venv's torchrun when it is used as
+    # NODE2_PY; run the same distributed entry through that interpreter.
+    TORCHRUN_CMD=("$NODE2_PY_PATH" -m torch.distributed.run)
   fi
   export PYTHON_EXEC="$NODE2_PY_PATH"
-  TARGET_LAUNCH=("$TORCHRUN" --nproc_per_node="$TARGET_TP_SIZE" --nnodes=1
+  TARGET_LAUNCH=("${TORCHRUN_CMD[@]}" --nproc_per_node="$TARGET_TP_SIZE" --nnodes=1
                  --master_addr=127.0.0.1 --master_port="$TP_MASTER_PORT")
   if [[ "$TP_MASTER_PORT" == 0 ]]; then
     # Static rendezvous would pass MASTER_PORT=0 on to every rank.
@@ -182,6 +187,9 @@ RESIDENCY=(
 )
 if [[ -n "${KV_PREFETCH_MB:-}" ]]; then
   RESIDENCY+=(--kv_prefetch_mb "$KV_PREFETCH_MB")
+fi
+if [[ -n "${PINNED_POOL_MB:-}" ]]; then
+  RESIDENCY+=(--pinned_pool_mb "$PINNED_POOL_MB")
 fi
 if [[ "${KV_OVERLAP_AUTO_FALLBACK:-1}" == "0" ]]; then
   RESIDENCY+=(--no-kv_overlap_auto_fallback)
@@ -210,6 +218,14 @@ COMMON=(
   "${RESIDENCY[@]}"
 )
 
+DRAFT_MODEL_RESOLVED="${DRAFT_MODEL:-$N2_DRAFT_MODEL}"
+if [[ "${TARGET_BACKEND:-cuda}" == npu && -n "$DRAFT_MODEL_RESOLVED" && ! -d "$DRAFT_MODEL_RESOLVED" ]]; then
+  _npu_tok_dir="/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/${DRAFT_MODEL_RESOLVED##*/}"
+  if [[ -d "$_npu_tok_dir" ]]; then
+    DRAFT_MODEL_RESOLVED="$_npu_tok_dir"
+  fi
+fi
+
 BASELINE_RESIDENCY=(--kv_residency_victim_policy lru)
 
 case "$CASE" in
@@ -228,7 +244,7 @@ case "$CASE" in
     export FASTSD_TARGET_MODE=speculative
     policy=legacy
     [[ "$CASE" != fastsd_fifo ]] || policy=fifo
-    COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}" --profile custom
+    COMMON+=(--draft_model "$DRAFT_MODEL_RESOLVED" --profile custom
              --server_sched_mode "${CASE%%_*}" --validate_chain --scheduler_policy "$policy"
              --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft)
     if [[ "$CASE" == fastsd* ]]; then
@@ -249,7 +265,7 @@ case "$CASE" in
     ;;
   sd-cpu|standard_sd|standard-sd-kv-budget|standard-sd-kv-budget-lru|standard-sd-kv-budget-random|specedge|specedge-single-chain)
     export FASTSD_TARGET_MODE=speculative
-    COMMON+=(--draft_model "${DRAFT_MODEL:-$N2_DRAFT_MODEL}")
+    COMMON+=(--draft_model "$DRAFT_MODEL_RESOLVED")
     start_power_monitor
     case "$CASE" in
       standard-sd-kv-budget) BASELINE_RESIDENCY=(--kv_residency_victim_policy cost_minus_idle_descending) ;;

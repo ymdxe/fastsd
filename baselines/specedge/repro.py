@@ -188,7 +188,7 @@ def doctor(strict_runtime: bool = False) -> int:
     warnings: list[str] = []
 
     if not OFFICIAL_ROOT.is_dir():
-        failures.append("official submodule is missing; run git submodule update --init --recursive")
+        failures.append("optional upstream checkout is missing (see baselines/specedge/README.md)")
     else:
         revision = _git_revision()
         if revision != EXPECTED_OFFICIAL_SHA:
