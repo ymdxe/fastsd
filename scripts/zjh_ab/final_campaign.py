@@ -191,7 +191,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 settings.update(target_runtime="cloud_service", target_verify_method="autoregressive",
                                 prefill_protocol="target_only", draft_structure="none",
                                 batch_planner="fcfs", kv_restore_mode="disabled",
-                                predicted_pool=False, pool_capacity=1, continuous_batching=False)
+                                predicted_pool=False, pool_capacity=1, continuous_batching=False, batch_size=1)
             elif method == "standard_sd":
                 settings.update(prefill_protocol="standard_sd", draft_structure="single_chain",
                                 batch_planner="standard_sd_fifo", kv_restore_mode="demand_only",
@@ -203,7 +203,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                                 predicted_pool=False, pool_capacity=batch_size, continuous_batching=True)
             if settings["kv_budget_mib"] > 0:
                 settings.update(kv_reclaim_policy="budget",
-                                kv_victim_policy="lru" if lru else "cost_minus_idle_descending")
+                                kv_victim_policy="lru" if lru or not method.startswith("fastsd") else "cost_minus_idle_descending")
             if config.get("runall_controller") == "npu":
                 settings["runall_controller"] = "npu"
             if config.get("n4_draft_layout"):

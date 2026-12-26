@@ -184,7 +184,8 @@ class ResidentCacheTests(unittest.TestCase):
         worker = SimpleNamespace(
             args=SimpleNamespace(target_model="tiny-qwen3", target_device="cpu", target_tp_size=1,
                                  target_tp_gpus="0", target_attention_backend="sdpa_per_sequence", max_tokens=2,
-                                 batch_size=2, token_budget=4, prefill_chunk_quantum=3, kv_residency_budget_mb=0),
+                                 temp=0, top_k=0, top_p=1, batch_size=2, token_budget=4,
+                                 prefill_chunk_quantum=3, kv_residency_budget_mb=0),
             last_generation_metrics={}, color_print=mock.Mock(), persist_target_metrics=mock.Mock(),
             _maybe_start_energy_service=mock.Mock(return_value=None),
             _start_energy_campaign=mock.Mock(return_value=False), _stop_energy_campaign=mock.Mock(),
@@ -224,6 +225,18 @@ class ResidentCacheTests(unittest.TestCase):
             self.assertEqual([event["token_id"] for event in stream], expected)
             self.assertEqual(queue.get_nowait()["output_token_ids"], expected)
             self.assertTrue(queue.empty())
+
+        # With one slot even a partial prefill retains ownership through decode.
+        calls.clear()
+        worker.args.batch_size = 1
+        worker.args.temp, worker.args.top_p = 0.7, 0.8
+        ingress.put(request("long"))
+        ingress.put(request("short"))
+        with mock.patch("src.engine.varlen_generate", forward):
+            Decoding.run_target_process_autoregressive(worker, Tokenizer(), ingress, responses)
+        self.assertEqual(calls, [[("long", 3)], [("long", 3)], [("long", 2)], [("long", 1)],
+                                 [("short", 1)], [("short", 1)], [("new", 1)]])
+        self.assertEqual(worker.last_generation_metrics["fastsd_scheduler"]["peak_cache_sessions"], 1)
 
     def test_reset_releases_storage_and_probability_state(self):
         m = self.manager()

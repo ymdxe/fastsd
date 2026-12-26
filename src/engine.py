@@ -105,6 +105,7 @@ PREFETCH_BEFORE_SUBMIT = os.environ.get("KV_PREFETCH_BEFORE_SUBMIT", "0").lower(
 }
 from .scheduler_runtime import (
     CacheResidency,
+    ExecutionOutcome,
     IngressRelay,
     KVPrefetchWorker,
     PrefetchCoordinator,
@@ -1080,7 +1081,8 @@ class Decoding(ABC):
                     head_dim=getattr(target_model.model.layers[0].self_attn, "head_dim",
                                      config.hidden_size // config.num_attention_heads),
                 )
-        cache = KVCacheModel_batching(target_model, temperature=0, top_k=0, top_p=1,
+        cache = KVCacheModel_batching(target_model, temperature=self.args.temp,
+                                     top_k=self.args.top_k, top_p=self.args.top_p,
                                      attention_backend=self.args.target_attention_backend)
         kv_budget_bytes = int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2
         paged_pool = make_paged_pool(target_model, self.args, tp_size=tp_size) if paged else None
@@ -1107,7 +1109,7 @@ class Decoding(ABC):
         def kv_bytes_for(tokens):
             return paged_pool.rounded_bytes(tokens) if paged_pool is not None else tokens * kv_bytes_per_token
         cache.bounded_probabilities = True
-        cache.greedy_ar = True
+        cache.greedy_ar = self.args.temp == 0
         cache.vocab_size = target_model.config.vocab_size
         forward_varlen = cuda_tp.forward if cuda_tp else varlen_generate
         max_default = int(self.args.max_tokens)
@@ -1137,7 +1139,8 @@ class Decoding(ABC):
             "ar_peak_batch_tokens": 0, "campaign_start_monotonic_s": time.monotonic(),
             "kv_residency_budget_mb": int(getattr(self.args, "kv_residency_budget_mb", 0)),
             "kv_bytes_per_token": kv_bytes_per_token,
-            "ar_sampling": "greedy", "kv_eos_releases": 0,
+            "ar_sampling": "greedy" if cache.greedy_ar else "multinomial", "kv_eos_releases": 0,
+            "peak_cache_sessions": 0,
             "target_attention_backend": self.args.target_attention_backend if use_varlen else None,
             "target_device": str(model_device), "target_dtype": str(target_model.dtype),
             "target_npu_indices": target_npu_indices(model_device, tp_devices, tp_gpus),
@@ -1275,6 +1278,7 @@ class Decoding(ABC):
             return result
 
         def record_forward(rows, tokens, started):
+            metrics["peak_cache_sessions"] = max(metrics["peak_cache_sessions"], len(cache._past_key_values))
             decode_rows = sum(bool(state.output_ids) for state, _ in rows)
             prefill_rows = len(rows) - decode_rows
             prefill_tokens = sum(residual.numel() for state, residual in rows if not state.output_ids)
@@ -1412,7 +1416,8 @@ class Decoding(ABC):
                         forward_start = time.perf_counter()
                         sequences = ar_forward(
                             forward_varlen, cache, target_model, [residual for _, residual in batch],
-                            [state.key for state, _ in batch], None, is_prefill=True, sample_next=False,
+                            [state.key for state, _ in batch], None, is_prefill=True,
+                            sample_next=not cache.greedy_ar,
                         )
                         tokens = torch.stack([sequence[-1] for sequence in sequences]).tolist()
                         record_forward(batch, token_budget - remaining, forward_start)
@@ -1437,7 +1442,8 @@ class Decoding(ABC):
                             forward_start = time.perf_counter()
                             sequences = ar_forward(
                                 cache.generate, padded, 1, [batch[i][0].key for i in rows], tokenizer.pad_token_id,
-                                is_prefill=fresh, input_lens=[prefix.numel() for prefix in prefixes], sample_next=False,
+                                is_prefill=fresh, input_lens=[prefix.numel() for prefix in prefixes],
+                                sample_next=not cache.greedy_ar,
                             )
                             for i, token in zip(rows, torch.stack([seq[-1] for seq in sequences]).tolist(), strict=True):
                                 tokens[i] = token
@@ -1904,8 +1910,14 @@ class Decoding(ABC):
             if removed:
                 task_queues.remove_work_ids(removed)
 
+        single_session = standard_sd and self.args.batch_size == 1
+        active_single_pid = None
+
         def cleanup_session(pid):
             """Discard a terminal session without copying its KV to the CPU."""
+            nonlocal active_single_pid
+            if pid == active_single_pid:
+                active_single_pid = None
             with cache_lock:
                 ticket = residency.retire_session_locked(pid)
                 kv_cache_manager.reset(pid)
@@ -3255,6 +3267,9 @@ class Decoding(ABC):
                                        for items in categories.values() for item in items}
                     pending = (projected_items[key] for key in work_items if key in projected_items)
             stats = {}
+            # Keep other sessions queued between the owner's verify RPCs.
+            if active_single_pid is not None:
+                pending = (item for item in pending if item.proc_id == active_single_pid)
             plan = plan_standard_sd(
                 pending, batch_size=self.args.batch_size,
                 token_budget=self.args.token_budget, cycle=cycle,
@@ -4092,7 +4107,7 @@ class Decoding(ABC):
 
         def submit_plan(plan):
             """Atomically admit the whole plan, then hand it to the executor."""
-
+            nonlocal active_single_pid
 
             item_by_id = {item.work_id: item for item in plan._selected_items}
             batch = [_slice_request(item_by_id[sl.work_id], sl) for sl in plan.ordered_slices]
@@ -4214,6 +4229,8 @@ class Decoding(ABC):
                 if PREFETCH_BEFORE_SUBMIT and not use_h1_prefetch:
                     refresh_prefetch()
                 executor.submit(job)
+                if single_session and active_single_pid is None:
+                    active_single_pid = batch[0]["proc_id"]
                 scheduler_metrics["actual_plans"] += 1
             except BaseException:
                 in_flight["plan"] = None
@@ -4786,6 +4803,7 @@ class Decoding(ABC):
             if standard_sd:
                 scheduler_metrics.update(
                     method="standard_sd", scheduler="standard_sd", batch_size=self.args.batch_size,
+                    single_active_session=single_session,
                     effective_token_budget=self.args.token_budget, predictive_kv_prefetch=False,
                     kv_prefetch_effective_mode="disabled", prefetch_lookahead_rounds=0,
                     prefetch_horizon_limit=0, prefetch_h2_max_pids=0, prefetch_before_submit=False,
@@ -4829,7 +4847,9 @@ class Decoding(ABC):
                     elif msg["control_type"] != "prefill_timing":
                         reply_error(msg, "unknown control message")
 
-                def execute(phase):
+                @torch.no_grad()
+                def run_phase(phase):
+                    scheduler_metrics["execution_thread"] = threading.current_thread().name
                     if energy_service is not None:
                         energy_service.enter_active()
                     try:
@@ -4841,6 +4861,19 @@ class Decoding(ABC):
                     finally:
                         if energy_service is not None:
                             energy_service.exit_active()
+
+                    return ExecutionOutcome(job=phase)
+
+                def execute(phase):
+                    # FIFO releases reservations only after this phase completes.
+                    executor.submit(phase)
+                    outcome = executor.wait_result()
+                    if outcome.error is not None:
+                        raise outcome.error
+
+                executor = SinglePlanExecutor(run_phase, name="specedge-target-executor",
+                                              thread_setup=_bind_target_device)
+                executor.start()
 
                 def sealed(batch_id, requests, reason, at):
                     scheduler_metrics["admission_batches"] += 1

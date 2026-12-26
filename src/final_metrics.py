@@ -22,8 +22,8 @@ DELIVERY_READY = "client_delivery_v1\n"
 def validate_window(duration_s, warmup_s, grace_s, max_round_s):
     if not all(type(value) is int for value in (duration_s, warmup_s, grace_s, max_round_s)):
         raise ValueError("round timings must be integer seconds")
-    if not 600 <= duration_s <= 2700 or not 0 <= warmup_s < duration_s:
-        raise ValueError("require 600 <= duration_s <= 2700 and 0 <= warmup_s < duration_s")
+    if not 180 <= duration_s <= 2700 or not 0 <= warmup_s < duration_s:
+        raise ValueError("require 180 <= duration_s <= 2700 and 0 <= warmup_s < duration_s")
     if grace_s < 0 or not duration_s + warmup_s + grace_s <= max_round_s <= 3600:
         raise ValueError("require grace_s >= 0 and duration_s + warmup_s + grace_s <= max_round_s <= 3600")
 

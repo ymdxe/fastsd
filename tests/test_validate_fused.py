@@ -128,6 +128,53 @@ class ValidateIntegration(unittest.TestCase):
                 (r['draft_output'][-r['gamma']:], r['draft_prob_block'], s['accepted'], s['final_token'])
                 for r, s in rounds]
 
+    def test_standard_sd_one_slot_holds_session_between_rpcs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args = arguments('standard_sd', temp, 2)
+            args.batch_size = 1
+            model = llama()
+            worker = CloudTargetWorker(args)
+            worker._load_target_model_for_service = lambda *_: model
+            worker._maybe_start_energy_service = lambda: None
+            source, replies = queue.Queue(), defaultdict(queue.Queue)
+            for pid in (0, 1, 2):
+                source.put(dict(proc_id=pid, task_type='prefill', draft_output=[1, 2], prefix_len=2))
+            with ThreadPoolExecutor(1) as pool:
+                cloud = pool.submit(worker.run_target_process_batching, SimpleNamespace(pad_token_id=0),
+                                    source, replies)
+                try:
+                    self.assertEqual(replies[0].get(timeout=10)['status'], 'prefill_ok')
+                    source.put(dict(proc_id=0, task_type='verify', prefix_len=2, gamma=1,
+                                    draft_output=[7], tail_only=True, verify_method='greedy'))
+                    self.assertIn('final_token', replies[0].get(timeout=10))
+                    for pid in (1, 2):
+                        self.assertTrue(replies[pid].empty())
+                        source.put(dict(proc_id=pid - 1, control_type='session_release'))
+                        self.assertEqual(replies[pid].get(timeout=10)['status'], 'prefill_ok')
+                finally:
+                    source.put(None)
+                    cloud.result(timeout=10)
+            self.assertEqual(worker.last_generation_metrics['fastsd_scheduler']['peak_cache_sessions'], 1)
+
+    def test_specedge_validate_forwards_run_on_bound_executor(self):
+        bound, forwards = set(), set()
+        bind = engine.set_thread_device
+        generate = engine.varlen_generate
+
+        def record_binding(device):
+            bind(device)
+            bound.add(threading.current_thread())
+
+        def record_forward(*args, **kwargs):
+            forwards.add(threading.current_thread())
+            return generate(*args, **kwargs)
+
+        with patch.object(engine, 'set_thread_device', record_binding), patch.object(
+                engine, 'varlen_generate', record_forward):
+            self.run_pair('specedge', 4, 17)
+        self.assertEqual([t.name for t in forwards], ['specedge-target-executor'])
+        self.assertTrue(forwards <= bound)
+
     def test_predicted_pool_preserves_seeded_atomic_validate(self):
         for length in (17, 139):
             base, _, reference = self.run_pair("fastsd", 4, length)

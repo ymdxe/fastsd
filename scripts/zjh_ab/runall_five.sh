@@ -45,7 +45,7 @@ ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses 
 seed|SEED|model RNG seed (default 1234)
 warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
-duration-s|DURATION_S|enable fixed-duration final round, 600ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ2700 seconds (snapshot default 2400)
+duration-s|DURATION_S|enable fixed-duration final round, 180-2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
 grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
@@ -468,8 +468,8 @@ if (( ! FULL_MODE )) && [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROU
   for setting in DURATION_S WARMUP_S GRACE_S MAX_ROUND_S; do
     [[ "${!setting}" =~ ^(0|[1-9][0-9]{0,3})$ ]] || cli_error "$setting must be integer seconds"
   done
-  (( 600 <= DURATION_S && DURATION_S <= 2700 && WARMUP_S < DURATION_S )) ||
-    cli_error 'require 600 <= duration-s <= 2700 and 0 <= warmup-s < duration-s'
+  (( 180 <= DURATION_S && DURATION_S <= 2700 && WARMUP_S < DURATION_S )) ||
+    cli_error 'require 180 <= duration-s <= 2700 and 0 <= warmup-s < duration-s'
   if (( TOKEN_SNAPSHOT )); then
     if [[ -z "${SNAPSHOT_LOOKBACK_S:-}" ]]; then
       SNAPSHOT_LOOKBACK_S=$(( DURATION_S - WARMUP_S < 600 ? DURATION_S - WARMUP_S : 600 ))
@@ -566,28 +566,6 @@ WAIT_LINEAR_ALPHA="${WAIT_LINEAR_ALPHA:-}"
 FASTSD_IDEMPOTENCY_MAX_ENTRIES="${FASTSD_IDEMPOTENCY_MAX_ENTRIES:-4096}"
 FASTSD_IDEMPOTENCY_TTL_S="${FASTSD_IDEMPOTENCY_TTL_S:-1800}"
 
-
-SSH_CONTROL_DIR="${SSH_CONTROL_DIR:-$ROOT/runtime/ssh-control}"
-export SSH_CONTROL_DIR
-SSH_CONFIG_FILE="${SSH_CONFIG_FILE:-$HOME/.local/share/fastsd-console/ssh-config}"
-SSH_OPTS=()
-if [[ -r "$SSH_CONFIG_FILE" ]]; then
-  SSH_OPTS+=(-F "$SSH_CONFIG_FILE")
-fi
-SSH_OPTS+=(
-  -o BatchMode=yes
-  -o TCPKeepAlive=yes
-  -o ServerAliveInterval=15
-  -o ServerAliveCountMax=3
-  -o ConnectTimeout=20
-  -o ControlMaster=auto
-  -o ControlPersist=600
-  -o ControlPath="$SSH_CONTROL_DIR/%C"
-)
-RSYNC_SSH=ssh
-for option in "${SSH_OPTS[@]}"; do
-  RSYNC_SSH+=" '${option//\'/\'\'}'"
-done
 
 log() { printf '%s %s\n' "$(date -Ins)" "$*" >&2; }
 
@@ -825,12 +803,20 @@ print_run_plan() {
     fi
     printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE"
     if [[ "$RUNALL_SUITE" == final ]]; then
-      printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=fastsd\n'
-      printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
-      local victim=cost_minus_idle_descending planner=robin restore=h1
-      [[ "${FINAL_METHOD:-}" != *_lru* ]] || victim=lru
-      [[ "${FINAL_METHOD:-}" != *_fifo ]] || planner=fifo
-      [[ "${FINAL_METHOD:-}" != *_noprefetch ]] || restore=demand_only
+      local victim=lru planner restore=demand_only protocol="$FINAL_METHOD" mode continuous=0 pool=0
+      case "$FINAL_METHOD" in
+        target_only) mode=vanilla planner=fcfs restore=disabled ;;
+        standard_sd) mode=standard_sd planner=standard_sd_fifo ;;
+        specedge_validate) mode=specedge planner=fifo continuous=1 ;;
+        fastsd*)
+          mode=fastsd protocol=validate_chain planner=robin continuous=1 pool=1
+          [[ "$FINAL_METHOD" == *_lru* ]] || victim=cost_minus_idle_descending
+          [[ "$FINAL_METHOD" != *_fifo ]] || planner=fifo
+          [[ "$FINAL_METHOD" == *_noprefetch ]] || restore=h1
+          ;;
+      esac
+      printf 'target_runtime=cloud_service prefill_protocol=%s server_sched_mode=%s\n' "$protocol" "$mode"
+      printf 'continuous_batching=%s predicted_pool=%s phase_capacity=%s mixed_forward=%s\n' "$continuous" "$pool" "$BATCH_SIZE" "$pool"
       printf 'kv_reclaim_policy=budget kv_victim_policy=%s\n' "$victim"
       printf 'batch_planner=%s kv_restore_mode=%s\n' "$planner" "$restore"
     fi
@@ -1009,6 +995,28 @@ if (( WINDOW_MODE )) && [[ -z "${FASTSD_ROUND_HARD_EPOCH:-}" ]]; then
 fi
 ROUND_HARD_EPOCH="${FASTSD_ROUND_HARD_EPOCH:-0}"
 WINDOW_CUTOFF_EPOCH=$((ROUND_HARD_EPOCH - 60))
+SSH_CONTROL_DIR="${SSH_CONTROL_DIR:-$ROOT/runtime/ssh-control}"
+export SSH_CONTROL_DIR
+SSH_CONFIG_FILE="${SSH_CONFIG_FILE:-$HOME/.local/share/fastsd-console/ssh-config}"
+SSH_OPTS=()
+if [[ -r "$SSH_CONFIG_FILE" ]]; then
+  SSH_OPTS+=(-F "$SSH_CONFIG_FILE")
+fi
+SSH_OPTS+=(
+  -o BatchMode=yes
+  -o TCPKeepAlive=yes
+  -o ServerAliveInterval=15
+  -o ServerAliveCountMax=3
+  -o ConnectTimeout=20
+  -o ControlMaster=auto
+  -o ControlPersist=600
+  -o ControlPath="$SSH_CONTROL_DIR/%C"
+)
+RSYNC_SSH=ssh
+for option in "${SSH_OPTS[@]}"; do
+  RSYNC_SSH+=" '${option//\'/\'\'}'"
+done
+
 mkdir -p "$SSH_CONTROL_DIR"
 chmod 700 "$SSH_CONTROL_DIR"
 if [[ "$RUNALL_SUITE" == fastsd_abba && "$SKIP_SYNC" == 1 ]]; then

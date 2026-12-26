@@ -15,7 +15,7 @@ from scripts.zjh_ab.final_workload import replicate, shard
 from src.draft_work_queue import DraftWorkQueue
 from src.experiment_datasets import resolve_placement, worker_dataset
 from src.experiment_devices import configured_worker_devices, parse_node4_draft_layout
-from src.final_metrics import TTFT_BASIS, TokenRecorder, record_worker_gamma
+from src.final_metrics import TTFT_BASIS, TokenRecorder, record_worker_gamma, validate_window
 from src.specedge_scheduler import WorkerInbox, run_dynamic_fifo
 
 
@@ -250,6 +250,15 @@ class FinalCampaignTests(unittest.TestCase):
         self.assertIsNone(collect_io_stall(events, [{"kv_io_wait_drops": 1}], True, 1, 11)[1])
         self.assertIsNone(collect_io_stall(events[1:], [{}], True, 1, 11)[1])
 
+    def test_three_minute_formal_baselines(self):
+        validate_window(180, 0, 0, 600)
+        with self.assertRaises(ValueError):
+            validate_window(179, 0, 0, 600)
+        self.config.update(duration_s=180, warmup_s=0, max_round_s=600, batch_size=16)
+        rows, _ = build_plan(self.config, "four_methods", method_filter=METHODS[:4])
+        self.assertEqual([r["batch_size"] for r in rows], [1, 1, 16, 16])
+        self.assertEqual({(r["snapshot_lookback_s"], r["max_tokens"]) for r in rows}, {(180, 400)})
+
     def test_four_methods_share_full_dataset_per_draft_and_run_once(self):
         rows, skipped = build_plan(self.config, "four_methods")
         self.assertFalse(skipped)
@@ -481,7 +490,9 @@ class FinalCampaignTests(unittest.TestCase):
                     self.assertIn("max_tokens=400", launch)
                     self.assertIn("gpu=0,1 tp=2", launch)
                     self.assertIn("target_gamma=16 n1_gamma=4 n2_gamma=6 n3_gamma=12 n4_gamma=16", launch)
-                    self.assertIn("continuous_batching=1 predicted_pool=1", launch)
+                    self.assertIn(f"continuous_batching={int(row['continuous_batching'])} "
+                                  f"predicted_pool={int(row['predicted_pool'])}", launch)
+                    self.assertIn(f"batch_planner={row['batch_planner']} kv_restore_mode={row['kv_restore_mode']}", launch)
                     self.assertNotIn("target_launch_blocked=", launch)
 
             for option, value, message in (("--token-budget", "16", "bridge"),

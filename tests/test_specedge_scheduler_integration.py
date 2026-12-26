@@ -231,7 +231,7 @@ class TargetIntegration(unittest.TestCase):
                 stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", mode,
                     "--kv_residency_reclaim_policy", "budget", "--kv_residency_victim_policy", "lru",
                     "--no-kv_prefetch", "--kv_residency_budget_mb", "1", "--target_device", "cpu",
-                    "--batch_size", "1", "--exp_name", temp]))
+                    "--batch_size", "2", "--token_budget", "2", "--exp_name", temp]))
                 args = parse_arguments()
                 args.vocab_size = 32
                 worker = CloudTargetWorker(args)

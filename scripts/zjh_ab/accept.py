@@ -866,8 +866,8 @@ def main():
     if args.window or args.full:
         from scripts.zjh_ab.final_report import json_file, window_accepted
 
-        if args.window and not (600 <= args.duration_s <= 2700 and 0 <= args.warmup_s < args.duration_s):
-            parser.error("require 600 <= duration-s <= 2700 and 0 <= warmup-s < duration-s")
+        if args.window and not (180 <= args.duration_s <= 2700 and 0 <= args.warmup_s < args.duration_s):
+            parser.error("require 180 <= duration-s <= 2700 and 0 <= warmup-s < duration-s")
         summaries = []
         for source in map(Path, args.paths):
             if (source / "window_summary.json").is_file() or (source / "round_failure").is_file():
