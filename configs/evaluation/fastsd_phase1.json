@@ -79,7 +79,7 @@
       "dataset": "sharegpt",
       "main_requests": 96,
       "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B-Base",
-      "node2_draft_path": "/vol1/zhangh/models/Qwen3-1.7B-FP8",
+      "node2_draft_path": "/vol1/zhangh/models/Qwen3-1.7B",
       "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-1.7B",
       "node4_draft_path": "/home/zhangh/workspace/notes/fastsd/exp/npu-table6-20261202/draft-tokenizers/Qwen3-1.7B-Base",
       "npu_launcher_env": {
