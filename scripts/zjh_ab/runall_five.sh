@@ -47,7 +47,7 @@ warmup-requests|WARMUP_REQUESTS|warm-up requests per edge worker
 measurement-mode|MEASUREMENT_MODE|final: full (drain assignment, no deadline) or snapshot
 duration-s|DURATION_S|enable fixed-duration final round, 180-2700 seconds (snapshot default 2400)
 warmup-s|WARMUP_S|discard completions before this many seconds (default 60)
-grace-s|GRACE_S|maximum time to drain in legacy window mode (default 120; token snapshots stop at cutoff)
+grace-s|GRACE_S|post-window drain time (default 120 seconds, 0 for token snapshots)
 max-round-s|MAX_ROUND_S|whole-round deadline including setup and cleanup (snapshot default 3600)
 snapshot-lookback-s|SNAPSHOT_LOOKBACK_S|token throughput and latency lookback at duration-s (four_methods default 600)
 Inference and scheduling|
@@ -462,7 +462,7 @@ if (( ! FULL_MODE )) && [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROU
     TOKEN_SNAPSHOT=1
     DURATION_S="${DURATION_S:-2400}"
     MAX_ROUND_S="${MAX_ROUND_S:-3600}"
-    GRACE_S=0
+    GRACE_S="${GRACE_S:-0}"
   fi
   DURATION_S="${DURATION_S:-900}" WARMUP_S="${WARMUP_S:-60}" GRACE_S="${GRACE_S:-120}" MAX_ROUND_S="${MAX_ROUND_S:-1800}"
   for setting in DURATION_S WARMUP_S GRACE_S MAX_ROUND_S; do
@@ -1767,10 +1767,9 @@ stop_round() {
   if [[ -n "${TARGET_STATE:-}" ]] && remote_command "$GPU_HOST" "$GPU_PY" "$GPU_REPO/scripts/zjh_ab/managed_job.py" owns-port "$TARGET_STATE" "$PORT"; then
     local exit_reply deadline=$((SECONDS + STOP_TIMEOUT))
     exit_reply=$(ssh_gpu "curl --noproxy '*' -sf -m 5 -X POST http://127.0.0.1:${PORT}/exit") || exit_reply=""
-    if [[ -z "$exit_reply" || "${exit_reply// /}" == *'"status":"worker_exited"'* ]]; then
-      deadline=$SECONDS
-    while (( SECONDS < deadline )); do
-      remote_command "$GPU_HOST" "$GPU_PY" -c \
+    # /exit acknowledges the sentinel before the worker flushes its trace.
+    if (( WINDOW_MODE )) && [[ "${exit_reply// /}" == *'"draining":true'* ]]; then
+      until remote_command "$GPU_HOST" "$GPU_PY" -c \
         'import json
 import sys
 from pathlib import Path
@@ -1779,10 +1778,18 @@ path = Path(sys.argv[1])
 if not path.is_file():
     sys.exit(1)
 scheduler = json.loads(path.read_text()).get("fastsd_scheduler", {})
-sys.exit(scheduler.get("metrics_status", "complete") not in {"complete", "partial"})' \
-        "$GPU_EXP_ROOT/$CURRENT_RUN/target/scheduler_metrics.json" && break
-      sleep 2
-    done
+sys.exit(scheduler.get("metrics_status") not in {"complete", "partial"})' \
+        "$GPU_EXP_ROOT/$CURRENT_RUN/target/scheduler_metrics.json"; do
+        if (( SECONDS >= deadline )); then
+          log "target did not finalize metrics within ${STOP_TIMEOUT}s"
+          cleanup_failed=1
+          break
+        fi
+        sleep 2
+      done
+    elif (( WINDOW_MODE )) && [[ -z "$exit_reply" ]]; then
+      log "target did not acknowledge /exit"
+      cleanup_failed=1
     fi
   fi
   cleanup_jobs || cleanup_failed=1

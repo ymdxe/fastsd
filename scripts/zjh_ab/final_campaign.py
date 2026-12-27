@@ -173,7 +173,8 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                         "warmup_requests_per_worker": 0 if window else config["warmup_requests"],
                         "requests": sum(requests), "draft_split": split,
                         "request_split": requests,
-                        "kv_budget_mib": model.get("kv_budget_mib", config["kv_budget_mib"][pressure])}
+                        "kv_budget_mib": model.get("kv_budget_mib", config["kv_budget_mib"][pressure]),
+                        "h1_prefetch_mib": model.get("h1_prefetch_mib", config.get("h1_prefetch_mib", 1024))}
             if full:
                 settings["measurement_mode"] = "full"
             if settings["verify_method"] != "rejection" or token_budget <= target_gamma:
@@ -268,7 +269,7 @@ def launcher_environment(config, row, report, spec_path, tag):
         "TOTAL_REQUESTS": str(row["requests"]), "DATASET_ASSIGNMENT": row["dataset_assignment"], "ARRIVAL_DISTRIBUTION": "poisson", "ARRIVAL_SCOPE": "total",
         "ARRIVAL_RATE": str(row["offered_rate_rps"]), "ARRIVAL_SEED": str(row["seed"]), "SEED": str(row["seed"]),
         "DIAG_GAMMA": str(row["gamma"]), "DIAG_BUDGET": str(row["token_budget"]),
-        "DIAG_KV_BUDGET_MB": str(model.get("kv_budget_mib", row["kv_budget_mib"]) or 0), "KV_PREFETCH_MB": str(model.get("h1_prefetch_mib", config.get("h1_prefetch_mib", 1024))),
+        "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "KV_PREFETCH_MB": str(row["h1_prefetch_mib"]),
         "KV_PREFETCH_IMPLEMENTATION": str(config.get("kv_prefetch_implementation", "h1")),
         "SSH_CONTROL_DIR": str(config.get("ssh_control_dir", "/tmp/fastsd_ssh_ctl")),
         "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
@@ -279,7 +280,7 @@ def launcher_environment(config, row, report, spec_path, tag):
         "MAX_TOKENS": str(row["max_tokens"]), "WARMUP_REQUESTS": str(row["warmup_requests_per_worker"]),
         "EDGE_TARGET_MODEL": model.get("edge_target_path", target), "TARGET_MODEL_NODE2": model.get("target_path", target),
         "N4_TARGET_MODEL": model.get("n4_target_path", model.get("target_path", target)),
-        "SYNC_ONLY": "0", "SKIP_SYNC": "0",
+        "SYNC_ONLY": "0", "SKIP_SYNC": env.get("SKIP_SYNC", "0"),
         **{key.upper(): str(row[key]) for key in ("verify_method", "temperature", "top_k", "top_p",
                                                  "draft_top_k", "target_dtype", "draft_dtype", "stop_policy")},
     })
@@ -503,7 +504,7 @@ def main():
         parser.add_argument(f"--n{node}-gamma", type=int, help=f"fixed draft depth for node{node} (overrides fallback)")
     for key in WINDOW_DEFAULTS:
         parser.add_argument("--" + key.replace("_", "-"), type=int,
-                            help="accepted for compatibility; four_methods stops at the snapshot" if key == "grace_s" else None)
+                            help="post-window drain time excluded from the snapshot" if key == "grace_s" else None)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
     if args.dataset_placement is not None:
@@ -536,7 +537,8 @@ def main():
     if args.kv_budget_mb is not None:
         if args.stage != "four_methods" or args.kv_budget_mb < 0:
             parser.error("--kv-budget-mb requires four_methods and a nonnegative budget")
-        config["kv_budget_mib"]["low"] = args.kv_budget_mb
+        for workload in args.workload or ["M4"]:
+            config["workloads"][workload]["kv_budget_mib"] = args.kv_budget_mb
     default_controller = "npu" if os.access(ROOT / "run_npu_python.sh", os.X_OK) else "node1"
     config["runall_controller"] = os.environ.get("RUNALL_CONTROLLER") or default_controller
     if config["runall_controller"] not in {"node1", "npu"}:

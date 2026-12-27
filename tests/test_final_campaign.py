@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ from scripts.zjh_ab.final_workload import replicate, shard
 from src.draft_work_queue import DraftWorkQueue
 from src.experiment_datasets import resolve_placement, worker_dataset
 from src.experiment_devices import configured_worker_devices, parse_node4_draft_layout
-from src.final_metrics import TTFT_BASIS, TokenRecorder, record_worker_gamma, validate_window
+from src.final_metrics import TTFT_BASIS, TokenRecorder, record_request, record_worker_gamma, validate_window
 from src.specedge_scheduler import WorkerInbox, run_dynamic_fifo
 
 
@@ -36,6 +37,23 @@ class FinalCampaignTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.config_path = Path(temp.name) / "config.json"
         self.config_path.write_text(json.dumps(self.config))
+
+    def test_shared_slot_lanes_publish_one_header_per_stream(self):
+        start = threading.Barrier(8)
+        directory = self.config_path.parent
+
+        def finish(sample_id):
+            sample = dict(sample_id=sample_id, scheduled_arrival_s=0, dataset="longbench")
+            recorder = TokenRecorder(directory, 0, sample, 1000, worker_start=1000)
+            start.wait()
+            recorder.record(1001, 3)
+            record_request(directory, 0, sample)
+
+        with patch.dict(os.environ, FASTSD_FINAL_RUN_ID="trial", FASTSD_FINAL_NODE="node1"), ThreadPoolExecutor(8) as pool:
+            list(pool.map(finish, range(8)))
+        for stream in ("tokens", "requests"):
+            rows = read_csv(directory / f"{stream}-0.csv")
+            self.assertCountEqual([row["sample_id"] for row in rows], list(map(str, range(8))))
 
     def test_central_queue_replays_claims_and_shares_the_static_trace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -477,8 +495,14 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertEqual([row["method"] for row in rows], list(METHODS))
             self.assertEqual({(row["dataset"], row["max_tokens"], row["token_budget"]) for row in rows},
                              {("humaneval", 400, 4096)})
-            zero = subprocess.check_output(command + ["--method", "fastsd", "--kv-budget-mb", "0"], cwd=ROOT, env=env, text=True)
-            self.assertEqual(json.loads(zero)["kv_budget_mib"], 0)
+            self.config["workloads"]["M4"].update(kv_budget_mib=5120, h1_prefetch_mib=1024)
+            self.config_path.write_text(json.dumps(self.config))
+            for budget in (0, 2048):
+                override = json.loads(subprocess.check_output(
+                    command + ["--method", "fastsd", "--kv-budget-mb", str(budget)], cwd=ROOT, env=env, text=True))
+                self.assertEqual(override["kv_budget_mib"], budget)
+                launch = launcher_environment(self.config, override, output, output / "spec.json", "override")
+                self.assertEqual((launch["DIAG_KV_BUDGET_MB"], launch["KV_PREFETCH_MB"]), (str(budget), "1024"))
             for row in rows:
                 with self.subTest(method=row["method"]):
                     launch_env = launcher_environment(self.config, row, output, output / "spec.json", "m4-test")

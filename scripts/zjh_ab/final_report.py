@@ -1656,7 +1656,6 @@ def main():
                 spec[key] = int(override)
         if override := os.environ.get("FASTSD_REPORT_SNAPSHOT_LOOKBACK_S"):
             spec["snapshot_lookback_s"] = int(override)
-            spec["grace_s"] = 0
         return collect(args.directory, spec, json_lines(args.workload))
     campaign_report(args.directory)
     return 0

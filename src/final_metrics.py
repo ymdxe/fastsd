@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -96,17 +97,25 @@ def record_worker_gamma(directory, worker, depth):
                              proc_id=worker, worker_gamma=depth))
 
 
+# Sibling lanes for one logical worker share its CSV files. Serialize the
+# empty-file check through close so a second lane cannot publish a header.
+_csv_lock = threading.Lock()
+
+
+def _append_csv(path, fields, row, *, extrasaction="raise"):
+    with _csv_lock, path.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fields, extrasaction=extrasaction)
+        if handle.tell() == 0:
+            writer.writeheader()
+        writer.writerow(row)
+
+
 def record_request(directory, worker, record):
     row = {**record, "run_id": os.environ.get("FASTSD_FINAL_RUN_ID"),
            "node": os.environ.get("FASTSD_FINAL_NODE"), "raw_json": json.dumps(record)}
     if "verify_gamma_histogram" in record:
         row["verify_gamma_histogram"] = json.dumps(record["verify_gamma_histogram"], sort_keys=True)
-    path = Path(directory) / f"requests-{worker}.csv"
-    with path.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, REQUEST_FIELDS, extrasaction="ignore")
-        if handle.tell() == 0:
-            writer.writeheader()
-        writer.writerow(row)
+    _append_csv(Path(directory) / f"requests-{worker}.csv", REQUEST_FIELDS, row, extrasaction="ignore")
 
 
 TOKEN_FIELDS = ("run_id", "node", "proc_id", "dataset", "sample_id", "elapsed_s", "output_position",
@@ -147,11 +156,7 @@ class TokenRecorder:
                    ttft_ms=(at - self.worker_start) * 1000 if self.last_output is None else None,
                    arrival_ttft_ms=(at - self.arrival) * 1000 if self.last_output is None else None,
                    output_gap_ms=(at - self.last_output) * 1000 if self.last_output is not None else None)
-        with self.path.open("a", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, TOKEN_FIELDS)
-            if handle.tell() == 0:
-                writer.writeheader()
-            writer.writerow(row)
+        _append_csv(self.path, TOKEN_FIELDS, row)
         self.position = position
         self.last_output = at
 

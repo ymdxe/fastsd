@@ -1672,6 +1672,7 @@ class Decoding(ABC):
         # KV caches.  See src/scheduler_runtime.py for the ownership contract.
         scheduler_state = {"wrr_cursor": 0, "current_cycle": 0}
         scheduler_metrics = {
+            "target_runtime": "cloud_service",
             "iterations": 0,
             "used_tokens": 0,
             "plans": 0,
