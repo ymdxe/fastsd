@@ -178,8 +178,8 @@ class CudaH1Copy:
 class H1Prefetcher:
     """One candidate table and at most one outstanding copy per pid.
 
-    All speculative destinations share the H1 cap. The inline scheduler also
-    accounts for the current and next batch against the residency budget.
+    All speculative destinations share the H1 cap. The predicted pool
+    publishes only the latest budgeted forecast to this worker.
     """
 
     def __init__(self, *, residency, manager, get_cache, driver, metrics,
@@ -196,6 +196,8 @@ class H1Prefetcher:
         self.reserved_bytes = 0
         self.queue, self.queued = deque(), set()
         self.condition = threading.Condition()
+        self.budget_work = None
+        self.budget_error = None
         self.stopped = False
         self.thread = None
         for name in ("prefetch_ready_hit", "prefetch_pending_hit", "prefetch_demand_miss", "prefetch_session_hits",
@@ -226,6 +228,12 @@ class H1Prefetcher:
 
     refresh = submit
 
+    def submit_budget(self, work):
+        # Coalesce ingress updates instead of building a backlog of old plans.
+        with self.condition:
+            self.budget_work = work
+            self.condition.notify()
+
     def stop(self):
         with self.condition:
             self.stopped = True
@@ -240,15 +248,30 @@ class H1Prefetcher:
             self.thread_setup()
         except Exception as exc:
             self._error(exc)
+            self.budget_error = exc
+            if self.on_ready is not None:
+                self.on_ready()
             return
         while True:
             with self.condition:
-                if not self.queue and not self.stopped:
+                if not self.queue and self.budget_work is None and not self.stopped:
                     self.condition.wait(.01)
                 if self.stopped:
                     return
+                work = self.budget_work
                 pid = self.queue.popleft() if self.queue else None
                 self.queued.discard(pid)
+            if work is not None:
+                try:
+                    work()
+                except Exception as exc:
+                    self.budget_error = exc
+                    return
+                finally:
+                    with self.condition:
+                        if self.budget_work is work:
+                            self.budget_work = None
+                    self.on_ready()
             try:
                 self.collect()
                 if pid is not None:
@@ -292,7 +315,8 @@ class H1Prefetcher:
             size = self.driver.describe(snapshot.cache)
             return (snapshot, size) if size > 0 else (None, 0)
 
-    def prepare(self, pid, *, wait_for_source=False, budget_source=None, session_hint=False):
+    def prepare(self, pid, *, wait_for_source=False, budget_source=None, session_hint=False,
+                cancelled=None):
         with self.lock:
             if pid in self.tickets or pid in self.preparing or not self._eligible_locked(pid):
                 return False
@@ -333,7 +357,8 @@ class H1Prefetcher:
             ticket = self.driver.allocate(pid, snapshot, size, self.clock())
             with self.lock:
                 current = self._snapshot_locked(pid)
-                if current is None or not ticket.matches(current) or not self._eligible_locked(pid):
+                if ((cancelled is not None and cancelled()) or current is None
+                        or not ticket.matches(current) or not self._eligible_locked(pid)):
                     self.metrics["prefetch_skipped_stale"] += 1
                     self.driver.release(ticket)
                     self.reserved_bytes -= size

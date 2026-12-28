@@ -426,6 +426,9 @@ class TargetPoolTests(unittest.TestCase):
     def test_incremental_h1_dispatches_before_slowest_copy(self):
         self.check_h1(all_cold=False)
 
+    def test_ready_forward_bypasses_blocked_h1_submission(self):
+        self.check_h1(all_cold=False, block_submit=True)
+
     def test_all_cold_starts_first_copy_before_submitting_the_rest(self):
         self.check_h1(all_cold=True)
 
@@ -434,7 +437,7 @@ class TargetPoolTests(unittest.TestCase):
             with self.subTest(all_cold=cold):
                 self.check_h1(all_cold=cold, prefetch=False)
 
-    def check_h1(self, *, all_cold, prefetch=True):
+    def check_h1(self, *, all_cold, prefetch=True, block_submit=False):
         """Real CPU forwards and H1 tickets, with controlled DMA completion."""
         from unittest.mock import MagicMock, Mock
         from cloud.cloud_service import CloudTargetWorker
@@ -478,6 +481,7 @@ class TargetPoolTests(unittest.TestCase):
             driver.consume.side_effect = lambda ticket, stream: ticket.destination_cache
             submitted, responses, forwards = {}, {}, []
             second_ready = threading.Event()
+            next_forward = threading.Event()
             slow = 2 if all_cold else 1
             fast = 3 if all_cold else 2
 
@@ -486,7 +490,10 @@ class TargetPoolTests(unittest.TestCase):
                 submitted[ticket.pid] = ticket
                 if ticket.pid != slow:
                     ticket.copy_done.set()
-                if ticket.pid == fast:
+                if block_submit and ticket.pid == slow:
+                    second_ready.set()
+                    self.assertTrue(next_forward.wait(5), "scheduler waited for speculative submission")
+                elif not block_submit and ticket.pid == fast:
                     second_ready.set()
             driver.submit.side_effect = submit
             stack.enter_context(patch.object(engine, "CudaH1Copy", return_value=driver))
@@ -499,6 +506,7 @@ class TargetPoolTests(unittest.TestCase):
                 if prefetch and len(forwards) == 3:
                     self.assertEqual(forwards[-1], [fast])
                     self.assertFalse(submitted[slow].copy_done.is_set())
+                    next_forward.set()
                     submitted[slow].copy_done.set()
                 return forward(*args, **kw)
 
@@ -519,7 +527,7 @@ class TargetPoolTests(unittest.TestCase):
                         # otherwise protected through its own execution tick.
                         manager.force_state(pid, engine.CPU_RESIDENT)
                         manager.unprotect(pid)
-                    for pid in (1, 2, 3):
+                    for pid in ((2, 1, 3) if block_submit else (1, 2, 3)):
                         inbox.put(dict(proc_id=pid, response_key=f"v{pid}", task_type="verify",
                                        draft_output=[1, 2, 3], prefix_len=2, gamma=1))
                 if len(responses) == 6:
