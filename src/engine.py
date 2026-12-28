@@ -1078,8 +1078,10 @@ class Decoding(ABC):
                     head_dim=getattr(target_model.model.layers[0].self_attn, "head_dim",
                                      config.hidden_size // config.num_attention_heads),
                 )
-        cache = KVCacheModel_batching(target_model, temperature=self.args.temp,
-                                     top_k=self.args.top_k, top_p=self.args.top_p,
+        cache = KVCacheModel_batching(target_model,
+                                     temperature=getattr(self.args, "temp", 0.0),
+                                     top_k=getattr(self.args, "top_k", 0),
+                                     top_p=getattr(self.args, "top_p", 1.0),
                                      attention_backend=self.args.target_attention_backend)
         kv_budget_bytes = int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2
         paged_pool = make_paged_pool(target_model, self.args, tp_size=tp_size) if paged else None
@@ -1907,7 +1909,7 @@ class Decoding(ABC):
             if removed:
                 task_queues.remove_work_ids(removed)
 
-        single_session = standard_sd and self.args.batch_size == 1
+        single_session = (sched_mode == "standard_sd") and self.args.batch_size == 1
         active_single_pid = None
 
         def cleanup_session(pid):
