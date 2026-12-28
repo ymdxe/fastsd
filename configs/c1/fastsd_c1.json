@@ -1,0 +1,62 @@
+{
+  "models_root": "/home/zhangh/models",
+  "workloads": {
+    "M1": {
+      "dataset": "gsm8k",
+      "dataset_source": "data/gsm8k.jsonl",
+      "target": "Qwen3-8B",
+      "draft": "Qwen3-0.6B",
+      "main_requests": 1319,
+      "sweep_requests": 1319,
+      "edge_target_path": "/mnt/nfs0/zhangh/models/Qwen3-8B",
+      "target_path": "/home/zhangh/models/Qwen3-8B",
+      "n4_target_path": "/home/zhangh/models/Qwen3-8B",
+      "node1_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
+      "node2_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B-Base",
+      "node3_draft_path": "/mnt/nfs0/zhangh/models/Qwen3-0.6B",
+      "node4_draft_path": "/home/zhangh/models/Qwen3-0.6B"
+    }
+  },
+  "mechanism_drafts": 32,
+  "draft_splits": {
+    "32": [
+      8,
+      4,
+      4,
+      16
+    ]
+  },
+  "base_rate_rps": 0.24,
+  "offered_rates_rps": [
+    0.24
+  ],
+  "priority_workloads": [
+    "M1"
+  ],
+  "cpu_profiles": {},
+  "repetitions": 1,
+  "seed": 2026,
+  "edge_threads": 8,
+  "batch_size": 16,
+  "token_budget": 512,
+  "max_tokens": 400,
+  "gamma": 2,
+  "node_gammas": {
+    "node1": 2,
+    "node2": 4,
+    "node3": 4,
+    "node4": 2
+  },
+  "kv_budget_mib": {
+    "low": 1536,
+    "high": 1536
+  },
+  "measurement_mode": "snapshot",
+  "duration_s": 2700,
+  "warmup_s": 900,
+  "snapshot_lookback_s": 1800,
+  "grace_s": 0,
+  "max_round_s": 3600,
+  "runall_controller": "npu",
+  "n4_draft_layout": "1=8,2=8"
+}

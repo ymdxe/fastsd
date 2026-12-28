@@ -576,7 +576,7 @@ def parse_arguments(*, target_tokenizer_only=False):
         parser.error("--token_budget must be positive")
     if args.prefill_chunk_quantum <= 0:
         parser.error("--prefill_chunk_quantum must be positive")
-    if args.server_sched_mode in {"standard_sd", "prefetch_driven"} and args.token_budget < 2:
+    if args.server_sched_mode in {"standard_sd", "specedge", "prefetch_driven"} and args.token_budget < 2:
         parser.error(f"{args.server_sched_mode} requires --token_budget >= 2 for a bridge and a draft token")
     fast_validate = args.validate_chain and args.server_sched_mode == 'fastsd'
     if args.ahead_max_tokens is None:
@@ -649,8 +649,8 @@ def parse_arguments(*, target_tokenizer_only=False):
     if args.server_sched_mode == "standard_sd":
         args.pipeline_gamma_adapt = False
     if args.specedge_max_context is not None:
-        if args.server_sched_mode != "standard_sd":
-            parser.error("--specedge_max_context requires the standard SD runtime")
+        if args.server_sched_mode not in {"standard_sd", "specedge"} or args.validate_chain:
+            parser.error("--specedge_max_context requires the separate Prefill and Verify protocol")
         if args.specedge_max_context < args.max_tokens + args.gamma + 2:
             parser.error("SPECEDGE_MAX_CONTEXT must fit gamma, output budget, and a prompt")
     if args.predicted_pool:

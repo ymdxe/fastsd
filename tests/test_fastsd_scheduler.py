@@ -20,13 +20,44 @@ from src.standard_sd_planner import plan_standard_sd
 
 
 class StandardSDPlannerTests(unittest.TestCase):
-    def test_backfills_behind_proposal_that_does_not_fit(self):
+    def test_fifo_stops_at_budget_gap_even_when_a_later_row_fits(self):
+        rows = [WorkItem("prompt", 1, "prefill", "long", total_tokens=6),
+                WorkItem("verify", 2, "verify", "short", total_tokens=2, bridge_pending=1),
+                WorkItem("later", 3, "prefill", "short", total_tokens=1)]
+        first = plan_standard_sd(rows, batch_size=3, token_budget=8)
+        self.assertEqual(first.selected_work_ids, ["prompt"])
+        second = plan_standard_sd(rows[1:], batch_size=3, token_budget=8)
+        self.assertEqual([sl.work_id for sl in second.ordered_slices], ["verify", "later"])
+
+    def test_fifo_waits_for_first_prompt_and_skips_cancelled_work(self):
+        first = WorkItem("first", 0, "prefill", "long", total_tokens=8, request={"timing_required": True})
+        later = WorkItem("later", 1, "verify", "short", total_tokens=2)
+        def plan():
+            return plan_standard_sd([first, later], batch_size=2, token_budget=16).selected_work_ids
+        self.assertEqual(plan(), [])
+        first.request["timing_ready"] = True
+        self.assertEqual(plan(), ["first", "later"])
+        first.cancel_pending = True
+        self.assertEqual(plan(), ["later"])
+
+    def test_fifo_validate_charges_atomic_prompt_and_kv(self):
+        rows = [WorkItem(str(i), i, "verify", "short", total_tokens=2,
+                         request=dict(validate_chain=True, validate_tokens=tokens, validate_kv_bytes=kv))
+                for i, (tokens, kv) in enumerate([(12, 48), (5, 32), (3, 12)])]
+        plan = plan_standard_sd(rows, batch_size=3, token_budget=20, validate_kv_budget=64)
+        self.assertEqual(plan.selected_work_ids, ["0"])
+        self.assertEqual(plan.used_tokens, 12)
+        oversized = plan_standard_sd(rows, batch_size=3, token_budget=8)
+        self.assertEqual(oversized.selected_work_ids, ["0"])
+        self.assertEqual(oversized.verify_slices[0].draft_token_count, 2)
+
+    def test_fastsd_ablation_backfills_behind_proposal_that_does_not_fit(self):
         prefill = WorkItem("prefill", 0, "prefill", "long", total_tokens=4092)
         blocked = WorkItem("large", 1, "verify", "short", total_tokens=4, bridge_pending=1)
         first_fit = WorkItem("fit", 2, "verify", "short", total_tokens=2, bridge_pending=1)
         last_fit = WorkItem("last", 3, "prefill", "short", total_tokens=2)
         stats = {}
-        plan = plan_standard_sd([prefill, blocked, first_fit, last_fit], batch_size=128, token_budget=4096, stats=stats)
+        plan = plan_standard_sd([prefill, blocked, first_fit, last_fit], batch_size=128, token_budget=4096, stats=stats, strict_fifo=False)
         self.assertEqual(plan.selected_work_ids, ["prefill", "fit", "last"])
         self.assertEqual(plan.used_tokens, 4096)
         self.assertEqual(plan.prefill_slices[-1].draft_token_count, 1)
@@ -38,12 +69,12 @@ class StandardSDPlannerTests(unittest.TestCase):
         self.assertEqual(next_plan.selected_work_ids[0], "large")
         self.assertEqual(next_plan.verify_slices[0].forward_token_count, 5)
 
-    def test_kv_rejection_allows_later_admissible_request(self):
+    def test_kv_rejection_seals_fifo_batch(self):
         items = [WorkItem(str(i), i, "verify", "short", total_tokens=4) for i in range(3)]
         stats = {}
         plan = plan_standard_sd(items, batch_size=3, token_budget=32,
                                 admit_kv=lambda item, _: item.proc_id != 1, stats=stats)
-        self.assertEqual(plan.selected_work_ids, ["0", "2"])
+        self.assertEqual(plan.selected_work_ids, ["0"])
         self.assertEqual(stats["kv_rejections"], 1)
         self.assertEqual(stats["token_budget_skip_count"], 0)
 
@@ -126,6 +157,16 @@ class FastSDSchedulerTests(unittest.TestCase):
         acceptance = (8 + 1) / (10 + 1)
         expected = -((0.4 + 0.1) / acceptance) + wait_priority_term(0.01, 5.0)
         self.assertAlmostEqual(score, expected, places=6)
+
+    def test_first_validate_uses_prefill_score_until_prompt_is_absent(self):
+        req = dict(task_type="verify", proc_id="p", validate_chain=True, prompt=[1, 2],
+                   gamma=4, local_prefill_s=0.2, local_decode_per_token_s=0.01,
+                   push_s=0.03, pull_s=0.7, P_n=0.1, server_enqueue_monotonic=1.)
+        stats = {"p": (1, 100)}
+        self.assertAlmostEqual(compute_priority_score(req, stats, now=1.), wait_priority_term(None, 0) - 0.26)
+        self.assertEqual(compute_priority_score(req, stats, now=1., latency_priority=False), -1.)
+        req["prompt"] = None
+        self.assertAlmostEqual(compute_priority_score(req, stats, now=1.), wait_priority_term(None, 0) - 7.7)
 
     def test_prefill_pn_field_cannot_override_fixed_denominator(self):
         base = {

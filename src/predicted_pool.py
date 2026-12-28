@@ -25,8 +25,8 @@ class Member:
 
 def phase(item):
     # A first Validate carries a prompt and a proposal in one atomic RPC.
-    # It spends a P slot but retains its original Verify scoring and execution.
-    return "prefill" if item.request.get("prompt") is not None else item.task_type
+    # It uses Prefill scoring and a P slot, with Verify execution.
+    return "prefill" if item.is_logical_prefill else "verify"
 
 
 def runnable(item):
@@ -142,7 +142,7 @@ class PredictedPools:
             queues[item.task_type].setdefault(item.category, []).append(item)
         plan = plan_iteration(
             queues, token_budget, current_cycle=cycle, wrr_cursor=cursor,
-            max_num_seqs=1 if demand else self.capacity, backfill=True,
+            max_num_seqs=1 if demand else self.capacity, backfill=not self.fifo,
             admit_kv=admit_kv, validate_kv_budget=validate_kv_budget,
             selection_policy="fifo" if self.fifo else "legacy",
             frozen_scores={item.work_id: self.members[item.work_id].score for item in ready},

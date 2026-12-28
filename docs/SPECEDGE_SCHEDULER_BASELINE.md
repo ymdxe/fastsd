@@ -1,6 +1,25 @@
-# SpecEdge-Sched 云端调度基线
+# SpecEdge 与 Standard SD 的连续组批
 
-910B 实验使用 FastSD 自行实现的 [动态 FIFO 调度器](../src/specedge_scheduler.py)，无需下载官方源码。
+`specedge` 和 `standard_sd` 共用 [TargetSchedulerRuntime](../src/scheduler_runtime.py)
+和 [FIFO 组批器](../src/standard_sd_planner.py)。云端每次 forward 结束后都能接纳新请求。
+SpecEdge 在端侧继续使用单链提前草拟和对齐复用。Standard SD 等待验证结果再草拟。
+
+云端按请求进入 worker 的顺序选择 Prefill 和 Verify，同一批可以混合两类请求。
+队首 KV 已卸载时按需恢复，后面的显存命中请求不能越过它。
+当下一行受剩余 token、KV 页或同一会话只能出现一次的限制时，立即结束本批。
+分块的请求保留原队列位置。顺序指组批和提交顺序，同一批内各行并行计算。
+两个基线均关闭预测预取。FastSD 的预测池和显存就绪优先策略保持独立。
+
+用 `scripts/zjh_ab/serve.sh` 和 `client.sh` 分别选择 `specedge` 或 `sd-cpu`。
+也可以在 `scripts/run_specedge_scheduler.py` 两端使用同一个 `--method specedge`
+或 `--method standard_sd`，并传入相同的模型和 JSONL 工作负载。
+检查 `scheduler_metrics.json` 中的 `scheduler=fifo`、`continuous_batching=true`、
+`predicted_pool=false` 和 `predictive_kv_prefetch=false`。
+
+## 历史版本 SpecEdge-Sched
+
+以下保留旧实验记录。旧动态 FIFO 的命令、调度指标和执行阶段仅适用于历史版本。
+
 固定版本的官方实现只支持 CUDA，缺少 TP 和 KV offload。另一路 adapted 实验使用了上游组件，
 其 grpcio 线程数随并发增加可能造成资源压力。详见[路径说明](../baselines/specedge/README.md)。
 

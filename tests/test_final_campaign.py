@@ -323,7 +323,7 @@ class FinalCampaignTests(unittest.TestCase):
             self.config["draft_splits"]["4"] = split
             self.config["workloads"]["M4"]["dataset_source"] = sources["humaneval"]
             runs, skipped = build_plan(self.config, "four_methods")
-            self.assertEqual(len(runs), len(METHODS))
+            self.assertEqual([r["method"] for r in runs], list(METHODS))
             self.assertFalse(skipped)
             source = Path(sources["humaneval"])
             expected = None
@@ -625,7 +625,9 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertNotIn("goodput_req_s", summary)
             window_row, = read_csv(run / "window_summary.csv")
             self.assertEqual(float(window_row["goodput_s"]), 5 / 30)
-            self.assertEqual((summary["ttft_p95_ms"], summary["tpot_p95_ms"]), (15000, 250))
+            self.assertEqual((summary["ttft_p95_ms"], summary["tpot_p95_ms"]), (None, 250))
+            self.assertEqual(summary["n_ttft_samples"], 0)
+            self.assertEqual(summary["snapshot_first_event_ttft_avg_ms"], 15000)
             self.assertIsNone(summary["e2e_p95_ms"])
             self.assertEqual([r["snapshot_included"] for r in read_csv(run / "csv/token_events.csv")],
                              ["True", "True", "False"])
@@ -715,7 +717,9 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertEqual(summary["completion_ttft_avg_ms"], 17000)
             self.assertEqual(summary["completion_tpot_avg_ms"], 10500)
             self.assertEqual(summary["completion_e2e_avg_ms"], 55000)
-            self.assertEqual(summary["snapshot_ttft_avg_ms"], 1000)
+            self.assertEqual(summary["snapshot_ttft_avg_ms"], 4000)  # boundary request only
+            self.assertEqual(summary["snapshot_first_event_ttft_avg_ms"], 1000)  # inflight request
+            self.assertEqual(summary["n_ttft_samples"], 1)
             self.assertAlmostEqual(summary["snapshot_tpot_avg_ms"], 2000 / 3)
             self.assertEqual(summary["snapshot_e2e_p95_ms"], 10000)
             self.assertEqual(summary["e2e_p95_ms"], summary["snapshot_e2e_p95_ms"])

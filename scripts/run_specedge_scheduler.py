@@ -16,7 +16,7 @@ from src.experiment_methods import METHODS, canonical_method
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--role', choices=['cloud', 'edge'], required=True)
-    p.add_argument('--method', type=canonical_method, choices=METHODS, default=METHODS[0])
+    p.add_argument('--method', type=canonical_method, choices=METHODS, default="fastsd")
     p.add_argument('--config', type=Path, default=ROOT/'configs/baselines/specedge_sched.example.json')
     p.add_argument('--target-model', type=Path, required=True)
     p.add_argument('--draft-model', type=Path, required=True)
@@ -37,8 +37,12 @@ def main():
         if 'num_drafts' in opts and opts['num_drafts'] != opts['instances']:
             p.error('instances and num_drafts disagree')
         opts['num_drafts'] = opts.pop('instances')
-    prefetch = not a.method.endswith("_noprefetch")
-    fifo = a.method == "fastsd_fifo"
+    ar = a.method == "ar"
+    specedge = a.method == "specedge_validate"
+    baseline = ar or specedge or a.method == "standard_sd"
+    validate = not baseline or specedge
+    prefetch = not baseline and not a.method.endswith("_noprefetch")
+    fifo = baseline or a.method == "fastsd_fifo"
     lru = a.method.startswith("fastsd_lru")
     directory = a.run_dir.resolve()/a.method/a.role
     workload = a.workload.resolve()
@@ -66,20 +70,27 @@ def main():
         p.error('matched comparisons require rejection sampling and positive draft_top_k')
     if 'validate_chain' in opts:
         p.error('select Validate via --method, not the shared configuration')
-    if opts['kv_batch_mode'] != 'varlen' or opts['token_budget'] < opts['gamma'] + 1:
-        p.error('FastSD needs varlen KV batching and space for the bridge + gamma')
+    if opts['kv_batch_mode'] != 'varlen' or opts['token_budget'] < (2 if not validate else opts['gamma'] + 1):
+        p.error('use varlen KV batching and enough tokens for the bridge and proposal')
     if lru and not opts['kv_residency_budget_mb']:
         p.error('LRU requires a positive KV budget')
-    opts.update(validate_chain=True, scheduler_policy='fifo' if fifo else 'legacy',
-                kv_prefetch_implementation='h1', predicted_pool=True)
+    mode = {"ar": "vanilla", "specedge_validate": "specedge", "standard_sd": "standard_sd"}.get(a.method, "fastsd")
     opts.update(target_model=str(a.target_model.resolve()), draft_model=str(a.draft_model.resolve()),
         dataset_file=str(workload), workload_hash=hashlib.sha256(data).hexdigest(), exp_name=str(directory),
-        profile='custom', server_sched_mode='fastsd', verify_method='rejection', enable_latency_priority=True,
-        enable_pipeline=True, enable_proactive_draft=True, overlap_prefill_first_draft=False,
-        pipeline_gamma_adapt=False, kv_prefetch=prefetch,
-        kv_residency_victim_policy='lru' if lru else 'cost_minus_idle_descending')
+        profile='custom', server_sched_mode=mode, verify_method='rejection',
+        scheduler_policy='fifo' if fifo and not specedge else 'legacy', enable_latency_priority=not baseline,
+        enable_pipeline=validate, enable_proactive_draft=validate,
+        overlap_prefill_first_draft=False, pipeline_gamma_adapt=False, kv_prefetch=prefetch,
+        kv_prefetch_implementation='h1',
+        kv_residency_victim_policy='lru' if baseline or lru else 'cost_minus_idle_descending')
+    opts.pop('predicted_pool', None)
+    opts.pop('specedge_max_context', None)
+    if validate:
+        opts['validate_chain'] = True
+    if not baseline:
+        opts['predicted_pool'] = True
     if a.role == 'edge':
-        opts.update(server_url=a.server_url, request_timeout=120.0, case='sd')
+        opts.update(server_url=a.server_url, request_timeout=120.0, case='ar' if ar else 'sd')
     module = 'cloud.cloud_service' if a.role == 'cloud' else 'edge.edge'
     command = [sys.executable, '-m', module]
     for key, value in opts.items():
@@ -88,7 +99,7 @@ def main():
         else:
             command.extend(['--' + key, str(value)])
     env = dict(os.environ, CLOUD_SERVICE_HOST=a.bind, CLOUD_SERVICE_PORT=str(a.port),
-               FASTSD_TARGET_MODE='speculative', FASTSD_COMPARISON_METHOD=a.method,
+               FASTSD_TARGET_MODE='ar' if ar else 'speculative', FASTSD_COMPARISON_METHOD=a.method,
                FASTSD_TARGET_DEVICE=opts['target_device'])
     print(json.dumps({'argv': command, 'bind': a.bind, 'port': a.port, 'method': a.method,
         'workload_sha256': opts['workload_hash'], 'expected_requests': len(rows),
@@ -99,8 +110,8 @@ def main():
     directory.mkdir(parents=True, exist_ok=False)
     manifest = dict(method=a.method, role=a.role, git_sha=subprocess.check_output(
         ['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip(), implementation='fastsd_shared_backend',
-        draft_structure='single_chain', gamma_adaptation=False,
-        prefill_protocol='validate_chain', verify_method='rejection',
+        draft_structure=None if ar else 'single_chain', gamma_adaptation=False,
+        prefill_protocol=None if ar else 'validate_chain' if validate else 'separate_rpc', verify_method=None if ar else 'rejection',
         predictive_kv_prefetch=prefetch and opts['kv_residency_budget_mb'] > 0,
         effective_token_budget=opts['token_budget'], tokenizer=opts['draft_model'],
         expected_requests=len(rows), instances=opts['num_drafts'], effective_options=opts, argv=command, bind=a.bind, port=a.port,
@@ -108,9 +119,10 @@ def main():
         requested_compute_device=opts['target_device'] if a.role == 'cloud' else (
             'cpu' if opts.get('edge_use_cpu') else opts.get('draft_device', 'cuda:1')),
         diagnostics_dir=env.get('FASTSD_DIAGNOSTIC_DIR'), workload_sha256=opts['workload_hash'],
-        arrival_seed=opts['arrival_seed'])
+        arrival_seed=opts.get('arrival_seed', 1234))
     manifest.update(scheduler='fifo' if fifo else 'wrr', admission_limit='batch_tokens_kv',
-                    phase_order='fused_validate', continuous_batching=True, predicted_pool=True)
+                    phase_order='mixed_prefill_decode' if ar else 'serial_cache_only_then_batched_verify' if specedge else 'mixed_prefill_verify' if baseline else 'fused_validate',
+                    continuous_batching=True, predicted_pool=not baseline)
     (directory/'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     result = subprocess.run(command, cwd=ROOT, env=env)
     if a.role == 'edge':

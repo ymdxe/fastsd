@@ -153,6 +153,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 raise ValueError("token_budget must fit the maximum active gamma plus one bridge token")
             settings = {**label, **sampling, **window, **placement_settings, "ttft_basis": TTFT_BASIS,
                         "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
+                        "edge_batch_size": config.get("edge_batch_size"), "edge_send_delay_ms": config.get("edge_send_delay_ms"),
                         "dataset_source": str(source), "dataset_sha256": dataset_sha256,
                         "dataset_assignment": assignment,
                         "dataset_size": dataset_size,
@@ -192,6 +193,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 settings.update(target_runtime="cloud_service", target_verify_method="autoregressive",
                                 prefill_protocol="target_only", draft_structure="none",
                                 batch_planner="fcfs", kv_restore_mode="disabled",
+                                ar_prefill_chunk_tokens=config.get("ar_prefill_chunk_tokens", 128),
                                 predicted_pool=False, pool_capacity=1, continuous_batching=False, batch_size=1)
             elif method == "standard_sd":
                 settings.update(prefill_protocol="standard_sd", draft_structure="single_chain",
@@ -254,6 +256,8 @@ def launcher_environment(config, row, report, spec_path, tag):
     for key in ("MEASUREMENT_MODE", "FASTSD_ROUND_HARD_EPOCH", "FASTSD_WINDOW_DURATION_S",
                 "FASTSD_WINDOW_CUTOFF_EPOCH", "FASTSD_TOKEN_SNAPSHOT", "FASTSD_WINDOW_WORKLOAD"):
         env.pop(key, None)
+    if row["method"] == "ar":
+        env["AR_PREFILL_CHUNK_TOKENS"] = str(row.get("ar_prefill_chunk_tokens", 128))
     if row["stage"] == "four_methods":
         if row.get("measurement_mode") == "full":
             env["MEASUREMENT_MODE"] = "full"
@@ -278,6 +282,8 @@ def launcher_environment(config, row, report, spec_path, tag):
         "N1_EDGE_BATCH_WORKERS": str(row["n1_edge_workers"]), "N2_EDGE_BATCH_WORKERS": str(row["n2_edge_workers"]), "N3_EDGE_BATCH_WORKERS": str(row["n3_edge_workers"]),
         "N1_SIMULATED_TRANSFER_DELAY_MS": str(row["n1_simulated_delay_ms"]), "N2_SIMULATED_TRANSFER_DELAY_MS": str(row["n2_simulated_delay_ms"]), "N3_SIMULATED_TRANSFER_DELAY_MS": str(row["n3_simulated_delay_ms"]),
         "MAX_TOKENS": str(row["max_tokens"]), "WARMUP_REQUESTS": str(row["warmup_requests_per_worker"]),
+        "EDGE_BATCH_SIZE": str(row["edge_batch_size"]) if row.get("edge_batch_size") else "",
+        "EDGE_SEND_DELAY_MS": str(row["edge_send_delay_ms"]) if row.get("edge_send_delay_ms") is not None else "0",
         "EDGE_TARGET_MODEL": model.get("edge_target_path", target), "TARGET_MODEL_NODE2": model.get("target_path", target),
         "N4_TARGET_MODEL": model.get("n4_target_path", model.get("target_path", target)),
         "SYNC_ONLY": "0", "SKIP_SYNC": env.get("SKIP_SYNC", "0"),

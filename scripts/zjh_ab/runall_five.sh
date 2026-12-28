@@ -721,7 +721,10 @@ case "$RUNALL_SUITE" in
   final)
     REPORT_TITLE=FINAL
     [[ "${FINAL_METRICS:-0}" == 1 ]] || { log 'final suite requires FASTSD_FINAL_METRICS=1'; exit 2; }
-    if [[ "$FINAL_METHOD" == target_only || "$FINAL_METHOD" == standard_sd || "$FINAL_METHOD" == specedge_validate || "$FINAL_METHOD" == *_noprefetch ]]; then
+    if [[ "$FINAL_METHOD" == *_lru* ]]; then
+      (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
+    fi
+    if [[ "$FINAL_METHOD" != fastsd* || "$FINAL_METHOD" == *_noprefetch ]]; then
       ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
     else
       [[ "$FINAL_METHOD" != *_lru* ]] || (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
@@ -844,9 +847,7 @@ print_run_plan() {
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
     local planned_prefetch="$KV_PREFETCH_IMPLEMENTATION"
-    if [[ "${FINAL_METHOD:-}" == *_noprefetch || "${FINAL_METHOD:-}" == target_only || "${FINAL_METHOD:-}" == standard_sd || "${FINAL_METHOD:-}" == specedge_validate ]]; then
-      planned_prefetch=disabled
-    fi
+    if [[ "$RUNALL_SUITE" == final && ( "$FINAL_METHOD" != fastsd* || "$FINAL_METHOD" == *_noprefetch ) ]]; then planned_prefetch=disabled; fi
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
       "$planned_prefetch" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
@@ -1569,7 +1570,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS="$edge_models_dir" DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="$edge_target_model" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" EDGE_MAX_INFLIGHT_PER_SLOT="${EDGE_MAX_INFLIGHT_PER_SLOT:-}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" EDGE_MAX_INFLIGHT_PER_SLOT="${EDGE_MAX_INFLIGHT_PER_SLOT:-}" EDGE_SEND_DELAY_MS="${EDGE_SEND_DELAY_MS:-0}" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \

@@ -100,19 +100,16 @@ def build_commands(config, layout, manifest, method, timeout):
 
     port = int(topology.get("target_port", 18001))
     address = topology.get("target_host", "127.0.0.1")
-    fastsd, ar = method in METHODS, method == "ar"
+    fastsd, ar = method.startswith("fastsd"), method == "ar"
     if fastsd and "wait_lambda" in topology:
         coefficient = topology["wait_lambda"]
         if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
                 or not math.isfinite(coefficient) or coefficient < 0):
             raise ValueError("topology.wait_lambda must be a finite non-negative number")
         gpu_env.update(FASTSD_WAIT_LAMBDA=coefficient, FASTSD_WAIT_LINEAR_UNTIL_S=0, FASTSD_WAIT_LINEAR_ALPHA="")
-    profile = ["--profile", "custom", "--server_sched_mode", "fastsd"] if fastsd else [
-        "--profile", "vanilla", "--server_sched_mode", "vanilla", "--scheduler_policy", "fcfs",
-    ]
-    switches = ["--enable_pipeline", "--enable_proactive_draft", "--enable_latency_priority", "--overlap_prefill_first_draft"] if fastsd else [
-        "--no-enable_pipeline", "--no-enable_proactive_draft", "--no-enable_latency_priority", "--no-overlap_prefill_first_draft",
-    ]
+    validate = fastsd or method == "specedge_validate"
+    mode = "fastsd" if fastsd else "specedge" if validate else "vanilla" if ar else "standard_sd"
+    profile = ["--profile", "custom" if validate else "vanilla", "--server_sched_mode", mode]
     if fastsd:
         switches = ["--enable_pipeline", "--enable_proactive_draft", "--enable_latency_priority",
                     "--no-overlap_prefill_first_draft", "--validate_chain", "--predicted_pool",
@@ -123,7 +120,14 @@ def build_commands(config, layout, manifest, method, timeout):
         if method.startswith("fastsd_lru") and not round(float(topology.get("fastsd_kv_budget_gb", 0)) * 1024):
             raise ValueError("LRU variants require a positive KV budget")
     else:
-        switches += ["--no-kv_prefetch", "--kv_residency_victim_policy", "lru"]
+        switches = ["--no-kv_prefetch", "--kv_residency_victim_policy", "lru",
+                    "--no-enable_latency_priority", "--no-overlap_prefill_first_draft"]
+        if validate:
+            switches += ["--validate_chain", "--enable_pipeline", "--enable_proactive_draft"]
+        else:
+            switches += ["--no-enable_pipeline", "--no-enable_proactive_draft"]
+            if ar:
+                switches += ["--scheduler_policy", "fifo"]
     common = [
         "--dataset", dataset["name"], "--target_model", models["target"], "--max_tokens", generation["max_new_tokens"],
         "--temp", generation["temperature"], "--top_p", generation["top_p"],
@@ -424,7 +428,7 @@ def main():
     parser.add_argument("--dataset", required=True, choices=sorted(DATASET_FILES))
     parser.add_argument("--data-path", required=True, type=Path, help="dataset directory or explicit JSONL file")
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--methods", type=canonical_method, choices=METHODS, help="run a single FastSD variant")
+    parser.add_argument("--methods", type=canonical_method, choices=METHODS, help="run a single comparison method")
     parser.add_argument("--target-ssh", help="user@target, omit when the target is local")
     parser.add_argument("--ssh-key", type=Path)
     parser.add_argument("--max-requests", type=int)

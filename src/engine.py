@@ -28,7 +28,6 @@ from .cache_residency import (
     RESTORE_PENDING,
     ResidencyManager,
 )
-from .specedge_scheduler import WorkerInbox, run_dynamic_fifo
 from .standard_sd_planner import plan_standard_sd
 from .prefetch_driven import revalidate_batch
 from .predicted_pool import PredictedPools
@@ -1129,7 +1128,8 @@ class Decoding(ABC):
         energy_campaign_started = self._start_energy_campaign(energy_service, metadata=energy_metadata)
         metrics = self.last_generation_metrics["fastsd_scheduler"] = {
             "target_mode": "ar", "target_runtime": "cloud_service", "target_model": str(self.args.target_model),
-            "ar_scheduler": "decode_first_continuous_batching", "batch_size": batch_size,
+            "ar_scheduler": "fifo_continuous_batching", "batch_size": batch_size,
+            "scheduler": "fifo", "batch_planner": "fifo", "continuous_batching": True,
             "token_budget": token_budget, "ar_prefill_chunk_tokens": chunk_size,
             "kv_batch_mode": "paged" if paged_pool is not None else "varlen" if use_varlen else "padded",
             "ar_forward_count": 0, "ar_multi_request_forwards": 0, "ar_mixed_forwards": 0,
@@ -1331,9 +1331,8 @@ class Decoding(ABC):
                 if not active:
                     continue
 
-                # Keep running decoders in the batch first. Partial and new
-                # prefills share the leftover budget, then skipped rows lead
-                # their class in the next iteration.
+                # Admit only a prefix of the arrival queue. A smaller row
+                # cannot bypass the head when padded or KV capacity runs out.
                 batch = []
                 tick += 1
                 remaining = token_budget
@@ -1341,13 +1340,8 @@ class Decoding(ABC):
                 # Padded fresh and cached rows are separate forwards. Track
                 # each group's maximum query width when reserving tokens.
                 padded_shapes = {}
-                candidates = [state for state in active if state.output_ids]
-                candidates.extend(state for state in active if not state.output_ids)
-                active.clear()
-                for state in candidates:
-                    if remaining == 0:
-                        active.append(state)
-                        continue
+                while active and remaining:
+                    state = active[0]
                     decode = bool(state.output_ids)
                     count = 1 if decode else min(chunk_size, remaining, state.prompt.numel() - state.offset)
                     fresh = state.offset == 0
@@ -1355,8 +1349,7 @@ class Decoding(ABC):
                         rows, width = padded_shapes.get(fresh, (0, 0))
                         max_width = (remaining + rows * width) // (rows + 1)
                         if max_width < max(1, width):
-                            active.append(state)
-                            continue
+                            break
                         count = min(count, max_width)
                     if residency.enabled and kv_bytes_per_token:
                         current = cache._past_key_values.get(state.key)
@@ -1366,15 +1359,14 @@ class Decoding(ABC):
                         else:
                             room = remaining_kv // kv_bytes_per_token - cached
                         if room < 1 and batch:
-                            active.append(state)
-                            continue
+                            break
                         # Keep the existing single-sequence escape hatch for
                         # a nonpaged request larger than its residency budget.
                         count = min(count, max(1, room))
                         remaining_kv -= kv_bytes_for(cached + count)
                     residual = (state.prompt.new_tensor([state.output_ids[-1]]) if decode
                                 else state.prompt[state.offset:state.offset + count])
-                    batch.append((state, residual))
+                    batch.append((active.popleft(), residual))
                     if use_varlen:
                         remaining -= count
                     else:
@@ -1480,11 +1472,12 @@ class Decoding(ABC):
                         last_metrics_persist = time.monotonic()
                 first_token_ns = time.monotonic_ns()
                 completed = []
+                unfinished = []
                 for (state, residual), token in zip(batch, tokens, strict=True):
                     if not state.output_ids:
                         state.offset += residual.numel()
                         if state.offset < state.prompt.numel():
-                            active.append(state)
+                            unfinished.append(state)
                             continue
                         state.first_token_ns = first_token_ns
                         if state.stream_first_token:
@@ -1498,7 +1491,10 @@ class Decoding(ABC):
                     if token in eos_set or len(state.output_ids) >= state.limit:
                         completed.append(state)
                     else:
-                        active.append(state)
+                        unfinished.append(state)
+                # Partial prompts and decoders keep their original positions
+                # ahead of the unserved suffix and newly arriving requests.
+                active.extendleft(reversed(unfinished))
                 # Publish all first-token notifications before decoding text or
                 # freeing the KV cache for completed requests in this batch.
                 for state in completed:
@@ -1550,8 +1546,8 @@ class Decoding(ABC):
                                     response_queues):  # proc_id → Queue
 
         sched_mode = getattr(self.args, "server_sched_mode", "fastsd")
-        standard_sd = sched_mode == "standard_sd"
-        fifo_planner = standard_sd or getattr(self.args, "batch_planner", None) == "standard_sd_fifo"
+        fifo_baseline = sched_mode in {"standard_sd", "specedge"}
+        fifo_planner = fifo_baseline or getattr(self.args, "batch_planner", None) == "standard_sd_fifo"
         prefetch_driven = sched_mode == "prefetch_driven"
         freeze_prefetch_batch = bool(getattr(self.args, "freeze_prefetch_batch", False))
         pools = None
@@ -1573,7 +1569,6 @@ class Decoding(ABC):
             raise ValueError(f"unknown server scheduler: {sched_mode}")
         validate_chain = getattr(self.args, "validate_chain", False)
         fast_validate = validate_chain and sched_mode == "fastsd"
-        specedge_inbox = WorkerInbox() if sched_mode == "specedge" else None
         self.color_print(f"Loading target model: {self.args.target_model}", 3)
         target_model = self._load_target_model_for_service(
             self.args.target_model, self._service_target_device()
@@ -1791,7 +1786,7 @@ class Decoding(ABC):
         accept_stats_version = [0]
         committed_prefix_tokens = {}  # {proc_id: List[int]} for debug context display
         sampling_generators = {}  # session/proc id -> target-side rejection RNG
-        gamma_control = None if specedge_inbox is not None else self._gamma_controller()
+        gamma_control = None if sched_mode == "specedge" else self._gamma_controller()
         batch_cost = BatchCostModel()
         batch_cost_lock = threading.RLock()
         length_classifier = (TaskLengthClassifier()
@@ -1802,9 +1797,9 @@ class Decoding(ABC):
         residency_manager = ResidencyManager(
             budget_bytes=int(getattr(self.args, "kv_residency_budget_mb", 0)) * 1024 ** 2,
             headroom_bytes=int(float(getattr(self.args, "kv_headroom_mb", 512.0)) * 1024 ** 2),
-            victim_policy="lru" if specedge_inbox is not None else getattr(
+            victim_policy=getattr(
                 self.args, "kv_residency_victim_policy",
-                "lru" if standard_sd else "cost_minus_idle_descending"
+                "lru" if fifo_baseline else "cost_minus_idle_descending"
             ),
             activation_mode=activation_mode,
             seed=self.args.seed,
@@ -1815,6 +1810,7 @@ class Decoding(ABC):
         validate_fifo = fast_validate and self.args.scheduler_policy == "fifo"
         decision_samples = {"plan_ms": [], "lookahead_ms": []}
         prefetch_requested = bool(getattr(self.args, "kv_prefetch", True))
+        pool_ready_first = prefetch_requested and pools is not None and not pools.fifo
         fastsd_prefetch = (sched_mode == "fastsd" or prefetch_driven) and prefetch_requested
         scheduler_metrics["kv_prefetch_requested"] = prefetch_requested
         if fifo_planner or sched_mode == "fastsd":
@@ -1948,7 +1944,7 @@ class Decoding(ABC):
         lifecycle = SessionLifecycle(
             cleanup=cleanup_session, cancel=cancel_session,
             protected=residency.protected_snapshot,
-            busy=lambda: specedge_inbox.busy() if specedge_inbox is not None else {item.proc_id for item in work_items.values() if not item.finished},
+            busy=lambda: {item.proc_id for item in work_items.values() if not item.finished},
             reply=lambda key, payload: response_queues[key].put(payload),
             idle_timeout=float(getattr(self.args, "session_idle_timeout", 0.0)),
         )
@@ -2001,7 +1997,7 @@ class Decoding(ABC):
             generator = sampling_generators.get(pid)
             if generator is None:
                 # Do not replay the draft RNG stream for acceptance and correction.
-                target_seed = int(seed) ^ 0x5A17C0DE if validate_chain or standard_sd else int(seed)
+                target_seed = int(seed) ^ 0x5A17C0DE if validate_chain or fifo_baseline else int(seed)
                 generator = make_generator(target_seed, sampling_device)
                 sampling_generators[pid] = generator
             return generator
@@ -2137,7 +2133,7 @@ class Decoding(ABC):
         # The prefetch arena, pinned pool and copy streams are created only
         # when the residency manager enters ACTIVE; BYPASS allocates nothing.
         calibration_path = getattr(self.args, "kv_prefetch_calibration", None)
-        if calibration_path and specedge_inbox is None and not (standard_sd or prefetch_driven) and not use_h1_prefetch:
+        if calibration_path and not (fifo_baseline or prefetch_driven) and not use_h1_prefetch:
             if target_model.device.type != "cuda":
                 raise ValueError("legacy CUDA transfer calibration requires a CUDA target")
             gpu_uuid = (str(torch.cuda.get_device_properties(target_model.device).uuid)
@@ -2757,14 +2753,9 @@ class Decoding(ABC):
                                               exposed_stall_ms=lease.io_stall_ms() if lease else 0.0)
                                 DIAG.emit("kv_state", task_id=req.get("task_id"), cache_owner=req["proc_id"],
                                           outcome=cache_outcome, residency_active=residency_manager.active)
-                            if specedge_inbox is not None:
-                                queued_ns = req.get("_diag_http_queue_mono_ns")
-                                if queued_ns is None:
-                                    queued_ns = round(req["worker_enqueue_monotonic"] * 1_000_000_000)
-                                payload["target_queue_wait_ms"] = max(0, launch_ns - queued_ns) / 1_000_000
                             scheduler_metrics["demand_restore_stall_ms"] += io_stall.total_ms
                             scheduler_metrics["exposed_h2d_stall_ms"] += io_stall.exposed_h2d_ms
-                    if specedge_inbox is None and not standard_sd:
+                    if not fifo_baseline:
                         rows = [cost_features(req) for req in batch]
                         with batch_cost_lock:
                             batch_cost.observe(batch_kind(req["task_type"] for req in batch), rows,
@@ -2774,8 +2765,7 @@ class Decoding(ABC):
                         payload = result.get(req["proc_id"])
                         if payload is not None:
                             if req["task_type"] == "verify":
-                                enqueued = (req["worker_enqueue_monotonic"] if specedge_inbox is not None
-                                            else req.get("server_enqueue_monotonic", launched_at))
+                                enqueued = req.get("server_enqueue_monotonic", launched_at)
                                 elapsed = max(0.0, time.monotonic() - enqueued)
                                 service = float(payload.get("forward_gpu_ms", 0) if compute_stream is not None
                                                 else payload.get("verify_ms", 0)) / 1000.0
@@ -3274,7 +3264,9 @@ class Decoding(ABC):
             plan = plan_standard_sd(
                 pending, batch_size=self.args.batch_size,
                 token_budget=self.args.token_budget, cycle=cycle,
-                admit_kv=paged_admission(), stats=stats if DIAG.final_dir or DIAG.enabled else None,
+                strict_fifo=fifo_baseline, validate_kv_budget=validate_kv_budget,
+                admit_kv=None if validate_chain else paged_admission(),
+                stats=stats if DIAG.final_dir or DIAG.enabled else None,
             )
             if lookahead:
                 plan._prediction_queues = queues
@@ -3961,13 +3953,12 @@ class Decoding(ABC):
             # of a cold predecessor. Only wait for tickets in the frontiers.
             current = set().union(*pools.current_ids().values())
             ready = [item for item in items if device_ready(item)]
-            # Without lookahead copies, every pool row is eligible for
-            # on-demand restoration at execution, not just one cold row.
-            # The one-row fallback belongs only to the H1 all-cold path.
-            candidates = ready if prefetch_requested else items
+            # Without H1 a cold row cannot become ready until it wins a
+            # normal WRR visit. FIFO always competes by arrival time.
+            candidates = ready if pool_ready_first else items
             fallback = False
             heads = []
-            if prefetch_requested and items and not any(item.work_id in current for item in ready):
+            if pool_ready_first and items and not any(item.work_id in current for item in ready):
                 heads = [item for item in items if item.work_id in current]
                 if not draining:
                     io_start = time.perf_counter()
@@ -3990,10 +3981,12 @@ class Decoding(ABC):
                 admit_kv=paged_admission() if not validate_chain else None)
             if not plan.selected_work_ids and heads and not fallback and not draining:
                 mark_cold_plan(plan, (item.proc_id for item in heads))
-            if not prefetch_requested:
+            if not pool_ready_first:
                 plan._device_ready_plan = False
             ready_ids = {item.work_id for item in ready}
             demand_rows = sum(key not in ready_ids for key in plan.selected_work_ids)
+            overdue_rows = sum(item.is_overdue_prefill for item in plan._selected_items)
+            scheduler_metrics["pool_overdue_prefill_selected"] += overdue_rows
             plan.ready_at = time.monotonic()
             plan._diag_id = DIAG.context.plan_id
             elapsed = record_decision("plan_ms", started, len(plan.selected_work_ids))
@@ -4001,6 +3994,7 @@ class Decoding(ABC):
                       queue_count=len(work_items), pending_ready_count=len(ready), pool_count=len(items),
                       cpu_kv_deferred=len(items) - len(ready) - demand_rows, pool_demand=bool(demand_rows),
                       pool_demand_rows=demand_rows, device_ready_only=plan._device_ready_plan,
+                      pool_overdue_prefill_selected=overdue_rows,
                       pool_ready_deferred=sum(item.work_id not in current for item in ready),
                       pool_next_selected=sum(key not in current for key in plan.selected_work_ids),
                       pool_selected_generations=[(key, pools.members[key].generation.phase,
@@ -4158,6 +4152,8 @@ class Decoding(ABC):
             dispatched_ns = time.monotonic_ns()
             for item in item_by_id.values():
                 enqueued_ns = item.request.get("_diag_http_queue_mono_ns")
+                if enqueued_ns is None and fifo_baseline:
+                    enqueued_ns = round(item.request["server_enqueue_monotonic"] * 1e9)
                 if enqueued_ns is not None and not hasattr(item, "target_queue_wait_ms"):
                     item.target_queue_wait_ms = max(0, dispatched_ns - enqueued_ns) / 1_000_000
             plan_sequence["tick"] += 1
@@ -4309,9 +4305,11 @@ class Decoding(ABC):
             service = (getattr(item, "forward_gpu_ms_total", 0.0) if compute_stream is not None
                        else item.verify_ms_total) / 1000.0
             elapsed = max(0.0, time.monotonic() - item.request.get("server_enqueue_monotonic", time.monotonic()))
-            response.update(gamma_control.finish(item.proc_id,
-                accepted=item.accepted_so_far, proposed=item.total_tokens,
-                request=item.request, verify_s=service, queue_s=max(0, elapsed - service)))
+            if gamma_control is not None:
+                response.update(gamma_control.finish(item.proc_id,
+                    accepted=item.accepted_so_far, proposed=item.total_tokens,
+                    request=item.request, verify_s=service, queue_s=max(0, elapsed - service)))
+                scheduler_metrics["gamma_rounds"] = gamma_control.rounds
             response["verify_ms"] = item.verify_ms_total
             if getattr(item, "verify_gpu_ms_total", None) is not None:
                 response["verify_gpu_ms"] = item.verify_gpu_ms_total
@@ -4321,7 +4319,6 @@ class Decoding(ABC):
             if hasattr(item, "target_queue_wait_ms"):
                 response["target_queue_wait_ms"] = item.target_queue_wait_ms
             response["request_e2e_ms"] = elapsed * 1000.0
-            scheduler_metrics["gamma_rounds"] = gamma_control.rounds
             return response
 
         def _apply_verify(job, verify_responses):
@@ -4444,6 +4441,8 @@ class Decoding(ABC):
                 scheduler_state["current_cycle"] = plan.next_cycle
                 scheduler_metrics["plans"] += 1
                 scheduler_metrics["used_tokens"] += plan.used_tokens
+                if fifo_baseline and not validate_chain:
+                    scheduler_metrics["query_tokens"] = scheduler_metrics.get("query_tokens", 0) + plan.used_tokens
                 scheduler_metrics["verify_slices"] += len(plan.verify_slices)
                 scheduler_metrics["prefill_slices"] += len(plan.prefill_slices)
                 _retire_finished(job, job.completed)
@@ -4746,7 +4745,7 @@ class Decoding(ABC):
             scheduler_metrics.setdefault("exposed_h2d_stall_ms", 0.0)
             if validate_chain:
                 validate_config = dict(method=f"{sched_mode}_validate", verify_method="rejection",
-                    scheduler="dynamic_fifo" if specedge_inbox is not None else ("fifo" if validate_fifo else "wrr"),
+                    scheduler="fifo" if validate_fifo or fifo_baseline else "wrr",
                     prediction_policy=self.args.scheduler_policy if fastsd_prefetch else "disabled",
                     prefill_protocol="validate_chain",
                     phase_order="fused_validate" if fast_validate else "serial_cache_only_then_batched_verify",
@@ -4781,6 +4780,7 @@ class Decoding(ABC):
                     kv_restore_mode="h1" if prefetch_requested else "demand_only",
                     scheduler="fifo" if pools.fifo else "wrr", continuous_batching=True, predicted_pool=True,
                     batch_size=self.args.batch_size, effective_token_budget=self.args.token_budget,
+                    pool_ready_first=pool_ready_first, pool_overdue_prefill_selected=0,
                     pool_capacity=pools.capacity, pool_prefill_admissions=0, pool_verify_admissions=0,
                     pool_prefill_generations=0, pool_verify_generations=0, device_ready_idle_demand_plans=0,
                     prefetch_intents_issued=0, validate_batch_wait_ms=0)
@@ -4801,9 +4801,13 @@ class Decoding(ABC):
                     lookahead_ms_count=0, lookahead_ms_total=0.0,
                     plan_ms_count=0, plan_ms_total=0.0, plan_ms_max=0.0,
                 )
-            if standard_sd:
+            if fifo_baseline:
                 scheduler_metrics.update(
-                    method="standard_sd", scheduler="standard_sd", batch_size=self.args.batch_size,
+                    method="specedge_validate" if validate_chain else sched_mode,
+                    scheduler="standard_sd" if single_session else "fifo",
+                    continuous_batching=not single_session,
+                    predicted_pool=False,
+                    batch_size=self.args.batch_size,
                     single_active_session=single_session,
                     effective_token_budget=self.args.token_budget, predictive_kv_prefetch=False,
                     kv_prefetch_effective_mode="disabled", prefetch_lookahead_rounds=0,
@@ -4813,109 +4817,6 @@ class Decoding(ABC):
             ready_callback = getattr(self, "_service_ready_callback", None)
             if ready_callback is not None:
                 ready_callback()
-            if specedge_inbox is not None:
-                effective = dict(scheduler="dynamic_fifo", batch_wait_ms=0,
-                    implementation="fastsd_shared_backend", baseline_scope="server_scheduler_only",
-                    draft_structure="single_chain", gamma_adaptation=False, gamma=self.args.gamma,
-                    batch_size=self.args.batch_size, kv_prefetch_requested=prefetch_requested,
-                    predictive_kv_prefetch=False, device=str(target_model.device), dtype=str(target_model.dtype),
-                    memory_adaptation="lru_demand" if residency_manager.enabled else "resident")
-                if validate_chain:
-                    effective.update(validate_config)
-                else:
-                    effective.update(method="specedge_sched", admission_limit="batch_size_only",
-                        effective_token_budget=None, prefill_protocol="fastsd_separate_rpc",
-                        phase_order="serial_prefill_then_batched_verify")
-                self.color_print(json.dumps(effective), 3)
-                scheduler_metrics.update(effective)
-                scheduler_metrics.update(prefetch_lookahead_rounds=0, prefetch_horizon_limit=0,
-                    admission_batches=0, admitted_requests=0, prefill_forwards=0, verify_forwards=0,
-                    verify_rows=0, query_tokens=0, demand_restore_stall_ms=0.0)
-
-                def reply_error(req, error):
-                    response_queues[req.get("response_key", req["proc_id"])].put({"error": error})
-
-                def admit(req):
-                    if validate_chain:
-                        req["_admission_start"] = time.monotonic()
-                    lifecycle.touch(req["proc_id"])
-                    return canonicalize_ingress(req)
-
-                def control(msg):
-                    if msg["control_type"] in {"session_release", "prefill_cancel"}:
-                        lifecycle.release(msg["proc_id"], msg.get("response_key"))
-                        flush_session_releases()
-                    elif msg["control_type"] != "prefill_timing":
-                        reply_error(msg, "unknown control message")
-
-                @torch.no_grad()
-                def run_phase(phase):
-                    scheduler_metrics["execution_thread"] = threading.current_thread().name
-                    if energy_service is not None:
-                        energy_service.enter_active()
-                    try:
-                        plan_sequence["tick"] += 1
-                        prepare_plan_boundary()
-                        handle_request_batch(phase)
-                        for req in phase:
-                            lifecycle.touch(req["proc_id"])
-                    finally:
-                        if energy_service is not None:
-                            energy_service.exit_active()
-
-                    return ExecutionOutcome(job=phase)
-
-                def execute(phase):
-                    # FIFO releases reservations only after this phase completes.
-                    executor.submit(phase)
-                    outcome = executor.wait_result()
-                    if outcome.error is not None:
-                        raise outcome.error
-
-                executor = SinglePlanExecutor(run_phase, name="specedge-target-executor",
-                                              thread_setup=_bind_target_device)
-                executor.start()
-
-                def sealed(batch_id, requests, reason, at):
-                    scheduler_metrics["admission_batches"] += 1
-                    scheduler_metrics["admitted_requests"] += len(requests)
-                    if validate_chain:
-                        used = sum(r["validate_tokens"] for r in requests)
-                        scheduler_metrics["used_tokens"] += used
-                        scheduler_metrics["plans"] += 1
-                        DIAG.emit("plan_built", plan_id=batch_id, plan_kind="admission", seal_reason=reason,
-                                  duration_ms=(at - requests[0]["_admission_start"]) * 1000,
-                                  selected=[r["worker_enqueue_seq"] for r in requests], used_tokens=used,
-                                  token_budget=self.args.token_budget, selected_count=len(requests))
-                    if DIAG.enabled:
-                        DIAG.emit("specedge_seal", batch_id=batch_id, reason=reason, at=at,
-                            requests=[{**diag_req(r), "response_key": r.get("response_key"),
-                                "worker_enqueue_seq": r["worker_enqueue_seq"],
-                                "worker_enqueue_monotonic": r["worker_enqueue_monotonic"],
-                                "queue_wait_ms": (at-r["worker_enqueue_monotonic"]) * 1000} for r in requests])
-
-                def phase_done(batch_id, phase, started, ended):
-                    kind = phase[0]["task_type"]
-                    tokens = sum(r["draft_output"].shape[1] - (0 if r.get("tail_only") else r["_cached_context"])
-                                 for r in phase)
-                    if not validate_chain:
-                        scheduler_metrics[kind + "_forwards"] += 1
-                        scheduler_metrics["query_tokens"] += tokens
-                        if kind == "verify":
-                            scheduler_metrics["verify_rows"] += len(phase)
-                    if DIAG.enabled:
-                        DIAG.emit("specedge_phase", batch_id=batch_id, phase=kind, query_tokens=tokens,
-                            enqueue_seq=[r["worker_enqueue_seq"] for r in phase], started=started, ended=ended)
-
-                snapshot_scheduler(force=True)
-                ingress_relay = IngressRelay(request_queue, wake_event, destination=specedge_inbox)
-                ingress_relay.start()
-                run_dynamic_fifo(specedge_inbox, self.args.batch_size, admit=admit, execute=execute,
-                    reserve=residency.reserve, release=residency.release, reject=reply_error,
-                    control=control, maintenance=maintain_scheduler, sealed=sealed, phase_done=phase_done,
-                    stop_requested=snapshot_stop_requested, validate_kv_budget=validate_kv_budget,
-                    validate_token_budget=self.args.token_budget if validate_chain else None)
-                return
             if sched_mode in {"pipeline", "vanilla"}:
                 while True:
                     snapshot_scheduler()
@@ -5077,7 +4978,7 @@ class Decoding(ABC):
                 transfers.metrics["kv_transfer_prefetch_avg_s"] = (
                     float(scheduler_metrics.get("prefetch_copy_ms", 0.0) or 0.0) / copies / 1000
                     if copies else 0.0)
-            if specedge_inbox is not None:
+            if fifo_baseline:
                 scheduler_metrics["prefetch_bytes"] = transfers.metrics["speculative_submitted_bytes"]
                 scheduler_metrics["demand_restore_bytes"] = transfers.metrics["h2d_bytes"]
             if fast_validate:
@@ -5099,7 +5000,7 @@ class Decoding(ABC):
             scheduler_metrics["prefetch_candidates"] = scheduler_metrics.get("prefetch_candidates", 0)
             scheduler_metrics["kv_overlap_controller"] = transfers.controller_status()
             scheduler_metrics["kv_prefetch_effective_mode"] = (
-                "disabled" if not prefetch_requested or standard_sd or specedge_inbox is not None else transfers.mode
+                "disabled" if not prefetch_requested or fifo_baseline else transfers.mode
             )
             actual_plans = scheduler_metrics["actual_plans"]
             ready = scheduler_metrics["prefetch_ready_hit"]

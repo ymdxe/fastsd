@@ -1053,6 +1053,7 @@ class EdgeClient:
         draft_prob_block: str | None = None,
         validate_chain: bool = False,
         prompt: List[int] | None = None,
+        local_prefill_s: float | None = None,
     ) -> tuple[Dict[str, Any], float]:
         if self._ensure_clock():
             edge_send_time_ns = None
@@ -1086,6 +1087,8 @@ class EdgeClient:
         route = "/validate" if validate_chain else "/verify"
         if prompt is not None:
             payload["prompt"] = prompt
+            if local_prefill_s is not None:
+                payload["local_prefill_s"] = local_prefill_s
         transport_start = time.monotonic()
         resp = self._post(route, payload)
         edge_receive_time_ns = time.time_ns()
@@ -2957,14 +2960,17 @@ class EdgeRunner(Decoding):
                             3,
                         )
 
-                    # The first Validate includes prompt prefill. KV victim costs
-                    # and the scheduler need a decode round, not that one-off cost.
+                    # Keep KV victim cost based on decode alone. Send the
+                    # one-off prompt duration separately for Prefill priority.
                     if fast_validate and rounds == 0:
                         draft_lag = local_decode_per_token_s * req_gamma if fresh_decode_tokens else 0.0
                     elif first_round_draft_ms > 0 and rounds == 0:
                         draft_lag = draft_elapsed
                     else:
                         draft_lag = max(0.0, time.monotonic() - round_start)
+                    send_delay_ms = max(0.0, float(getattr(self.args, "edge_send_delay_ms", 0.0) or 0.0))
+                    if send_delay_ms:
+                        time.sleep(send_delay_ms / 1000.0)
                     verify_future = _submit_http_call(
                         verify_executor,
                         _verify_with_ready_time,
@@ -2981,6 +2987,7 @@ class EdgeRunner(Decoding):
                         has_bridge_token=has_bridge_token,
                         validate_chain=validate_chain,
                         prompt=input_ids[0].tolist() if validate_chain and rounds == 0 else None,
+                        local_prefill_s=first_round_timings.get("local_prefill_s") if fast_validate and rounds == 0 else None,
                         local_decode_per_token_s=local_decode_per_token_s,
                         fresh_decode_tokens=fresh_decode_tokens,
                         draft_timing_valid=fresh_decode_tokens > 0 and bool(local_decode_per_token_s),
@@ -3633,6 +3640,12 @@ def parse_edge_arguments() -> argparse.Namespace:
         default=0,
         help="max tasks per Edge shard; <= 0 processes the full canonical shard",
     )
+    edge_parser.add_argument(
+        "--edge_send_delay_ms",
+        type=float,
+        default=float(os.environ.get("EDGE_SEND_DELAY_MS", "0") or 0),
+        help="sleep after each draft before submitting Verify/Validate, in milliseconds",
+    )
 
     edge_args, remaining = edge_parser.parse_known_args()
     if edge_args.edge_gpus < 1 or edge_args.edge_gpu_start < 0:
@@ -3672,6 +3685,7 @@ def parse_edge_arguments() -> argparse.Namespace:
     # unbounded even though legacy benchmark entrypoints retain their explicit
     # smoke cap from src.util.parse_arguments().
     base_args.max_tasks_per_draft = edge_args.max_tasks_per_draft
+    base_args.edge_send_delay_ms = max(0.0, float(edge_args.edge_send_delay_ms))
     return base_args
 
 

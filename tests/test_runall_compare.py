@@ -11,7 +11,7 @@ from scripts.zjh_ab.latency_percentiles import write_report
 
 
 class RunallCompareTests(unittest.TestCase):
-    def test_five_variants_share_workload_and_use_fused_validation(self):
+    def test_methods_share_workload_and_use_expected_scheduler(self):
         root = runall_compare.ROOT
         config_file = root / "baselines/specedge/integration/qwen3.comparison.example.json"
         config = json.loads(config_file.read_text())
@@ -26,12 +26,18 @@ class RunallCompareTests(unittest.TestCase):
             self.assertEqual(edge[edge.index("--num_drafts") + 1], "128")
             self.assertIn(str(layout["canonical"]), edge)
             self.assertIn("test-workload", edge)
+            fastsd = method.startswith("fastsd")
+            mode = {"ar": "vanilla", "standard_sd": "standard_sd", "specedge_validate": "specedge"}.get(method, "fastsd")
             for command in (target, edge):
-                self.assertEqual("--kv_prefetch" in command, not method.endswith("_noprefetch"))
-                self.assertIn("--validate_chain", command)
-                self.assertIn("--predicted_pool", command)
-                self.assertEqual(command[command.index("--scheduler_policy") + 1],
-                                 "fifo" if method == "fastsd_fifo" else "legacy")
+                self.assertEqual(command[command.index("--server_sched_mode") + 1], mode)
+                self.assertEqual("--kv_prefetch" in command, fastsd and not method.endswith("_noprefetch"))
+                self.assertEqual("--validate_chain" in command, fastsd or method == "specedge_validate")
+                self.assertEqual("--predicted_pool" in command, fastsd)
+                if method == "ar":
+                    self.assertEqual(command[command.index("--scheduler_policy") + 1], "fifo")
+                if fastsd:
+                    self.assertEqual(command[command.index("--scheduler_policy") + 1],
+                                     "fifo" if method == "fastsd_fifo" else "legacy")
 
     def test_wait_lambda_reaches_only_the_fastsd_target(self):
         config_file = runall_compare.ROOT / "baselines/specedge/integration/qwen3.comparison.example.json"

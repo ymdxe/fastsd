@@ -10,6 +10,7 @@
 set -euo pipefail
 
 CASE="${1:?usage: serve.sh <fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo>}"
+[[ "$CASE" == standard_sd ]] && CASE=sd-cpu
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 requested_attention_backend="${TARGET_ATTENTION_BACKEND:-}"
 requested_exp_root="${EXP_ROOT:-}"
@@ -233,7 +234,7 @@ case "$CASE" in
     export FASTSD_TARGET_MODE=ar
     start_power_monitor
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
-      --profile vanilla --server_sched_mode vanilla --scheduler_policy fcfs \
+      --profile vanilla --server_sched_mode vanilla --scheduler_policy fifo \
       --prefill_chunk_quantum "${AR_PREFILL_CHUNK_TOKENS:-128}" \
       --no-enable_pipeline --no-enable_proactive_draft \
       --no-enable_latency_priority --no-overlap_prefill_first_draft \
@@ -271,9 +272,11 @@ case "$CASE" in
       standard-sd-kv-budget) BASELINE_RESIDENCY=(--kv_residency_victim_policy cost_minus_idle_descending) ;;
       standard-sd-kv-budget-random) BASELINE_RESIDENCY=(--kv_residency_victim_policy random) ;;
     esac
-    # Standard SD uses its own budgeted batch planner and demand KV restores.
+    scheduler=standard_sd
+    [[ "$CASE" != specedge* ]] || scheduler=specedge
+    # Both baselines use continuous FIFO batching and demand KV restores.
     "${TARGET_LAUNCH[@]}" cloud/cloud_service.py "${COMMON[@]}" \
-      --profile vanilla --server_sched_mode standard_sd \
+      --profile vanilla --server_sched_mode "$scheduler" \
       --no-enable_pipeline --no-overlap_prefill_first_draft \
       --no-enable_proactive_draft --no-enable_latency_priority \
       --no-kv_prefetch --kv_prefetch_mode overlap \
