@@ -1887,6 +1887,7 @@ class Decoding(ABC):
                                      prefetch_h2_max_pids=0, prefetch_before_submit=False,
                                      kv_prefetch_budget_mib=self.args.kv_prefetch_mb)
         cache_lock = residency.lock
+        eviction_settled = threading.Condition(cache_lock)
         preloaded_gpu_pids = residency.resident
         # pids whose cache is currently owned by the executing batch (forward +
         # rollback window) or by an admitted-but-not-yet-forwarded plan. The
@@ -1926,6 +1927,8 @@ class Decoding(ABC):
                 kv_cache_manager.reset(pid)
                 transfers.release_cache(owner=pid)
                 record = residency_manager.release(pid)
+                if record is not None and record.state == EVICTION_PENDING:
+                    eviction_settled.notify_all()
             if pid in eos_releases:
                 eos_releases.remove(pid)
                 scheduler_metrics["kv_eos_releases"] += 1
@@ -2490,6 +2493,8 @@ class Decoding(ABC):
             needed = None
             extra_bytes = None
             protected = None
+            shared = async_pool_budget and pressure_check
+            wait_ns = credited = 0
 
             def emit_rebalance(victims, evicted, freed_bytes):
                 if not trace_rebalance:
@@ -2498,7 +2503,9 @@ class Decoding(ABC):
                           lock_wait_ms=lock_wait_ms, batch_sequences=len(batch_pids),
                           protected_count=len(protected) if protected is not None else None,
                           eligible_victim_count=victims, deficit_bytes=needed, extra_bytes=extra_bytes,
-                          residual_deficit_bytes=max(0, needed - freed_bytes) if needed is not None else None,
+                          residual_deficit_bytes=residual if shared else (
+                              max(0, needed - freed_bytes) if needed is not None else None),
+                          committed_dependency_bytes=credited, claim_wait_ns=wait_ns,
                           guard_free_bytes=guard_free, evictions=evicted, evicted_bytes=freed_bytes)
 
             if pressure_check:
@@ -2506,6 +2513,7 @@ class Decoding(ABC):
                 needed = budget_deficit(extra_bytes, guard_free, placed_bytes=placed_bytes)
                 if guard_free is not None:
                     needed = max(needed, min_free_bytes - guard_free)
+                residual = needed
                 if needed <= 0:
                     emit_rebalance(None, 0, 0)
                     return 0
@@ -2513,7 +2521,18 @@ class Decoding(ABC):
                          and guard_free < residency_manager.emergency_free_bytes)
             if emergency:
                 residency_manager.counters["emergency_eviction_rounds"] += 1
-            if offload_pids is not None:
+            if shared:
+                limit = residency_manager.budget_bytes
+                physical = 0
+                if paged:
+                    limit = min(limit, paged_pool.capacity * paged_pool.block_bytes)
+                elif guard_free is not None:
+                    physical = max(min_free_bytes, residency_manager.emergency_free_bytes
+                                   + max(0, extra_bytes - placed_bytes)) - guard_free
+                protected = set(batch_pids)
+                skipped = set()
+                eligible = None
+            elif offload_pids is not None:
                 # Called by the executor after rollback and version update.
                 victims = offload_pids
             else:
@@ -2521,27 +2540,52 @@ class Decoding(ABC):
                 victims = residency_manager.rank_victims(plan_sequence["tick"], exclude=protected)
             evicted = 0
             freed_bytes = 0
-            for pid in victims:
-                if needed is not None and freed_bytes >= needed:
-                    break
-                if not should_offload_target_cache(
-                        "verify", pid=pid, memory_pressure=True, continuing=False):
-                    continue
-                with cache_lock:
-                    # Admission invalidates the forecast under this same lock.
-                    # Finish an issued DMA, but never start the next victim.
-                    if cancelled is not None and cancelled():
+            if not shared:
+                remaining = iter(victims)
+                eligible = len(victims)
+            while True:
+                if not shared:
+                    if needed is not None and freed_bytes >= needed:
                         break
-                    record = residency_manager.get(pid)
-                    if record is None or record.state != GPU_RESIDENT:
-                        continue
+                    pid = next(remaining, None)
+                    if pid is None:
+                        break
+                if not should_offload_target_cache("verify", memory_pressure=True):
+                    break
+                with eviction_settled:
+                    if shared:
+                        record, dependency, count = residency_manager.claim_eviction(
+                            plan_sequence["tick"], extra=extra_bytes, limit=limit,
+                            physical_shortfall=physical - freed_bytes,
+                            exclude=protected | residency.protected_snapshot() | skipped,
+                            cancelled=cancelled)
+                        if eligible is None:
+                            eligible = count
+                        if record is None:
+                            credited = max(credited, dependency)
+                            if dependency and not prefetch_room:
+                                # Only a missing live reservation can block admission.
+                                # Release the metadata lock until submit or rollback.
+                                before = time.perf_counter_ns()
+                                eviction_settled.wait()
+                                wait_ns += time.perf_counter_ns() - before
+                                continue
+                            break
+                        pid = record.pid
+                        skipped.add(pid)
+                    else:
+                        if cancelled is not None and cancelled():
+                            break
+                        record = residency_manager.get(pid)
+                        if record is None or record.state != GPU_RESIDENT:
+                            continue
+                        residency_manager.transition(pid, EVICTION_PENDING)
                     cache = kv_cache_manager._past_key_values.get(pid)
                     if cache is None:
                         residency_manager.force_state(pid, CPU_RESIDENT)
                         continue
                     victim_bytes = record.gpu_nbytes
                     snapshot = residency.snapshot_locked(pid, cache) if DIAG.final_dir else cache
-                    residency_manager.transition(pid, EVICTION_PENDING)
                 try:
                     # Prefetch-room victims belong to earlier plans and
                     # already carry those plans' producer fences.
@@ -2551,9 +2595,10 @@ class Decoding(ABC):
                 except BaseException as exc:
                     # Staying over budget is recoverable; a half-moved cache
                     # is not.  Restore the durable state and skip this victim.
-                    with cache_lock:
+                    with eviction_settled:
                         if residency_manager.get(pid) is record:
                             residency_manager.force_state(pid, GPU_RESIDENT)
+                        eviction_settled.notify_all()
                     scheduler_metrics["kv_residency_eviction_errors"] = (
                         scheduler_metrics.get("kv_residency_eviction_errors", 0) + 1)
                     scheduler_metrics["kv_residency_last_error"] = str(exc)
@@ -2561,9 +2606,12 @@ class Decoding(ABC):
                         raise
                     continue
                 moved = ticket.destination_cache
-                with cache_lock:
-                    if (residency_manager.get(pid) is not record
-                            or kv_cache_manager._past_key_values.get(pid) is not cache):
+                with eviction_settled:
+                    if residency_manager.get(pid) is not record:
+                        continue
+                    if kv_cache_manager._past_key_values.get(pid) is not cache:
+                        residency_manager.force_state(pid, GPU_RESIDENT)
+                        eviction_settled.notify_all()
                         continue
                     kv_cache_manager._past_key_values[pid] = moved
                     transfers.retain_cache(moved, owner=pid)
@@ -2580,6 +2628,7 @@ class Decoding(ABC):
                         cuda_tp.send("evict", pid, record.valid_len, id(moved))
                     residency_manager.transition(pid, CPU_RESIDENT)
                     preloaded_gpu_pids.discard(pid)
+                    eviction_settled.notify_all()
                 evicted += 1
                 freed_bytes += victim_bytes
             if evicted:
@@ -2593,7 +2642,10 @@ class Decoding(ABC):
                     scheduler_metrics.get("kv_residency_evictions", 0) + evicted)
             elif emergency:
                 residency_manager.counters["emergency_blocked_rounds"] += 1
-            emit_rebalance(len(victims), evicted, freed_bytes)
+            if shared:
+                residual = max(0, residency_manager.used_bytes() + extra_bytes - limit,
+                               physical - freed_bytes)
+            emit_rebalance(eligible, evicted, freed_bytes)
             return evicted
 
         def budget_extra_for(rows, *, count_pending=False):

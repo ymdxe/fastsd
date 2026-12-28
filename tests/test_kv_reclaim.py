@@ -1,11 +1,66 @@
 """CPU checks for host-buffer lifetimes and target eviction accounting."""
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import torch
 
 from src.cache_transfer import PinnedBufferPool, _Lease
+from src.cache_residency import CPU_RESIDENT, GPU_RESIDENT, ResidencyManager
+
+
+class ClaimTests(unittest.TestCase):
+    def test_foreground_rechecks_background_claim_and_rollback(self):
+        manager = ResidencyManager(budget_bytes=300, victim_policy="lru")
+        for pid in range(3):
+            manager.note_created(pid, nbytes=100)
+        preempt = threading.Event()
+        def claim(extra, cancel=None, physical=0):
+            return manager.claim_eviction(1, extra=extra, limit=300, exclude={0},
+                                          physical_shortfall=physical, cancelled=cancel)
+
+        with ThreadPoolExecutor(max_workers=1) as background:
+            victim, _, _ = background.submit(claim, 90, preempt.is_set).result()
+            self.assertEqual(victim.pid, 1)
+            self.assertEqual(manager.used_bytes(), 300)
+            preempt.set()
+            # Foreground cannot double-spend a pending release or reuse its storage.
+            self.assertEqual(claim(90)[:2], (None, 90))
+            self.assertEqual(manager.committed_eviction_bytes(), 100)
+            self.assertIsNone(background.submit(claim, 200, preempt.is_set).result()[0])
+            manager.force_state(victim.pid, GPU_RESIDENT)  # D2H submission failed
+            self.assertEqual(manager.committed_eviction_bytes(), 0)
+            retry, _, _ = claim(90)
+            self.assertIs(retry, victim)
+            manager.transition(retry.pid, CPU_RESIDENT)
+            self.assertEqual(claim(90)[:2], (None, 0))
+            self.assertEqual(manager.committed_eviction_bytes(), 0)
+
+    def test_concurrent_claims_charge_once_but_never_credit_physical_guard(self):
+        manager = ResidencyManager(budget_bytes=300)
+        for pid in range(3):
+            manager.note_created(pid, nbytes=100)
+        barrier = threading.Barrier(2)
+        def claim():
+            barrier.wait(timeout=5)
+            return manager.claim_eviction(1, extra=90, limit=300, exclude={0},
+                                          physical_shortfall=0, cancelled=None)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(claim) for _ in range(2)]
+            results = [f.result() for f in futures]
+        self.assertEqual(sorted(r[1] for r in results), [0, 90])
+        self.assertEqual(manager.committed_eviction_bytes(), 100)
+        guard = manager.emergency_free_bytes
+        shortage = manager.deficit_bytes(0, guard_free_bytes=guard - 50)
+        self.assertEqual(shortage, 50)
+        other, _, _ = manager.claim_eviction(1, extra=90, limit=300, exclude={0},
+                                             physical_shortfall=shortage, cancelled=None)
+        self.assertIsNotNone(other)
+        self.assertEqual(manager.committed_eviction_bytes(), 200)
+        manager.release(other.pid)
+        self.assertEqual(manager.committed_eviction_bytes(), 100)
+        self.assertEqual(manager.state_of(0), GPU_RESIDENT)
 
 
 class BufferTests(unittest.TestCase):

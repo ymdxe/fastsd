@@ -293,6 +293,30 @@ class ResidencyManager:
             return sum(r.gpu_nbytes for r in self.records.values()
                        if r.state in (GPU_RESIDENT, EVICTION_PENDING, RESTORE_PENDING))
 
+    def committed_eviction_bytes(self):
+        # Pending records remain charged until submission settles. Deriving
+        # this from state also handles rollback and session release exactly once.
+        with self.lock:
+            return sum(r.gpu_nbytes for r in self.records.values() if r.state == EVICTION_PENDING)
+
+    def claim_eviction(self, tick, *, extra, limit, physical_shortfall, exclude, cancelled):
+        """Claim one victim. Return dependent bytes if another submit covers the gap.
+
+        This credits commitments only when choosing victims. Neither used_bytes
+        nor the physical free-memory guard gives credit for an in-flight DMA.
+        """
+        with self.lock:
+            if cancelled is not None and cancelled():
+                return None, 0, None
+            gap = max(0, self.used_bytes() + extra - limit)
+            committed = self.committed_eviction_bytes()
+            if gap <= committed and physical_shortfall <= 0:
+                return None, gap, None
+            victims = self.rank_victims(tick, exclude=exclude)
+            if not victims:
+                return None, min(gap, committed), 0
+            return self.transition(victims[0], EVICTION_PENDING), 0, len(victims)
+
     def non_evictable_bytes(self, tick, protected):
         """Device KV that a speculative H1 reclaim cannot free at this tick."""
         with self.lock:
@@ -432,6 +456,7 @@ class ResidencyManager:
                 "victim_policy": self.victim_policy,
                 "budget_bytes": self.budget_bytes,
                 "used_bytes": self.used_bytes(),
+                "committed_eviction_bytes": self.committed_eviction_bytes(),
                 "emergency": self.emergency,
                 "emergency_free_bytes": self.emergency_free_bytes,
                 "last_free_bytes": self.free_bytes,
