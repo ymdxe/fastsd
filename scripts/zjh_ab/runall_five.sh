@@ -248,6 +248,9 @@ if [[ "$RUNALL_SUITE" == final ]]; then
     fastsd_lru|fastsd_validate_predicted_pool_lru) FINAL_METHOD=fastsd_lru ;;
     fastsd_lru_noprefetch|fastsd_validate_predicted_pool_no_prefetch_lru) FINAL_METHOD=fastsd_lru_noprefetch ;;
     fastsd_fifo|no_robin|fastsd_validate_predicted_pool_fifo) FINAL_METHOD=fastsd_fifo ;;
+    ar|target_only|target-only) FINAL_METHOD=ar ;;
+    standard_sd|sd-cpu) FINAL_METHOD=standard_sd ;;
+    specedge_validate|specedge) FINAL_METHOD=specedge_validate ;;
     *) cli_error "unknown FINAL_METHOD: $FINAL_METHOD" ;;
   esac
 fi
@@ -728,7 +731,7 @@ case "$RUNALL_SUITE" in
     if [[ "$FINAL_METHOD" == *_lru* ]]; then
       (( RUN_KV_BUDGET_MB > 0 )) || cli_error "$FINAL_METHOD requires a positive KV budget"
     fi
-    if [[ "$FINAL_METHOD" == *_noprefetch ]]; then
+    if [[ "$FINAL_METHOD" != fastsd* || "$FINAL_METHOD" == *_noprefetch ]]; then
       ROUNDS=("$FINAL_METHOD $FINAL_METHOD disabled")
     else
       [[ "$KV_PREFETCH_IMPLEMENTATION" == h1 ]] || cli_error "$FINAL_METHOD requires H1 prefetch"
@@ -809,12 +812,24 @@ print_run_plan() {
     fi
     printf 'target_attention_backend=%s\ntarget_compile=%s\n' "$TARGET_ATTENTION_BACKEND" "$TARGET_COMPILE"
     if [[ "$RUNALL_SUITE" == final ]]; then
-      printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=fastsd\n'
-      printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
-      local victim=cost_minus_idle_descending planner=robin restore=h1
-      [[ "${FINAL_METHOD:-}" != *_lru* ]] || victim=lru
-      [[ "${FINAL_METHOD:-}" != *_fifo ]] || planner=fifo
-      [[ "${FINAL_METHOD:-}" != *_noprefetch ]] || restore=demand_only
+      local victim=lru planner=standard_sd_fifo restore=demand_only
+      case "$FINAL_METHOD" in
+        ar) planner=fifo; printf 'target_runtime=cloud_service prefill_protocol=ar server_sched_mode=vanilla\n' ;;
+        standard_sd) printf 'target_runtime=cloud_service prefill_protocol=separate_rpc server_sched_mode=standard_sd\n' ;;
+        specedge_validate) printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=specedge\n' ;;
+        fastsd*)
+          printf 'target_runtime=cloud_service prefill_protocol=validate_chain server_sched_mode=fastsd\n'
+          planner=robin
+          [[ "$FINAL_METHOD" == *_lru* ]] || victim=cost_minus_idle_descending
+          [[ "$FINAL_METHOD" != *_fifo ]] || planner=fifo
+          [[ "$FINAL_METHOD" == *_noprefetch ]] || restore=h1
+          ;;
+      esac
+      if [[ "$FINAL_METHOD" == fastsd* ]]; then
+        printf 'continuous_batching=1 predicted_pool=1 phase_capacity=%s mixed_forward=1\n' "$BATCH_SIZE"
+      else
+        printf 'continuous_batching=1 predicted_pool=0\n'
+      fi
       printf 'kv_reclaim_policy=budget kv_victim_policy=%s\n' "$victim"
       printf 'batch_planner=%s kv_restore_mode=%s\n' "$planner" "$restore"
     fi
@@ -842,7 +857,7 @@ print_run_plan() {
       "$ARRIVAL_SCOPE" "$VERIFY_METHOD" "$TEMPERATURE" "$TOP_P" "$TOP_K" "$DRAFT_TOP_K"
     printf 'target_dtype=%s draft_dtype=%s stop_policy=%s\n' "${TARGET_DTYPE:-bfloat16}" "${DRAFT_DTYPE:-bfloat16}" "${STOP_POLICY:-eos}"
     local planned_prefetch="$KV_PREFETCH_IMPLEMENTATION"
-    if [[ "${FINAL_METHOD:-}" == *_noprefetch ]]; then planned_prefetch=disabled; fi
+    if [[ "$RUNALL_SUITE" == final && ( "$FINAL_METHOD" != fastsd* || "$FINAL_METHOD" == *_noprefetch ) ]]; then planned_prefetch=disabled; fi
     printf 'prefetch_implementation=%s prefetch_mib=%s prefetch_chunk_kib=%s prefetch_rate=%s prefetch_idle_rate=%s prefetch_online_fraction=%s\n' \
       "$planned_prefetch" "$KV_PREFETCH_MB" "${KV_PREFETCH_CHUNK_KB:-4096}" \
       "${KV_PREFETCH_RATE_MB_S:-0}" "${KV_PREFETCH_IDLE_RATE_MB_S:-0}" "${KV_PREFETCH_ONLINE_FRACTION:-1.0}"
@@ -1498,7 +1513,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS=/mnt/nfs0/zhangh/models DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="${EDGE_TARGET_MODEL:-$N1_TARGET_MODEL}" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$EDGE_THREADS" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_SEND_DELAY_MS="${EDGE_SEND_DELAY_MS:-0}" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \

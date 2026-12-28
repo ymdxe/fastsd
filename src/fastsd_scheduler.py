@@ -300,6 +300,10 @@ def verify_priority_score(req, accept_stats, now=None, lamda=None):
     return -((draft_total_time + transport_rtt) / acc_prob) + wait_term
 
 
+def _is_logical_prefill(task_type, request):
+    return task_type == "prefill" or request.get("prompt") is not None
+
+
 def compute_priority_score(req, accept_stats, now=None, lamda=None, *, latency_priority=True):
     """Compatibility dispatcher; scores are compared within one queue."""
     if not latency_priority:
@@ -308,7 +312,7 @@ def compute_priority_score(req, accept_stats, now=None, lamda=None, *, latency_p
         return -_finite_nonnegative(
             req.get("server_enqueue_monotonic", req.get("current_time", 0.0)),
             "server_enqueue_monotonic")
-    if req["task_type"] == "prefill":
+    if _is_logical_prefill(req["task_type"], req):
         return prefill_priority_score(req, now=now, lamda=lamda)
     return verify_priority_score(req, accept_stats, now=now, lamda=lamda)
 
@@ -345,7 +349,7 @@ class WorkItem:
         """Whether a timing-required Prefill may enter a forward plan."""
 
         return bool(
-            self.task_type != "prefill"
+            not self.is_logical_prefill
             or not self.request.get("timing_required", False)
             or self.request.get("timing_ready", False)
         )
@@ -361,8 +365,13 @@ class WorkItem:
         return self.request.get("validate_tokens", self.remaining_tokens)
 
     @property
+    def is_logical_prefill(self) -> bool:
+        # First Validate executes as Verify but also serves the prompt.
+        return _is_logical_prefill(self.task_type, self.request)
+
+    @property
     def is_overdue_prefill(self) -> bool:
-        return self.task_type == "prefill" and self.missed_cycles >= 2
+        return self.is_logical_prefill and self.missed_cycles >= 2
 
     @classmethod
     def from_request(cls, request: Mapping[str, Any], category: str, cycle: int = 0, work_id: str | None = None):
@@ -498,7 +507,7 @@ def transition_work_item(item, sl, *, start_cycle, next_cycle,
         result.finished = (item.finished or completed or result.remaining_tokens <= 0
                            or (item.task_type == "verify" and advance < sl.draft_token_count))
         result.state = "finished" if result.finished else "ready"
-    elif item.task_type == "prefill" and not item.finished:
+    elif item.is_logical_prefill and not item.finished:
         result.missed_cycles += max(0, next_cycle - max(start_cycle, item.enqueue_cycle))
     if category_for is not None:
         result.category = category_for(result)
@@ -618,7 +627,7 @@ def take_for_visit(state, category, selected, accept_stats, now, reserved,
     A chosen candidate that does not fit seals the batch. Testing a later queue
     for a smaller candidate would silently spend the current queue's visit.
     """
-    overdue = [item for item in state["prefill"][category]
+    overdue = [item for kind in ("prefill", "verify") for item in state[kind][category]
                if _eligible(item, selected, reserved) and item.is_overdue_prefill]
     if overdue:
         return max(overdue, key=lambda item: _priority(item, accept_stats, now, latency_priority))
@@ -779,6 +788,9 @@ def plan_iteration(
         if item is None:
             seal_reason = seal_reason or "no_runnable_task"
             break
+        # A rejected overdue visit must keep its cursor. Otherwise a long
+        # prompt can lose the last slot of every cycle to a shorter backfill.
+        can_backfill = backfill and not (selection_policy == "legacy" and item.is_overdue_prefill)
         sl = _make_slice(item, budget_left, empty_batch=empty_batch)
         if sl is None:
             if empty_batch:
@@ -786,7 +798,7 @@ def plan_iteration(
                     f"work item {item.work_id} cannot fit a legal slice in full token_budget={token_budget}"
                 )
             seal_reason = "insufficient_remaining_budget"
-            if backfill:
+            if can_backfill:
                 reserved.add(item.work_id)
                 continue
             break
@@ -794,14 +806,14 @@ def plan_iteration(
             peak = item.request["validate_kv_bytes"]
             if used_kv + peak > validate_kv_budget:
                 seal_reason = "kv_budget"
-                if backfill:
+                if can_backfill:
                     reserved.add(item.work_id)
                     continue
                 break
             used_kv += peak
         if admit_kv is not None and not admit_kv(item, sl):
             seal_reason = "kv_page_budget"
-            if backfill:
+            if can_backfill:
                 reserved.add(item.work_id)
                 continue
             break

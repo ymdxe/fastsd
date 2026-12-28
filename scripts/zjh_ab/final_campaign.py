@@ -153,6 +153,7 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                 raise ValueError("token_budget must fit the maximum active gamma plus one bridge token")
             settings = {**label, **sampling, **window, **placement_settings, "ttft_basis": TTFT_BASIS,
                         "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
+                        "edge_batch_size": config.get("edge_batch_size"), "edge_send_delay_ms": config.get("edge_send_delay_ms"),
                         "dataset_source": str(source), "dataset_sha256": dataset_sha256,
                         "dataset_assignment": assignment,
                         "dataset_size": dataset_size,
@@ -176,9 +177,29 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                             kv_restore_mode="demand_only" if method.endswith("_noprefetch") else "h1",
                             predicted_pool=True, pool_capacity=batch_size, continuous_batching=True,
                             prefetch_session_lookahead=False, freeze_prefetch_batch=False)
+            if method == "ar":
+                settings.update(target_verify_method=None, prefill_protocol=None, draft_structure=None,
+                                batch_planner="fifo", kv_restore_mode=None,
+                                ar_prefill_chunk_tokens=config.get("ar_prefill_chunk_tokens", 128),
+                                predicted_pool=False, pool_capacity=None,
+                                kv_prefetch_requested=False, kv_prefetch_implementation="disabled")
+            elif method == "standard_sd":
+                settings.update(target_verify_method=None, prefill_protocol=None,
+                                batch_planner="standard_sd_fifo", kv_restore_mode=None,
+                                predicted_pool=False, pool_capacity=None,
+                                kv_prefetch_requested=False, kv_prefetch_implementation="disabled",
+                                kv_victim_policy="lru")
+            elif method == "specedge_validate":
+                settings.update(target_verify_method="rejection", prefill_protocol="validate_chain",
+                                batch_planner="standard_sd_fifo", kv_restore_mode=None,
+                                predicted_pool=False, pool_capacity=None,
+                                kv_prefetch_requested=False, kv_prefetch_implementation="disabled",
+                                kv_victim_policy="lru")
             if settings["kv_budget_mib"] > 0:
                 settings.update(kv_reclaim_policy="budget",
                                 kv_victim_policy="lru" if lru else "cost_minus_idle_descending")
+            if method in {"ar", "standard_sd", "specedge_validate"}:
+                settings["kv_victim_policy"] = "lru"
             if config.get("runall_controller") == "npu":
                 settings["runall_controller"] = "npu"
             if config.get("n4_draft_layout"):
@@ -228,6 +249,8 @@ def launcher_environment(config, row, report, spec_path, tag):
     for key in ("MEASUREMENT_MODE", "FASTSD_ROUND_HARD_EPOCH", "FASTSD_WINDOW_DURATION_S",
                 "FASTSD_WINDOW_CUTOFF_EPOCH", "FASTSD_TOKEN_SNAPSHOT", "FASTSD_WINDOW_WORKLOAD"):
         env.pop(key, None)
+    if row["method"] == "ar":
+        env["AR_PREFILL_CHUNK_TOKENS"] = str(row.get("ar_prefill_chunk_tokens", 128))
     if row["stage"] == "four_methods":
         if row.get("measurement_mode") == "full":
             env["MEASUREMENT_MODE"] = "full"
@@ -245,6 +268,8 @@ def launcher_environment(config, row, report, spec_path, tag):
         "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
         "EDGE_THREADS": str(row["edge_threads"]), "BATCH_SIZE": str(row["batch_size"]),
         "MAX_TOKENS": str(row["max_tokens"]), "WARMUP_REQUESTS": str(row["warmup_requests_per_worker"]),
+        "EDGE_BATCH_SIZE": str(row["edge_batch_size"]) if row.get("edge_batch_size") else "",
+        "EDGE_SEND_DELAY_MS": str(row["edge_send_delay_ms"]) if row.get("edge_send_delay_ms") is not None else "0",
         "EDGE_TARGET_MODEL": model.get("edge_target_path", target), "TARGET_MODEL_NODE2": model.get("target_path", target),
         "N4_TARGET_MODEL": model.get("n4_target_path", model.get("target_path", target)),
         "SYNC_ONLY": "0", "SKIP_SYNC": "0",

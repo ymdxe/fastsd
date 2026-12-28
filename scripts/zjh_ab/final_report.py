@@ -39,6 +39,8 @@ WINDOW_TREND_FIELDS = (
     "gpu_energy_j", "gpu_avg_power_w", "io_stall_s", "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms",
     "target_kv_reclaim_policy", "target_kv_victim_policy", "target_kv_evictions", "target_kv_restores",
     "target_kv_eos_releases", "target_peak_gpu_kv_bytes",
+    "snapshot_first_event_ttft_avg_ms", "n_first_event_ttft_samples", "n_ttft_samples",
+    "target_pool_ready_first", "target_pool_overdue_prefill_selected", "ar_scheduler", "target_ar_overdue_prefill_selected",
     "window_pool_prefill_admissions", "window_pool_verify_admissions",
     "window_pool_mixed_batches", "window_pool_demand_batches", "target_kv_restore_mode",
     "target_prefetch_copy_count", "target_prefetch_bytes", "target_prefetch_ready_hits",
@@ -810,6 +812,8 @@ def check_target_scheduler(spec, scheduler):
 def pool_target_metrics(scheduler):
     # These are target lifetime counters, not snapshot-window deltas.
     return dict(target_kv_restore_mode=scheduler.get("kv_restore_mode"),
+                target_pool_ready_first=scheduler.get("pool_ready_first"),
+                target_pool_overdue_prefill_selected=scheduler.get("pool_overdue_prefill_selected"),
                 target_prefetch_copy_count=scheduler.get("prefetch_copy_count"),
                 target_prefetch_bytes=scheduler.get("prefetch_bytes"),
                 target_prefetch_ready_hits=scheduler.get("prefetch_ready_hit"))
@@ -1082,8 +1086,9 @@ def collect_window(directory, spec, workload):
     if spec.get("predicted_pool") and scheduler.get("predicted_pool"):
         summary.update(pool_target_metrics(scheduler))
         summary.update(pool_window_metrics(measured_events, trace_complete))
-    if scheduler.get("ar_scheduler") == "decode_first_continuous_batching":
+    if scheduler.get("ar_scheduler") in {"fifo_continuous_batching", "decode_first_continuous_batching"}:
         summary.update(ar_scheduler=scheduler["ar_scheduler"], ar_sampling=scheduler.get("ar_sampling"),
+                       target_ar_overdue_prefill_selected=scheduler.get("ar_overdue_prefill_selected"),
                        ar_prefill_chunk_tokens=scheduler.get("ar_prefill_chunk_tokens"),
                        ar_multi_request_forwards=sum(row["batch_size"] > 1 for row in forwards) if trace_complete else None,
                        ar_mixed_forwards=sum(bool(row.get("ar_decode_rows") and row.get("ar_prefill_rows"))
@@ -1123,6 +1128,15 @@ def collect_window(directory, spec, workload):
             if row["snapshot_e2e_included"]:
                 snapshot_requests.append(row)
         token_samples["e2e_ms"] = values(snapshot_requests, "e2e_ms")
+        # TTFT must use the same request cohort and the same basis as requests.csv
+        # (request_start -> first visible token), not token-event samples from a
+        # different population.
+        # Keep the first-token event cohort separately to expose completion bias.
+        summary["snapshot_first_event_ttft_avg_ms"] = (
+            sum(token_samples["ttft_ms"]) / len(token_samples["ttft_ms"]) if token_samples["ttft_ms"] else None)
+        summary["n_first_event_ttft_samples"] = len(token_samples["ttft_ms"])
+        token_samples["ttft_ms"] = values(snapshot_requests, "ttft_ms")
+        summary["n_ttft_samples"] = len(token_samples["ttft_ms"])
         headline_latencies = window_latencies(token_samples)
         summary.update({f"snapshot_{key}": value for key, value in headline_latencies.items()})
         summary.update(snapshot_throughput_tok_s=snapshot["throughput_tok_s"],

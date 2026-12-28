@@ -11,6 +11,7 @@
 set -euo pipefail
 
 CASE="${1:?usage: client.sh <fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo>}"
+[[ "$CASE" == standard_sd ]] && CASE=sd-cpu
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=params.env
 source "$HERE/params.env"
@@ -126,6 +127,9 @@ if [[ "$CASE" == mindie || "$CASE" == ar || "$CASE" == vllm-ar || "$CASE" == tar
   EXTRA=(--profile vanilla --server_sched_mode vanilla --no-enable_pipeline
          --no-enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
+  if [[ "$CASE" == ar || "$CASE" == target-only || "$CASE" == target_only ]]; then
+    EXTRA+=(--scheduler_policy fifo)
+  fi
 elif [[ "$CASE" =~ ^(fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|fastsd_fifo|specedge_validate)$ ]]; then
   EXTRA=(--profile custom --server_sched_mode "${CASE%%_*}" --validate_chain
          --enable_pipeline --enable_proactive_draft --no-overlap_prefill_first_draft --no-pipeline_gamma_adapt)
@@ -143,7 +147,7 @@ elif [[ "$CASE" =~ ^(fastsd|fastsd_noprefetch|fastsd_lru|fastsd_lru_noprefetch|f
     EXTRA+=(--no-enable_latency_priority --no-kv_prefetch)
   fi
 elif [[ "$CASE" == specedge || "$CASE" == specedge-single-chain ]]; then
-  EXTRA=(--profile custom --server_sched_mode standard_sd
+  EXTRA=(--profile custom --server_sched_mode specedge
          --specedge_max_context "${SPECEDGE_MAX_CONTEXT:-2048}"
          --enable_pipeline --enable_proactive_draft --no-enable_latency_priority
          --no-overlap_prefill_first_draft --no-kv_prefetch)
@@ -190,6 +194,7 @@ ARGS=(
   --max_tokens "$MAX_TOKENS" --gamma "$GAMMA" --seed "$SEED"
   --verify_method "${VERIFY_METHOD:-rejection}" --draft_top_k "${DRAFT_TOP_K:-64}" --temp "$TEMPERATURE" --top_k "$TOP_K" --top_p "$TOP_P" --stop_policy "${STOP_POLICY:-eos}"
   --edge_threads "$EDGE_THREADS"
+  --edge_send_delay_ms "${EDGE_SEND_DELAY_MS:-0}"
   --batch_size "$BATCH_SIZE" --token_budget "$TOKEN_BUDGET" --kv_batch_mode varlen
   "${DEVICE_ARGS[@]}"
   --request_timeout "$request_timeout"

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 部署与工作负载 | `runall_five`、数据集分片和分布式 jobs 管理 | 多种数据集、按节点分配的单一 Poisson 到达轨迹、跨节点 warm-up 后统一释放 |
 | 延迟与吞吐 | Edge 逐请求 JSONL，已有 TTFT、TPOT、E2E 与 token 统计 | 按计划到达计算用户侧延迟，保留服务时间，逐请求 CSV，保存失败和缺失状态 |
-| 调度 | FastSD planner、FIFO 选择策略和标准 SD singleton | 按调用保存 planner、lookahead、队列等待、队列长度和 worker 活跃区间 |
+| 调度 | FastSD planner、FIFO 选择策略和标准 SD 连续组批 | 按调用保存 planner、lookahead、队列等待、队列长度和 worker 活跃区间 |
 | KV | H1 预取、LRU 淘汰、按需恢复、全量常驻 | 记录每次复制的大小、耗时、带宽、与前向计算的重叠时间及实际等待时间 |
 | 资源与功耗 | 目标端设备采样、能耗服务、运行结束时生成的 JSON 指标 | 记录 CPU 和加速卡的利用率、内存及显存占用，按测量窗口计算能耗 |
 | 分析与复现 | `accept.py` 的诊断汇总和历史 gates | FastSD/256 的 P90 阈值锁、四类 goodput、跨重跑标识、从 CSV 重绘图表 |
@@ -102,7 +102,11 @@ bash "$runner" report --output "$output"
 | `fastsd_lru_noprefetch` | Robin | 按需恢复 | LRU |
 | `fastsd_fifo` | FIFO | H1 预取 | MinusIdle |
 
-五种方法共享融合验证、双代预测池、连续组批和主动草拟。关闭预取只关闭预测性 KV 搬运。FIFO 在各池入池和跨池组批时按服务端入队时间选择合格请求，保留 KV 就绪、代际依赖和预算回填规则。
+五种方法共享融合验证、双代预测池、连续组批和主动草拟。启用 H1 的 Robin 变体优先选择 KV 就绪请求。两种 NoPrefetch 变体让冷 KV 直接参与 WRR 和优先级排序，选中后按需恢复，同批可恢复多条。`fastsd_fifo` 按入队顺序选择冷热请求，保留代际依赖，预算不足时结束本批。
+
+首轮 Validate 即使以 Verify 执行，也会累计错过的 WRR 周期。错过两个周期后，在对应长度桶下一次访问时优先选择。剩余 token 或 KV 预算不足时，保留该次访问到下一批。一个 WRR 周期包含 10 个访问位置，和一次 forward 的含义不同。`target_pool_overdue_prefill_selected` 记录全程选中的超期行数。
+
+另外三组基线均关闭预测预取。Standard SD 与 SpecEdge Validate 按 FIFO 组批，按需恢复队首 KV。AR 按请求到达顺序连续组批。分块 Prefill 和 Decode 保留原始队列位置，新请求从队尾加入。剩余预算无法容纳下一条请求时结束本批。
 
 沿用 `four_methods` 命令和结果目录名。默认每种方法运行一次。指定多个 `--method` 时按参数顺序去重。对照实验使用正 KV 预算。仅测全常驻时可指定 `--method fastsd --kv-budget-mb 0`。
 
@@ -142,7 +146,7 @@ bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
 在所选工作负载的 `launcher_env` 或运行环境中设置节点和设备。所有 worker 就绪后，以统一放行时刻为 `t0`。每轮分别统计完成请求和窗口内输出的吞吐及时延，时延字段包含平均值及 P50/P90/P95/P99。
 
 - `completion_*` 取 `t0+warmup_s` 至记录的测量截止时刻之间完成的成功请求，包含起点。TTFT、TPOT、E2E 从这批请求的逐请求记录计算。吞吐为这些请求的输出 token 总数除以该段测量时长，正常轮默认分母为 2340 秒。
-- `snapshot_*` 默认取 `t0` 后 `[1800, 2400)` 秒。吞吐为该段收到或提交的输出 token 数除以 600 秒，包含在途请求的输出。TTFT 按首个输出事件的时间筛选，从 worker 开始处理该请求算起。TPOT 取该段输出批次与上批的时间差除以当前批新增 token 数，并按 token 数加权。E2E 只使用该段内完成的成功请求，从计划到达算到完成。`output_gap_p95_ms` 表示批间等待。
+- `snapshot_*` 默认取 `t0` 后 `[1800, 2400)` 秒。吞吐为该段收到或提交的输出 token 数除以 600 秒，包含在途请求的输出。TTFT 与 E2E 都按成功完成的时间筛选，另保留首 token 事件口径。TPOT 取该段输出批次与上批的时间差除以当前批新增 token 数，并按 token 数加权。E2E 只使用该段内完成的成功请求，从计划到达算到完成。`output_gap_p95_ms` 表示批间等待。
 
 ### TTFT 统计口径
 
@@ -150,13 +154,14 @@ bash scripts/zjh_ab/runall_final_experiments.sh four_methods \
 |---|---|---|
 | `ttft_ms`、`service_ttft_ms` | worker 取到任务、开始处理，到第一个输出 token 在 edge 可见 | 逐请求，每个请求至多一个样本 |
 | `completion_ttft_*` | 同上 | 测量窗口内成功完成且有首 token 的请求 |
-| `snapshot_ttft_*` | 同上 | 首 token 落在回看区间的请求，包括截断时还在进行的请求 |
+| `snapshot_ttft_*` | 同上 | 回看区间内成功完成且有首 token 的请求 |
+| `snapshot_first_event_ttft_avg_ms` | 同上 | 首 token 落在回看区间的请求，包括截断时还在进行的请求 |
 | `arrival_ttft_ms`、旧版 edge 汇总的 `scheduled_ttft_ms` | 计划到达，到 edge 首个输出 | 排队诊断，包含 `arrival_lag_ms` |
 | `decode_ttft_ms` | edge 收到 prefill 完成，到首个输出 | 推测解码细分诊断 |
 
 FastSD、标准 SD 和消融轮次从 worker 开始初始化会话和准备输入时计时，首个输出以边缘端提交验证结果的时刻为准。[自研 AR 基线](../baselines/README.md) 从边缘端构造 prompt 前开始计时，以 `/generate/stream` 的首个输出 token 事件为准。两者都排除等待到达和等待空闲 worker 的时间，包含处理开始后的网络传输、目标端排队、预填充和首轮生成。缺少首 token 观测时 TTFT 留空。目标端内部计时仅用于服务端诊断。
 
-固定窗口的 E2E 从计划到达计至完成。两套 TTFT 和 E2E 使用各自的样本条件，快照中的两个分位数可能来自不同的请求。新记录通过 `ttft_basis=worker_processing_start` 标记。基于旧 TTFT 的 SLO 锁需在新的报告目录重新校准。
+固定窗口的 E2E 从计划到达计至完成。快照用 `n_ttft_samples` 和 `n_first_event_ttft_samples` 分别报告两种 TTFT 样本数。新记录通过 `ttft_basis=worker_processing_start` 标记。基于旧 TTFT 的 SLO 锁需在新的报告目录重新校准。
 
 采样点一到即进入收尾，停止 edge 和 target，收集已落盘的数据。五方法的 `grace_s` 固定为 `0`，收尾时仍在途的请求记为 `cancelled`。单轮上限默认 3600 秒，从 launcher 开始计时，预留 60 秒用于停止和收集。提前触及上限时，`snapshot_reached=false`，快照指标留空。到达采样点但没有输出时，吞吐和 goodput 为 `0`，缺少样本的时延留空。`csv/token_events.csv` 的 `snapshot_included` 标记快照 token 样本。`csv/requests.csv` 的 `window_included` 和 `snapshot_e2e_included` 标记两组请求样本。每轮生成 `window_summary.json` 和 `window_summary.csv`，两组趋势写入 `four_methods/window_trend.csv`。快照模式下，无前缀的吞吐及三项时延列对应快照组。
 
@@ -207,10 +212,10 @@ FastSD 和标准 SD 可通过 `--target-attention-backend npu_fused_paged` 启�
 默认使用 Robin。FIFO 跳过分桶轮转和分数排序，以下分数规则仅适用于 Robin。
 
 - Prefill 和 Verify 各有独立的预测池。每代累计接纳至多 `batch_size` 个 RPC，初始不足时允许后续到达的请求补入。完成或取消不返还名额，同一 RPC 分片执行只计一次。每个类型最多两代：当前代 G 和预取代 G+1。G 满额且有成员实际开始 forward 后才能预测和预取 G+1。未派发的整代全部取消且没有更老的请求时可直接换代。
-- 入池时冻结延迟优先级分数。长度仍随原有动态分桶更新，保留短中长 6:3:1 WRR、队列回填和超期 Prefill 规则。每次 forward 开始后，控制线程接收新任务并为池中缺失的 KV 提交独立 H1 预取。已提交的副本按会话、版本和长度校验，预算不足时保留未预取的成员。
-- 每次 forward 边界从两池的就绪请求混合组批，共用一个 `batch_size`、token budget 和原有 KV 准入约束。同类型的 G 代最后一个请求的最后一片通过准入后，才可在同一批剩余位置上按 WRR 和冻结分数选择就绪的 G+1 请求。G+1 实际开始 forward 且满额后才可预测 G+2，不等待 G 的结果返回。仅生成计划或预留位置不会触发换代。
-- 本代有就绪任务即可执行，不必凑满。若 G 还有未就绪、预算不够或待续的成员，G+1 不能越过它们，另一类型仍可独立填充。两类当前代都无就绪请求时，只等待当前代的 H1；没有可用预取时按需恢复一条。这一约束可能导致跨代边界出现小批。
-- 首轮 Validate 计入 Prefill 池，保留原有 Verify 评分、融合输入、超长提示分块和原子回复。新模式关闭 Validate 额外凑批等待。正在执行的 forward 不支持插入新行，同批长 prompt 仍会影响该批完成时间。
+- 入池时冻结延迟优先级分数。长度仍随原有动态分桶更新，保留短中长 6:3:1 WRR、队列回填和超期 Prefill 规则。每次 forward 开始后，控制线程接收新任务。开启预取时为池中缺失的 KV 提交独立 H1 预取。已提交的副本按会话、版本和长度校验，预算不足时保留未预取的成员。
+- 每次 forward 边界从两池的候选请求混合组批，共用一个 `batch_size`、token budget 和原有 KV 准入约束。同类型的 G 代最后一个请求的最后一片通过准入后，才可在同一批剩余位置上按 WRR 和冻结分数选择符合条件的 G+1 请求。G+1 实际开始 forward 且满额后才可预测 G+2，不等待 G 的结果返回。仅生成计划或预留位置不会触发换代。
+- 启用 H1 的 Robin 变体中，本代有就绪任务即可执行，不必凑满。若 G 还有未就绪、预算不够或待续的成员，G+1 不能越过它们，另一类型仍可独立填充。两类当前代都无就绪请求时，只等待当前代的 H1；没有可用预取时按需恢复一条。这一约束可能导致跨代边界出现小批。
+- 首轮 Validate 计入 Prefill 池，按 Prefill 评分，保留 Verify 融合输入、超长提示分块和原子回复。新模式关闭 Validate 额外凑批等待。正在执行的 forward 不支持插入新行，同批长 prompt 仍会影响该批完成时间。
 - `csv/target_events.csv` 中 `plan_kind=lookahead_pool` 的 `pool_entries` 每行依次记录 work_id、池类型、代号、代内累计序号、入池长度桶和冻结分数。`plan_kind=admission` 记录实际选中请求、池中待执行数、ready 数、延后等待 KV 的请求数与按需恢复标记。`pool_selected_generations` 按准入顺序记录 [work_id, 类型, 代号]；`pool_ready_deferred` 为组批开始时下一代已就绪数，`pool_next_selected` 为本批实际跨代补入数。窗口汇总中的 `window_pool_prefill_admissions`、`window_pool_verify_admissions`、`window_pool_mixed_batches` 和 `window_pool_demand_batches` 按调度事件时间统计。
 
 ### 只比较预取开关

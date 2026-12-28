@@ -123,6 +123,8 @@ class ValidateIntegration(unittest.TestCase):
             if mode == 'fastsd':
                 first = rounds[0][0]
                 self.assertEqual(first['lag'], gamma * first['local_decode_per_token_s'])
+                self.assertGreaterEqual(first['local_prefill_s'], 0.)
+                self.assertTrue(all(req['local_prefill_s'] is None for req, _ in rounds[1:]))
                 self.assertEqual(metrics['ahead_max_tokens'], gamma + 1)
             return metrics, worker.last_generation_metrics['fastsd_scheduler'], [
                 (r['draft_output'][-r['gamma']:], r['draft_prob_block'], s['accepted'], s['final_token'])
@@ -148,6 +150,68 @@ class ValidateIntegration(unittest.TestCase):
             self.assertEqual(disabled["method"], "fastsd_noprefetch")
             self.assertEqual(disabled["kv_prefetch_implementation"], "disabled")
             self.assertEqual(disabled["pool_verify_admissions"], stats["pool_verify_admissions"])
+
+    def test_cold_continuation_before_new_prompt_across_methods(self):
+        for method in ("fastsd", "fastsd_lru", "fastsd_noprefetch", "fastsd_lru_noprefetch",
+                       "fastsd_fifo", "specedge_validate"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                specedge = method == "specedge_validate"
+                fifo = method == "fastsd_fifo"
+                args = arguments("specedge" if specedge else "fastsd", temp, 4,
+                                 predicted_pool=not specedge, fifo=fifo, prefetch=not method.endswith("noprefetch"))
+                # A single available slot forces the cold continuation to
+                # compete with fresh prompts even as another arrives.
+                args.token_budget = 12
+                if "lru" in method:
+                    args.kv_residency_victim_policy = "lru"
+                worker = CloudTargetWorker(args)
+                model = llama()
+                worker._load_target_model_for_service = lambda *_: model
+                worker._maybe_start_energy_service = lambda: None
+                manager = engine.ResidencyManager(budget_bytes=2**20, victim_policy=args.kv_residency_victim_policy)
+                stack.enter_context(patch.object(engine, "ResidencyManager", return_value=manager))
+                inbox, replies = None, []
+                block = encode_sparse_block(torch.full((4, 1), 7), torch.ones(4, 1))
+
+                def send(pid, bridge, length, first):
+                    inbox.put(dict(proc_id=pid, task_type="verify", tail_only=True, has_bridge_token=True,
+                        validate_chain=True, prefix_len=length, prompt=[bridge]*length if first else None,
+                        local_prefill_s=float(pid) if first else None,
+                        draft_output=[bridge]+[7]*4, gamma=4, sampling_seed=pid, verify_method="rejection",
+                        draft_prob_block=block))
+
+                def publish(relay):
+                    nonlocal inbox
+                    inbox = relay.queue
+                    send(1, 3, 8, True)
+
+                def reply(pid, response):
+                    self.assertNotIn("error", response)
+                    replies.append(pid)
+                    if len(replies) == 1:
+                        manager.force_state(1, engine.CPU_RESIDENT)
+                        manager.unprotect(1)
+                        send(1, response["final_token"], response["accepted"]+1, False)
+                        send(2, 4, 8, True)
+                    if len(replies) == 2:
+                        send(3, 5, 8, True)
+                    if len(replies) == 4:
+                        inbox.put(None)
+
+                class Routes:
+                    def __getitem__(self, pid):
+                        return SimpleNamespace(put=lambda response: reply(pid, response))
+
+                stack.enter_context(patch.object(engine.IngressRelay, "start", publish))
+                stack.enter_context(patch.object(engine.IngressRelay, "close"))
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
+                metrics = worker.last_generation_metrics["fastsd_scheduler"]
+                self.assertEqual(metrics["method"], method)
+                ready_first = method in {"fastsd", "fastsd_lru"}
+                self.assertEqual(replies, [1, 2, 3, 1] if ready_first else [1, 1, 2, 3])
+                self.assertEqual(metrics["prefetch_demand_miss"], 1)
+                if not specedge:
+                    self.assertEqual(metrics["pool_ready_first"], ready_first)
 
     def test_lru_labels_match_on_both_endpoints(self):
         with patch.dict(os.environ, {"KV_RESIDENCY_VICTIM_POLICY": "lru"}):

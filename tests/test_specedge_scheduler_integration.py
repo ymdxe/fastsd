@@ -62,6 +62,19 @@ class LauncherIntegration(unittest.TestCase):
                 self.assertEqual(args.scheduler_policy, "fifo" if method == "fastsd_fifo" else "legacy")
                 self.assertEqual(plan["workload_sha256"], args.workload_hash)
                 inputs.add((args.workload_hash, args.max_tokens, args.arrival_seed))
+            for method in ("ar", "standard_sd", "specedge", "specedge_validate"):
+                for role in ("cloud", "edge"):
+                    plan = json.loads(subprocess.check_output(
+                        [*common, "--method", method, "--role", role], text=True))
+                    argv = plan["argv"][3:]
+                    mode = "vanilla" if method == "ar" else "standard_sd" if method == "standard_sd" else "specedge"
+                    self.assertEqual(argv[argv.index("--server_sched_mode") + 1], mode)
+                    self.assertNotIn("--predicted_pool", argv)
+                    self.assertEqual("--validate_chain" in argv, mode == "specedge")
+                    self.assertIn("--no-kv_prefetch", argv)
+                    if role == "cloud":
+                        with patch.object(sys, "argv", ["test", *argv]):
+                            self.assertEqual(parse_arguments().server_sched_mode, mode)
             self.assertEqual(len(inputs), 1)
 
 
@@ -105,7 +118,7 @@ class TargetIntegration(unittest.TestCase):
 
         for accepted, bonus, expected_reuse in ((4, 7, True), (4, 8, False), (3, 7, False)):
             with self.subTest(accepted=accepted, bonus=bonus), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
-                stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode', 'standard_sd',
+                stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode', 'specedge',
                     '--specedge_max_context', '32', '--gamma', '4', '--max_tokens', '9', '--draft_top_k', '1',
                     '--dataset', 'humaneval', '--verify_method', 'rejection', '--exp_name', temp, '--edge_threads', '1']))
                 stack.enter_context(patch.dict(os.environ, {'FASTSD_FINAL_METRICS': '0', 'FASTSD_WORKER_GAMMAS': ''}))
@@ -251,6 +264,43 @@ class TargetIntegration(unittest.TestCase):
                 self.assertEqual([replies[i].get_nowait()["status"] for i in range(3)], ["prefill_ok"] * 3)
                 self.assertEqual([call.args[1].owner for call in submit.call_args_list], [0])
 
+    def test_fifo_restores_cold_head_before_resident_verify(self):
+        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)).eval()
+        for mode in ("standard_sd", "specedge"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                stack.enter_context(patch.object(sys, "argv", ["test", "--server_sched_mode", mode,
+                    "--target_device", "cpu", "--batch_size", "1", "--kv_residency_budget_mb", "1",
+                    "--no-kv_prefetch", "--exp_name", temp]))
+                args = parse_arguments()
+                args.vocab_size = 32
+                worker = CloudTargetWorker(args)
+                worker._load_target_model_for_service = lambda *_: model
+                worker._maybe_start_energy_service = lambda: None
+                manager = ResidencyManager(budget_bytes=200, victim_policy="lru")
+                stack.enter_context(patch.object(engine, "ResidencyManager", return_value=manager))
+                forwards = stack.enter_context(patch.object(engine, "varlen_generate", wraps=engine.varlen_generate))
+                source = queue.Queue()
+                for pid, prompt in enumerate(([1], [2], [3, 4])):
+                    source.put(dict(proc_id=pid, task_type="prefill", draft_output=prompt, prefix_len=len(prompt)))
+                class Routes:
+                    def __getitem__(self, pid):
+                        return SimpleNamespace(put=lambda reply: on_reply(pid, reply))
+                def on_reply(pid, reply):
+                    if "error" in reply:
+                        raise AssertionError(reply)
+                    if pid == 2 and reply.get("status") == "prefill_ok":
+                        self.assertEqual(manager.state_of(0), CPU_RESIDENT)
+                        self.assertEqual(manager.state_of(1), engine.GPU_RESIDENT)
+                        for key in (0, 1):
+                            source.put(dict(proc_id=key, task_type="verify", prefix_len=1,
+                                            draft_output=[5], gamma=1, tail_only=True, verify_method="greedy"))
+                        source.put(None)
+                worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), source, Routes())
+                self.assertEqual([list(c.args[3]) for c in forwards.call_args_list], [[0], [1], [2], [0], [1]])
+                stats = worker.last_generation_metrics["fastsd_scheduler"]
+                self.assertEqual((stats["method"], stats["scheduler"]), (mode, "fifo"))
+
     def test_real_varlen_batch_and_ar_parity(self):
         torch.manual_seed(42)
         model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=48,
@@ -273,7 +323,7 @@ class TargetIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.object(sys, 'argv', ['test', '--server_sched_mode','specedge',
-                '--exp_name', temp, '--batch_size','3', '--token_budget','1',
+                '--exp_name', temp, '--batch_size','3', '--token_budget','32',
                 '--target_device','cpu','--kv_residency_budget_mb','1', '--target_dtype','float32', '--gamma','16']))
             args = parse_arguments()
             args.vocab_size = 32
@@ -306,7 +356,7 @@ class TargetIntegration(unittest.TestCase):
                 def __getitem__(self, key):
                     return SimpleNamespace(put=lambda payload: reply(key, payload))
             worker.run_target_process_batching(SimpleNamespace(pad_token_id=0), queue.Queue(), Routes())
-            self.assertEqual([list(call.args[3]) for call in batches.call_args_list], [[0],[1],[2],[0,1,2]])
+            self.assertEqual([list(call.args[3]) for call in batches.call_args_list], [[0,1,2],[0,1,2]])
             for i, pair in enumerate(expected):
                 result = replies[i][-1]
                 self.assertEqual((result['accepted'], result['final_token']), pair)
@@ -697,6 +747,62 @@ class PrefetchDrivenTests(unittest.TestCase):
 
 
 class HttpSessionIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_first_validate_carries_prefill_duration_to_scheduler(self):
+        from unittest.mock import AsyncMock
+        from cloud import cloud_service as cloud
+        from edge.edge import EdgeClient
+
+        client = EdgeClient("http://target")
+        self.addCleanup(client.close)
+        enqueue = AsyncMock(return_value={"accepted": 2, "final_token": 3})
+        with patch.object(client, "_post", return_value={}) as post, patch.object(client, "_attach_pull"), \
+                patch.object(client, "_ensure_clock", return_value=False), \
+                patch.object(cloud, "request_queue", object()), patch.object(cloud, "_validate_chain", True), \
+                patch.object(cloud, "_enqueue_and_wait", enqueue):
+            for prompt in ([1, 2], None):
+                client.verify(session_id="s", task_id="t", draft_output=[2, 3], prefix_len=2,
+                              lag=0., current_time=0., gamma=1, tail_only=True, has_bridge_token=True,
+                              validate_chain=True, prompt=prompt, local_prefill_s=0.25, draft_prob_block="q")
+                route, payload = post.call_args.args
+                self.assertEqual(route, "/validate")
+                await cloud._verify(cloud.ValidateRequest(**payload))
+                request = enqueue.await_args.args[0]
+                self.assertEqual(request.get("local_prefill_s"), 0.25 if prompt else None)
+
+    async def test_ar_done_preserves_queue_and_service_timing_for_both_streams(self):
+        import asyncio
+        from cloud import cloud_service as cloud
+
+        messages = asyncio.Queue()
+        with patch.dict(os.environ, FASTSD_TARGET_MODE="ar"), patch.object(
+                cloud, "request_queue", SimpleNamespace(put=messages.put_nowait)):
+            for stream_tokens in (False, True):
+                response = await cloud.generate_stream(cloud.GenerateRequest(
+                    session_id="ar-test", task_id="task", prompt="p", stream_tokens=stream_tokens))
+                events = response.body_iterator
+                first = asyncio.create_task(anext(events))
+                request = await asyncio.wait_for(messages.get(), 2)
+                key = request["response_key"]
+                token = dict(event="ar_token", position=1, token_id=4) if stream_tokens else dict(
+                    event="ar_first_token", token_id=4)
+                cloud._dispatch_worker_result(dict(request_id=key, payload=token))
+                cloud._dispatch_worker_result(dict(request_id=key, payload=dict(
+                    status="ok", output_token_ids=[4], queue_wait_ms=0.5)))
+                try:
+                    self.assertEqual(json.loads(await asyncio.wait_for(first, 2)), token)
+                    frame = json.loads(await asyncio.wait_for(anext(events), 2))
+                    self.assertEqual(frame["event"], "done")
+                    result = frame["result"]
+                    self.assertEqual(result["output_token_ids"], [4])
+                    self.assertEqual(result["queue_wait_ms"], 0.5)
+                    self.assertEqual(result["target_queue_wait_ms"], 0.5)
+                    self.assertGreaterEqual(result["target_service_ms"], 0)
+                    self.assertGreaterEqual(result["cloud_send_time_ns"], result["cloud_enqueue_time_ns"])
+                    self.assertTrue({"ttft_ms", "tpot_ms", "e2e_ms"}.isdisjoint(result))
+                    self.assertNotIn(key, cloud._pending)
+                finally:
+                    await events.aclose()
+
     async def test_concurrent_replay_and_conflicting_session(self):
         import asyncio
         import json

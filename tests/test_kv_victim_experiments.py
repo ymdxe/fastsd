@@ -88,13 +88,14 @@ class KVVictimExperimentTests(unittest.TestCase):
         rows, skipped = build_plan(self.config, "four_methods")
         self.assertFalse(skipped)
         self.assertEqual([r["method"] for r in rows], list(METHODS))
-        self.assertEqual(len({r["config_id"] for r in rows}), 5)
+        self.assertEqual(len({r["config_id"] for r in rows}), len(METHODS))
+        rows = [r for r in rows if r["method"].startswith("fastsd")]
         for row, differences in zip(rows, [set(), {"kv_restore_mode"}, {"kv_victim_policy"},
                                            {"kv_restore_mode", "kv_victim_policy"}, {"batch_planner"}], strict=True):
             self.assertEqual({k for k in row if row[k] != rows[0][k]} - {"method", "config_id"}, differences)
         for stage in ("kv", "ablation"):
             rows, _ = build_plan(self.config, stage)
-            self.assertEqual(len(rows), 30)
+            self.assertEqual(len(rows), 6 * len(METHODS))
             self.assertEqual({r["method"] for r in rows}, set(METHODS))
         rows, _ = build_plan(self.config, "four_methods", method_filter=["fastsd", "fastsd_validate_predicted_pool"])
         self.assertEqual(len(rows), 1)
@@ -177,7 +178,7 @@ RUN_TIMEOUT_S=3600
                     env = launcher_environment(self.config, row, output, output / "spec.json", "test")
                     plan = subprocess.check_output(["bash", str(scripts / "runall_five.sh"), "--plan"],
                                                    cwd=ROOT, env=env, text=True, timeout=15)
-                    validate = True
+                    validate = fastsd or method == "specedge_validate"
                     prefetch = fastsd and not method.endswith("_noprefetch")
                     case = method
                     self.assertIn(f"{method} {case} {'h1' if prefetch else 'disabled'}", plan.splitlines())
@@ -195,17 +196,19 @@ RUN_TIMEOUT_S=3600
                     self.assertEqual(args.count("--kv_residency_victim_policy"), 1)
                     position = args.index("--kv_residency_victim_policy")
                     self.assertEqual(args[position + 1], row["kv_victim_policy"])
-                    mode = "fastsd" if fastsd else "standard_sd"
+                    mode = {"ar": "vanilla", "standard_sd": "standard_sd", "specedge_validate": "specedge"}.get(method, "fastsd")
                     self.assertEqual(args[args.index("--server_sched_mode") + 1], mode)
                     self.assertIn("--kv_prefetch" if prefetch else "--no-kv_prefetch", args)
                     self.assertNotIn("--no-kv_prefetch" if prefetch else "--kv_prefetch", args)
                     self.assertEqual("--validate_chain" in args, validate)
-                    self.assertEqual("--predicted_pool" in args, method in METHODS)
+                    self.assertEqual("--predicted_pool" in args, fastsd)
                     del args[position:position+2]
-                    policy = args.index("--scheduler_policy") + 1
-                    self.assertEqual(args[policy], "fifo" if method == "fastsd_fifo" else "legacy")
-                    args[policy] = "legacy"
-                    if method in METHODS:
+                    if method == "ar":
+                        self.assertEqual(args[args.index("--scheduler_policy") + 1], "fifo")
+                    if fastsd:
+                        policy = args.index("--scheduler_policy") + 1
+                        self.assertEqual(args[policy], "fifo" if method == "fastsd_fifo" else "legacy")
+                        args[policy] = "legacy"
                         self.assertTrue(row["continuous_batching"])
                         self.assertEqual(row["pool_capacity"], row["batch_size"])
                         self.assertIn("continuous_batching=1 predicted_pool=1", plan)
@@ -215,14 +218,15 @@ RUN_TIMEOUT_S=3600
                         if not prefetch:
                             args[args.index("--no-kv_prefetch")] = "--kv_prefetch"
                     self.assertEqual(args, shared_args.setdefault((mode, validate), args))
-                    if validate or method in METHODS:
-                        edge_launch = subprocess.check_output(["bash", str(launch_dir / "client.sh"), case],
-                                                             cwd=ROOT, env=target_env, text=True, timeout=15)
-                        self.assertEqual("--validate_chain" in edge_launch, validate)
-                        self.assertEqual("--no-kv_prefetch" in edge_launch, not prefetch)
-                        if validate:
-                            self.assertIn("--server_sched_mode fastsd --validate_chain", edge_launch)
-                            self.assertIn("--no-overlap_prefill_first_draft", edge_launch)
+                    edge_launch = subprocess.check_output(["bash", str(launch_dir / "client.sh"), case],
+                                                         cwd=ROOT, env=target_env, text=True, timeout=15)
+                    if method == "ar":
+                        self.assertIn("--scheduler_policy fifo", edge_launch)
+                    self.assertEqual("--validate_chain" in edge_launch, validate)
+                    self.assertEqual("--no-kv_prefetch" in edge_launch, not prefetch)
+                    if validate:
+                        self.assertIn(f"--server_sched_mode {mode} --validate_chain", edge_launch)
+                        self.assertIn("--no-overlap_prefill_first_draft", edge_launch)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,12 @@
 # SpecEdge 实验路径
 
-FastSD 在昇腾 910B 上使用自行复现的 [SpecEdge-Sched](../../src/specedge_scheduler.py)。
-它在 FastSD 的执行后端实现动态 FIFO 组批，调用入口是
-[engine.py](../../src/engine.py#L4837) 中的 `run_dynamic_fifo`。
-这组实验比较服务端调度策略，结果应标为 `specedge_sched`。
+FastSD 的 SpecEdge 基线在端侧执行单链提前草拟，云端与 Standard SD 共用
+[严格 FIFO 连续组批](../../src/standard_sd_planner.py)。实验标识为 `specedge`。
 详见[调度基线说明](../../docs/SPECEDGE_SCHEDULER_BASELINE.md)。
 
 | 路径 | 是否需要官方源码 | 适用范围 |
 | --- | --- | --- |
-| SpecEdge-Sched | 否 | 910B 上的自研调度基线 |
+| SpecEdge | 否 | 910B 上的单链草拟基线 |
 | 官方原版 | 是 | 固定版本只支持 CUDA，缺少张量并行（TP）和 KV offload，无法直接用于本项目的 910B 实验 |
 | adapted | 是 | 复用上游组件的独立适配实验，详见[适配说明](integration/README.md) |
 

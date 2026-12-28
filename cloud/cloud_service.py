@@ -315,6 +315,7 @@ class VerifyRequest(RequestIdentity):
 
 
 class ValidateRequest(VerifyRequest):
+    local_prefill_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     prompt: Optional[list[int]] = None  # first round only
     tail_only: bool = True
     has_bridge_token: bool = True
@@ -1133,6 +1134,8 @@ async def _verify(req: VerifyRequest) -> dict:
     }
     if _validate_chain:
         request_dict.update(validate_chain=True, prompt=req.prompt)
+        if req.prompt is not None and req.local_prefill_s is not None:
+            request_dict["local_prefill_s"] = req.local_prefill_s
     if _server_sched_mode in _FASTSD_PROTOCOLS and req.timing_priority and _enable_latency_priority:
         # FastSD requests must carry an auditable upload timestamp.  Legacy
         # baseline requests keep their historical RTT path untouched.

@@ -8,10 +8,10 @@ generates one token per decode step. There is no draft model or verification RPC
 1. [serve.sh](../scripts/zjh_ab/serve.sh) selects `FASTSD_TARGET_MODE=ar`.
    The [cloud worker](../cloud/cloud_service.py#L404) enters
    [run_target_process_autoregressive](../src/engine.py#L1042).
-2. FastSD's [continuous batching loop](../src/engine.py#L1330) prioritizes
-   requests that are already decoding. New and partially processed prompts use
-   the remaining token budget in chunks. As requests finish, waiting requests
-   can join the next batch.
+2. FastSD's [continuous batching loop](../src/engine.py#L1330) admits requests
+   in arrival order. Partial prompts and decoders retain their positions across
+   iterations. When the next row cannot fit, the batch closes. New requests
+   join the tail as slots open.
 3. The experiments use [fused variable-length attention](../src/attention_backend.py#L30)
    (`npu_fused_varlen`). This backend calls `torch_npu.npu_fused_infer_attention_score`.
    With a KV residency budget, AR uses LRU eviction and restores KV on demand.
@@ -25,8 +25,8 @@ the native AR execution path.
 
 | Method | What it measures |
 | --- | --- |
-| [Standard SD](../src/standard_sd_planner.py) | Speculative decoding under a shared batch and token budget |
-| [SpecEdge-Sched](../docs/SPECEDGE_SCHEDULER_BASELINE.md) | Our [dynamic FIFO scheduler](../src/specedge_scheduler.py) on the FastSD execution engine |
+| [Standard SD](../src/standard_sd_planner.py) | Continuous batching with strict FIFO and demand KV restores |
+| [SpecEdge](../docs/SPECEDGE_SCHEDULER_BASELINE.md) | The same FIFO target as Standard SD, with single-chain draft overlap at the edge |
 
 The [upstream and adapted SpecEdge paths](specedge/README.md) are optional
 and use a separate checkout.

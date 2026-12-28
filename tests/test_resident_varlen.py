@@ -159,7 +159,30 @@ class ResidentCacheTests(unittest.TestCase):
                                    atol=1e-5, rtol=1e-5)
         self.assertEqual(m._past_key_values['b'].get_seq_length(), len(b))
 
-    def test_native_ar_prioritizes_decode_and_refills_a_live_batch(self):
+    def test_ar_fifo_keeps_earlier_request_first_with_one_token_budget(self):
+        from src.engine import Decoding
+        tokenizer = mock.Mock(eos_token_id=None)
+        tokenizer.return_value = {"input_ids": torch.tensor([[1]])}
+        ingress, replies = Queue(), {}
+        for key in ("decode", "waiting"):
+            replies[key] = Queue()
+            ingress.put(dict(response_key=key, prompt=key, max_tokens=5 if key == "decode" else 1))
+        ingress.put(None)
+        worker = mock.Mock(last_generation_metrics={}, args=SimpleNamespace(
+            target_model="tiny", target_device="cpu", target_tp_size=1, target_tp_gpus="0",
+            target_attention_backend="sdpa_per_sequence", max_tokens=5, batch_size=2,
+            token_budget=1, prefill_chunk_quantum=1, kv_residency_budget_mb=0))
+        worker._load_target_model_for_service.return_value = self.model
+        worker._maybe_start_energy_service.return_value = None
+        worker._start_energy_campaign.return_value = False
+        worker._cuda_tp = None
+        with mock.patch("src.engine.varlen_generate", wraps=varlen_generate) as forward:
+            Decoding.run_target_process_autoregressive(worker, tokenizer, ingress, replies)
+        self.assertEqual([list(c.args[3]) for c in forward.call_args_list],
+                         [["decode"]] * 5 + [["waiting"]])
+        self.assertEqual(worker.last_generation_metrics["fastsd_scheduler"]["ar_scheduler"], "fifo_continuous_batching")
+
+    def test_native_ar_fifo_preserves_partial_prompt_before_decode_and_refills(self):
         from src.engine import Decoding
 
         prompts = {"long": [1, 2, 3, 4, 5, 6, 7, 8], "short": [10], "new": [11]}
@@ -208,7 +231,7 @@ class ResidentCacheTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"FASTSD_WINDOW_ROUND": "0"}), mock.patch("src.engine.varlen_generate", forward):
             Decoding.run_target_process_autoregressive(worker, Tokenizer(), ingress, responses)
         self.assertEqual(calls[:3], [[("long", 3), ("short", 1)],
-                                     [("short", 1), ("long", 3)],
+                                     [("long", 3), ("short", 1)],
                                      [("long", 2), ("new", 1)]])
         self.assertEqual(worker.last_generation_metrics["fastsd_scheduler"]["ar_mixed_forwards"], 1)
         self.assertFalse(managers[-1]._past_key_values)

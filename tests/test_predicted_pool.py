@@ -26,10 +26,10 @@ def refresh(pool, *items, **kw):
     return pool.refresh(pending, cursor=0, now=2, accept_stats={}, category_for=lambda i: i.category, **kw)
 
 
-def schedule(pool, budget=128, ready=None, **kw):
+def schedule(pool, budget=128, ready=None, cursor=0, **kw):
     available = pool.available()
     return pool.plan({i.work_id: i for i in available}, available if ready is None else ready,
-                     cursor=0, cycle=0, token_budget=budget, **kw)
+                     cursor=cursor, cycle=0, token_budget=budget, **kw)
 
 
 class PoolTests(unittest.TestCase):
@@ -219,6 +219,54 @@ class PoolTests(unittest.TestCase):
             self.assertEqual((nxt.verify_slices[1].offset, nxt.verify_slices[1].forward_token_count), (2, 2))
             self.assertEqual(pool.members["h"].slot, 2)
 
+    def test_first_validate_overrides_higher_scored_verifies_after_two_wrr_cycles(self):
+        pool = PredictedPools(10)
+        prompt = make("p", validate_chain=True, prompt=[1]*8, validate_tokens=12,
+                      has_bridge_token=True, local_prefill_s=1)
+        cursor = cycle = 0
+        for round_id in range(3):
+            rows = [prompt] + [make(f"{round_id}-{i}", validate_chain=True, prompt=None,
+                                    validate_tokens=5, has_bridge_token=True) for i in range(10)]
+            refresh(pool, *rows)
+            plan = pool.plan({x.work_id: x for x in rows}, pool.available(),
+                             cursor=cursor, cycle=cycle, token_budget=128)
+            if round_id < 2:
+                self.assertNotIn("p", plan.selected_work_ids)
+            else:
+                self.assertEqual(plan.selected_work_ids[0], "p")
+                self.assertFalse(plan.prefill_slices)
+                self.assertEqual(plan.verify_slices[0].forward_token_count, 12)
+            pool.started(plan)
+            commit_admission_plan(plan)
+            cursor, cycle = plan.next_wrr_cursor, plan.next_cycle
+            self.assertEqual(prompt.missed_cycles, (1, 2, 0)[round_id])
+            self.assertTrue(all(x.missed_cycles == 0 for x in rows[1:]))
+        self.assertTrue(prompt.finished)
+
+    def test_overdue_long_validate_keeps_visit_when_remaining_budget_is_short(self):
+        for budget, kv in ((64, 0), (256, 100)):
+            pool = PredictedPools(10)
+            prompt = make("p", category="long", validate_chain=True, prompt=[1]*128,
+                          validate_tokens=132, validate_kv_bytes=80, lag=1)
+            prompt.missed_cycles = 2
+            rows = [make(str(i), validate_chain=True, validate_tokens=5, validate_kv_bytes=5)
+                    for i in range(10)]
+            refresh(pool, prompt, *rows)
+            plan = schedule(pool, budget=budget, validate_kv_budget=kv)
+            self.assertEqual(plan.next_wrr_cursor, 9)
+            self.assertEqual(plan.slots_consumed, 9)
+            pool.started(plan)
+            commit_admission_plan(plan)
+            retry = schedule(pool, budget=budget, validate_kv_budget=kv, cursor=plan.next_wrr_cursor)
+            self.assertEqual(retry.selected_work_ids[0], "p")
+
+    def test_fifo_does_not_backfill_around_an_older_prompt(self):
+        pool = PredictedPools(3, fifo=True)
+        a, b, c = [make(key, validate_chain=True, validate_tokens=n,
+                        prompt=[1]*8 if key == "b" else None) for key, n in zip("abc", (5, 12, 5))]
+        refresh(pool, a, b, c)
+        self.assertEqual(schedule(pool, budget=10).selected_work_ids, ["a"])
+
     def test_wrr_matches_original_overdue_and_backfill(self):
         pool = PredictedPools(10)
         rows = [make(f"{kind}{cat}{k}", kind, cat, lag=k / 10)
@@ -381,7 +429,7 @@ class TargetPoolTests(unittest.TestCase):
     def test_all_cold_starts_first_copy_before_submitting_the_rest(self):
         self.check_h1(all_cold=True)
 
-    def test_no_prefetch_restores_cold_rows_in_the_same_forward(self):
+    def test_no_prefetch_admits_cold_rows_with_hot_peers_and_when_all_cold(self):
         for cold in (False, True):
             with self.subTest(all_cold=cold):
                 self.check_h1(all_cold=cold, prefetch=False)
@@ -448,7 +496,7 @@ class TargetPoolTests(unittest.TestCase):
                 forwards.append(list(args[3]))
                 if prefetch and len(forwards) == 2:
                     self.assertTrue(second_ready.wait(5), "missing overlap with current forward")
-                if len(forwards) == 3:
+                if prefetch and len(forwards) == 3:
                     self.assertEqual(forwards[-1], [fast])
                     self.assertFalse(submitted[slow].copy_done.is_set())
                     submitted[slow].copy_done.set()
@@ -488,6 +536,8 @@ class TargetPoolTests(unittest.TestCase):
             metrics = worker.last_generation_metrics["fastsd_scheduler"]
             if not prefetch:
                 self.assertEqual(forwards, [[1, 2, 3], [1, 2, 3]])
+                self.assertFalse(metrics["pool_ready_first"])
+                self.assertEqual(metrics["device_ready_idle_demand_plans"], 0)
                 self.assertEqual(metrics["method"], "fastsd_predicted_pool_no_prefetch")
                 self.assertEqual(metrics["prefetch_demand_miss"], 3 if all_cold else 2)
                 self.assertEqual(metrics["kv_restore_mode"], "demand_only")

@@ -1,0 +1,14 @@
+{
+  "num_drafts": 4,
+  "batch_size": 16,
+  "token_budget": 512,
+  "kv_batch_mode": "varlen",
+  "kv_residency_budget_mb": 0,
+  "kv_residency_activation": "eager",
+  "gamma": 4,
+  "draft_top_k": 64,
+  "temp": 0.7,
+  "top_p": 0.8,
+  "top_k": 0,
+  "arrival_seed": 1234
+}
