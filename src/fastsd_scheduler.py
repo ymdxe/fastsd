@@ -566,8 +566,7 @@ class RankedVisits:
         self.blocked = set()
         self.gates = {}
         for predecessors, successors in generation_gates:
-            # Each phase has its own gate. Count even cold predecessors,
-            # which are absent from the device-ready WRR candidates.
+            # Each phase protects the predecessors eligible for this visit.
             gate = (set(predecessors), successors)
             self.blocked.update(successors)
             for key in predecessors:

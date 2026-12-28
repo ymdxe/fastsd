@@ -42,6 +42,7 @@ class H1Ticket:
     wait_on_consume: bool = False
     submitted_bytes: int = 0
     session_hint: bool = False
+    promoted: bool = False
 
     def matches(self, snapshot):
         return matching_snapshot(self.snapshot, snapshot)
@@ -440,9 +441,16 @@ class H1Prefetcher:
         if self.residency.candidates.get(ticket.pid) is ticket:
             self.residency.candidates.pop(ticket.pid)
         self.tickets.pop(ticket.pid, None)
-        self.reserved_bytes -= ticket.nbytes
+        if not ticket.promoted:
+            self.reserved_bytes -= ticket.nbytes
         self.driver.release(ticket)
         self._gauge_locked()
+
+    def promote(self, ticket):
+        """The resident record now owns these bytes. Keep the ticket for tracing."""
+        with self.lock:
+            self.reserved_bytes -= ticket.nbytes
+            ticket.promoted = True
 
     def collect(self):
         notify = False

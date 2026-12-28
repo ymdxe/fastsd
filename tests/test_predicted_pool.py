@@ -94,7 +94,7 @@ class PoolTests(unittest.TestCase):
         commit_admission_plan(second)
         self.assertEqual(schedule(pool).selected_work_ids, ["d", "f", "g"])
 
-    def test_blocked_head_prevents_overtaking_but_not_other_phase(self):
+    def test_cold_head_allows_ready_successors_but_keeps_priority_on_return(self):
         pool = PredictedPools(2)
         a, b = make("a"), make("b", lag=5)
         refresh(pool, a, b)
@@ -103,8 +103,7 @@ class PoolTests(unittest.TestCase):
         commit_admission_plan(first)
         c, d, p = make("c"), make("d"), make("p", "prefill")
         refresh(pool, b, c, d, p)
-        self.assertEqual(schedule(pool, ready=[c, d]).selected_work_ids, [])
-        self.assertEqual(schedule(pool, ready=[c, d, p]).selected_work_ids, ["p"])
+        self.assertEqual(schedule(pool, ready=[c, d]).selected_work_ids, ["c", "d"])
         self.assertEqual(schedule(pool, admit_kv=lambda item, sl: item is not b).selected_work_ids, ["p"])
         self.assertEqual(schedule(pool, demand=True).selected_work_ids, ["b"])
         second = schedule(pool, budget=1)
@@ -112,8 +111,13 @@ class PoolTests(unittest.TestCase):
         commit_admission_plan(second)
         refresh(pool, b, c, d, p)
         self.assertEqual(pool.current_ids()["verify"], {"b"})
-        self.assertEqual(schedule(pool, ready=[c, d]).selected_work_ids, [])
+        self.assertEqual(schedule(pool, ready=[c, d]).selected_work_ids, ["c", "d"])
         self.assertEqual(schedule(pool, ready=[b, c, d]).selected_work_ids, ["b", "c"])
+        second = schedule(pool, ready=[c], budget=4)
+        pool.started(second)
+        commit_admission_plan(second)
+        self.assertEqual(refresh(pool, b, d, p, make("e")), [])
+        self.assertEqual(schedule(pool, ready=[d, b]).selected_work_ids, ["b", "d"])
 
     def test_no_successor_prediction_if_last_row_uses_remaining_budget(self):
         pool = PredictedPools(2)
@@ -163,7 +167,8 @@ class PoolTests(unittest.TestCase):
         pool.started(first)
         commit_admission_plan(first)
         refresh(pool, b, c, d, v)
-        self.assertEqual(schedule(pool, ready=[c, d, v]).selected_work_ids, ["v"])
+        # Without a ready P predecessor the frozen WRR scores decide.
+        self.assertEqual(schedule(pool, ready=[c, d, v]).selected_work_ids, ["c", "d"])
         self.assertEqual(schedule(pool, ready=[b, c, d]).selected_work_ids, ["b", "c"])
         self.assertEqual(schedule(pool, ready=[b, c, d, v], validate_kv_budget=15).selected_work_ids,
                          ["b", "v"])
@@ -340,13 +345,22 @@ class ReportingTests(unittest.TestCase):
             dict(kind="plan_built", plan_kind="lookahead_pool",
                  pool_entries=[["a", "prefill", 1, 1, "long", 1.], ["b", "verify", 2, 1, "short", .7]]),
             dict(kind="plan_built", plan_kind="admission", pool_prefill_selected=1, selected_count=2,
-                 pool_demand=False),
+                 pool_demand=False, pool_cold_backfill=1),
+            dict(kind="target_batch_done", start_ns=0, end_ns=10, requests=[]),
+            dict(kind="target_queue", enqueued_ns=12, launched_ns=30),
+            dict(kind="target_queue", enqueued_ns=18, launched_ns=30),
+            dict(kind="kv_rebalance", reason="prefetch_budget", mono_ns=35, duration_ms=20e-6),
+            dict(kind="target_batch_done", start_ns=30, end_ns=40, requests=[]),
         ]
         stats = pool_window_metrics(events, True)
         self.assertEqual(stats["window_pool_mixed_batches"], 1)
         self.assertEqual(stats["window_pool_verify_admissions"], 1)
         self.assertEqual(stats["window_pool_prefill_admissions"], 1)
         self.assertEqual(stats["window_pool_demand_batches"], 0)
+        self.assertEqual(stats["window_pool_cold_backfill_rows"], 1)
+        self.assertEqual(stats["window_queued_gap_s"], 18e-9)
+        self.assertEqual(stats["window_queued_gap_prefetch_s"], 15e-9)
+        self.assertEqual(stats["window_batches_during_prefetch"], 1)
         self.assertIsNone(pool_window_metrics(events, False)["window_pool_mixed_batches"])
 
 
@@ -556,4 +570,6 @@ class TargetPoolTests(unittest.TestCase):
             self.assertEqual(metrics["prefetch_ready_hit"], 3 if all_cold else 2)
             self.assertEqual(metrics["prefetch_demand_miss"], 0)
             self.assertEqual(metrics["prefetch_copy_count"], 3 if all_cold else 2)
+            self.assertTrue(metrics["h1_separate_budget"])
+            self.assertEqual(metrics["prefetch_async_failed"], 0)
             driver.finish.assert_not_called()

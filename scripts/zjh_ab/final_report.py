@@ -812,6 +812,7 @@ def check_target_scheduler(spec, scheduler):
 def pool_target_metrics(scheduler):
     # These are target lifetime counters, not snapshot-window deltas.
     return dict(target_kv_restore_mode=scheduler.get("kv_restore_mode"),
+                target_h1_separate_budget=scheduler.get("h1_separate_budget"),
                 target_pool_ready_first=scheduler.get("pool_ready_first"),
                 target_pool_overdue_prefill_selected=scheduler.get("pool_overdue_prefill_selected"),
                 target_prefetch_copy_count=scheduler.get("prefetch_copy_count"),
@@ -830,10 +831,39 @@ def pool_window_metrics(events, trace_complete):
         elif event.get("plan_kind") == "admission" and event.get("selected_count"):
             mixed += int(0 < event["pool_prefill_selected"] < event["selected_count"])
             demand += int(event["pool_demand"])
-    return dict(window_pool_prefill_admissions=entries["prefill"] if trace_complete else None,
+    stats = dict(window_pool_prefill_admissions=entries["prefill"] if trace_complete else None,
                 window_pool_verify_admissions=entries["verify"] if trace_complete else None,
                 window_pool_mixed_batches=mixed if trace_complete else None,
                 window_pool_demand_batches=demand if trace_complete else None)
+    if not trace_complete:
+        return stats
+    plans = [e for e in events if e.get("plan_kind") == "admission" and e["kind"] == "plan_built"]
+    backfill = values(plans, "pool_cold_backfill")
+    stats["window_pool_cold_backfill_rows"] = int(sum(backfill)) if backfill else None
+    stats["window_pool_ready_empty_plans"] = sum(
+        1 for p in plans if p.get("pending_ready_count") and not p["selected_count"])
+    # All timestamps below are on the target monotonic clock. Count only
+    # gaps bounded by measured batches. Queued work need not be KV-ready.
+    batches = sorted((e for e in events if e["kind"] == "target_batch_done"), key=lambda e: e["start_ns"])
+    if not batches:
+        return stats
+    gaps = [(a["end_ns"], b["start_ns"]) for a, b in zip(batches, batches[1:])]
+    queued = [(e["enqueued_ns"], e["launched_ns"]) for e in events
+              if e["kind"] == "target_queue" and e.get("enqueued_ns") is not None]
+    busy = [(b["start_ns"], b["end_ns"]) for b in batches]
+    waits = [(max(a, busy[0][1]), min(b, busy[-1][0])) for a, b in exposed_intervals(queued, busy)
+             if b > busy[0][1] and a < busy[-1][0]]
+    prefetch = intervals_union((e["mono_ns"] - round(e["duration_ms"] * 1e6), e["mono_ns"])
+                               for e in events if e["kind"] == "kv_rebalance" and e["reason"] == "prefetch_budget")
+    launch_ms = [(b["start_ns"] - round(b["requests"][0]["_plan_ready_at"] * 1e9)) / 1e6
+                 for b in batches if b["requests"] and "_plan_ready_at" in b["requests"][0]]
+    stats.update(window_batch_gap_p95_ms=percentile([(b - a) / 1e6 for a, b in gaps], .95),
+                 window_plan_to_launch_p95_ms=percentile(launch_ms, .95),
+                 window_queued_gap_s=interval_total(waits) / 1e9,
+                 window_queued_gap_prefetch_s=sum(overlap(a, b, prefetch) for a, b in waits) / 1e9,
+                 window_batches_during_prefetch=sum(
+                     overlap(a, a + 1, prefetch) > 0 for a, _ in busy))
+    return stats
 
 
 def collect_window(directory, spec, workload):

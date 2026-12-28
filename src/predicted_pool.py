@@ -57,9 +57,8 @@ class PredictedPools:
                 latency_priority=True, reserved_pids=()):
         """Extend each tail, counting consumed/cancelled slots for its lifetime.
 
-        Only a current generation and its unstarted successor may coexist
-        per phase. Empty cancelled successors cannot roll over while the
-        current generation is still outstanding.
+        At most two generations per phase. Even a successor that has
+        backfilled a cold head cannot open a third generation.
         """
         occupied = set(reserved_pids)
         live = {kind: set() for kind in self.tail}
@@ -103,7 +102,7 @@ class PredictedPools:
                 if item.proc_id in occupied:
                     continue
                 if tail.admitted == self.capacity:
-                    if not tail.started:
+                    if not tail.started or any(n < tail.number for n in live[kind]):
                         break
                     tail = self.tail[kind] = Generation(kind, tail.number + 1)
                 tail.admitted += 1
@@ -135,6 +134,12 @@ class PredictedPools:
         queues = {"verify": {}, "prefill": {}}
         current = self.current_ids()
         deferred = {kind: set() for kind in current}
+        # A cold row keeps its place and first access to the next H1
+        # forecast, but cannot block runnable successors. FIFO stays strict.
+        if not self.fifo and not demand:
+            ready_ids = {item.work_id for item in ready}
+            for keys in current.values():
+                keys.intersection_update(ready_ids)
         for item in ready:
             kind = self.members[item.work_id].generation.phase
             if item.work_id not in current[kind]:
@@ -146,7 +151,7 @@ class PredictedPools:
             admit_kv=admit_kv, validate_kv_budget=validate_kv_budget,
             selection_policy="fifo" if self.fifo else "legacy",
             frozen_scores={item.work_id: self.members[item.work_id].score for item in ready},
-            generation_gates=[(current[kind], keys) for kind, keys in deferred.items() if keys],
+            generation_gates=[(current[kind], keys) for kind, keys in deferred.items() if keys and current[kind]],
         )
         # Age waiting Prefills even when outside the pool or blocked on KV.
         plan._all_items = list(pending.values())

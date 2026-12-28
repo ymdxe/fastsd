@@ -1828,6 +1828,9 @@ class Decoding(ABC):
         # Distributed CUDA H1 submits copies through the rank coordinator.
         local_budget_prefetch = use_h1_prefetch and cuda_tp is None and not prefetch_driven
         async_pool_budget = local_budget_prefetch and pool_ready_first
+        # Paged destinations share physical blocks with demand. Varlen H1
+        # has its own allocation cap, independent of the live KV budget.
+        separate_h1 = async_pool_budget and not paged
         # A single non-paged consumer stream can depend directly on the H1 fence.
         # Paged reclaim and TP need host-visible completion on every shard.
         # Forward admission never fences the compute stream on an unfinished
@@ -2193,6 +2196,8 @@ class Decoding(ABC):
                     record.gpu_cache = ready_cache
                     record.cpu_cache = None
                     residency_manager.transition(pid, GPU_RESIDENT)
+                    if separate_h1:
+                        h1_prefetch.promote(ticket)
                     residency_manager.note_used(pid, plan_sequence["tick"])
                     residency_manager.counters["restores"] += 1
                     if window_round:
@@ -2458,8 +2463,8 @@ class Decoding(ABC):
                 residency_manager.used_bytes() + prefetch_reserved,
             )
 
-        def budget_deficit(extra, guard_free):
-            h1_bytes = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
+        def budget_deficit(extra, guard_free, *, placed_bytes=0):
+            h1_bytes = placed_bytes if separate_h1 else (h1_prefetch.reserved_bytes if h1_prefetch is not None else 0)
             needed = residency_manager.deficit_bytes(
                 extra, guard_free_bytes=None if paged else guard_free,
                 physical_extra_bytes=0 if paged else extra - h1_bytes)
@@ -2470,7 +2475,7 @@ class Decoding(ABC):
 
         def rebalance_cache_memory(batch_pids, *, min_free_bytes=0, offload_pids=None,
                                    budget_extra_bytes=0, prefetch_room=False, lock_wait_ms=None,
-                                   cancelled=None):
+                                   cancelled=None, placed_bytes=0):
             """Evict unprotected caches to cover the active policy's deficit."""
 
             if not residency_manager.active:
@@ -2498,7 +2503,7 @@ class Decoding(ABC):
 
             if pressure_check:
                 extra_bytes = budget_extra_bytes
-                needed = budget_deficit(extra_bytes, guard_free)
+                needed = budget_deficit(extra_bytes, guard_free, placed_bytes=placed_bytes)
                 if guard_free is not None:
                     needed = max(needed, min_free_bytes - guard_free)
                 if needed <= 0:
@@ -2592,9 +2597,9 @@ class Decoding(ABC):
             return evicted
 
         def budget_extra_for(rows, *, count_pending=False):
-            """Peak new KV required by the active rows and outstanding H1 destinations."""
+            """Charge promoted rows to live KV, never unrelated H1 staging."""
             with cache_lock:
-                extra = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
+                extra = h1_prefetch.reserved_bytes if h1_prefetch is not None and not separate_h1 else 0
                 per_token = cache_bytes_per_token()
                 for req in rows:
                     pid = req["proc_id"]
@@ -2613,7 +2618,7 @@ class Decoding(ABC):
                     covered = 0
                     if record is not None and record.state == GPU_RESIDENT:
                         covered = record.gpu_nbytes
-                    elif h1_prefetch is not None:
+                    elif h1_prefetch is not None and not separate_h1:
                         cache = kv_cache_manager._past_key_values.get(pid)
                         if cache is not None:
                             ticket = h1_prefetch.matching_candidate(pid, residency.snapshot_locked(pid, cache))
@@ -2708,15 +2713,23 @@ class Decoding(ABC):
                     with forward_budget_context(proc_ids) as budget_owned:
                         lock_wait_ms = (time.perf_counter() - lock_started) * 1000
                         extra = budget_extra_for(batch)
-                        if budget_owned and (session_lookahead or fast_validate or pools is not None) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
+                        if separate_h1:
+                            # Ready promotions need residency but no second allocation.
+                            reserved = sum(t.nbytes for pid in proc_ids
+                                           if (t := matching_h1_candidate(pid)) is not None
+                                           and h1_prefetch.driver.ready(t))
+                        elif budget_owned and (session_lookahead or fast_validate or pools is not None) and h1_prefetch is not None and h1_prefetch.reserved_bytes:
                             extra = discard_conflicting_prefetch(batch, extra, target_free_memory())
+                            reserved = h1_prefetch.reserved_bytes
+                        else:
+                            reserved = 0
                         with cache_lock:
                             required_free = prefetch_reclaim["required_free"]
                             prefetch_reclaim["required_free"] = 0
                         evicted = (rebalance_cache_memory(proc_ids, budget_extra_bytes=extra,
-                                                          min_free_bytes=required_free, lock_wait_ms=lock_wait_ms)
+                                                          min_free_bytes=required_free, lock_wait_ms=lock_wait_ms,
+                                                          placed_bytes=reserved)
                                    if budget_owned else 0)
-                        reserved = h1_prefetch.reserved_bytes if h1_prefetch is not None else 0
                         if budget_owned and evicted and is_accelerator(target_model.device) and (
                                 target_free_memory() < extra - reserved + residency_manager.emergency_free_bytes):
                             transfers.drain_offloads()
@@ -3499,6 +3512,11 @@ class Decoding(ABC):
                 capacity_skips = 0
                 residency_skips = 0
                 growth = 0
+                if separate_h1:
+                    # Reserve enough physical headroom to fill the live pool
+                    # even if every outstanding H1 prediction is wrong.
+                    headroom = max(0, residency_manager.budget_bytes - residency_manager.used_bytes())
+                    stage_free = target_free_memory() - residency_manager.emergency_free_bytes - headroom
                 with cache_lock:
                     per_token = cache_bytes_per_token()
                     reclaimable = {
@@ -3510,7 +3528,9 @@ class Decoding(ABC):
                     # Live admission can pick a subset of the forecast. Do not
                     # evict for an impossible pair of full long-context batches.
                     partial = incremental or (fast_validate and session_lookahead and not paged)
-                    if partial:
+                    if separate_h1:
+                        spare = stage_free
+                    elif partial:
                         tick = plan_sequence["tick"]
                         held = protected | residency.protected_snapshot()
                         fixed = residency_manager.non_evictable_bytes(tick, held)
@@ -3587,17 +3607,19 @@ class Decoding(ABC):
                     extra = extra_bytes()
                     # Give up stale forecasts only when their reservations
                     # would otherwise compete for residency or H1 capacity.
-                    deficit = max(budget_deficit(extra, target_free_memory()),
-                                  h1_prefetch.reserved_bytes + restore_bytes - h1_prefetch.max_bytes)
+                    deficit = h1_prefetch.reserved_bytes + restore_bytes - h1_prefetch.max_bytes
+                    if not separate_h1:
+                        deficit = max(budget_deficit(extra, target_free_memory()), deficit)
                     with cache_lock:
                         if cancelled():
                             return False
-                        if deficit:
+                        if deficit > 0:
                             h1_prefetch.discard_candidates(reclaimable, wait=allow_reclaim_wait,
                                                            max_bytes=deficit, demand=False)
                             extra = extra_bytes()
-                    evicted = rebalance_cache_memory(protected, budget_extra_bytes=extra, prefetch_room=True,
-                                                     lock_wait_ms=lock_wait_ms, cancelled=cancelled)
+                    if not separate_h1:
+                        evicted = rebalance_cache_memory(protected, budget_extra_bytes=extra, prefetch_room=True,
+                                                         lock_wait_ms=lock_wait_ms, cancelled=cancelled)
 
                     def remaining_deficit():
                         free = target_free_memory()
@@ -3608,7 +3630,7 @@ class Decoding(ABC):
                                           extra - h1_prefetch.reserved_bytes - paged_pool.available_bytes())
                         return deficit
 
-                    residual = remaining_deficit()
+                    residual = 0 if separate_h1 else remaining_deficit()
                     # Speculative prefetch never waits for unrelated D2H
                     # drains while holding the reclaim lock.  Forward owns
                     # the next budget decision.
@@ -3643,11 +3665,21 @@ class Decoding(ABC):
                                         break
                             if not h1_prefetch.prepare(pid, wait_for_source=True, budget_source=source,
                                                        cancelled=cancelled):
-                                outcome = "submit_failed"
+                                outcome = "forward_preempted" if cancelled() else "submit_failed"
                                 if incremental:
                                     continue
                                 break
                             submitted.append(pid)
+                        if separate_h1 and job is not None and submitted and not cancelled():
+                            # Copies already run independently. Prepare only for
+                            # their possible promotion, never evict to stage H1.
+                            promoted = sum(candidates[pid][1] for pid in submitted)
+                            extra = budget_extra_for(current_rows) + promoted
+                            evicted = rebalance_cache_memory(protected, budget_extra_bytes=extra,
+                                                             prefetch_room=True, cancelled=cancelled,
+                                                             lock_wait_ms=lock_wait_ms, placed_bytes=promoted)
+                            if cancelled():
+                                outcome = "forward_preempted"
                         if outcome != "complete" and not incremental:
                             h1_prefetch.discard_candidates([*submitted, pid])
                 elapsed_ms = (time.perf_counter() - started) * 1000
@@ -3978,19 +4010,18 @@ class Decoding(ABC):
             extend_pools(None)
             started = time.perf_counter()
             items = pools.available()
-            # A hot (or copying) successor cannot make progress on behalf
-            # of a cold predecessor. Only wait for tickets in the frontiers.
-            current = set().union(*pools.current_ids().values())
+            frontiers = pools.current_ids()
+            current = set().union(*frontiers.values())
             with cache_lock:
                 ready = [item for item in items if device_ready(item)]
-                if async_pool_budget and (draining or any(item.work_id in current for item in ready)):
+                if async_pool_budget and (draining or ready):
                     pool_epoch += 1
             # Without H1 a cold row cannot become ready until it wins a
             # normal WRR visit. FIFO always competes by arrival time.
             candidates = ready if pool_ready_first else items
             fallback = False
             heads = []
-            if pool_ready_first and items and not any(item.work_id in current for item in ready):
+            if pool_ready_first and items and not ready:
                 heads = [item for item in items if item.work_id in current
                          and residency_manager.state_of(item.proc_id) != EVICTION_PENDING]
                 if not draining:
@@ -4001,7 +4032,7 @@ class Decoding(ABC):
                         ready = [item for item in items if device_ready(item)]
                         candidates = ready
                 pending = async_pool_budget and h1_prefetch.budget_work is not None
-                if heads and (draining or not pending) and not any(item.work_id in current for item in ready) and (
+                if heads and (draining or not pending) and not ready and (
                         draining or h1_prefetch is None or not any(
                             matching_h1_candidate(item.proc_id) is not None for item in heads)):
                     fallback = True
@@ -4019,6 +4050,13 @@ class Decoding(ABC):
             if not pool_ready_first:
                 plan._device_ready_plan = False
             ready_ids = {item.work_id for item in ready}
+            selected_ids = set(plan.selected_work_ids)
+            backfilled = 0
+            if pool_ready_first and selected_ids - current:
+                for phase, keys in frontiers.items():
+                    if keys - ready_ids:
+                        backfilled += sum(pools.members[key].generation.phase == phase
+                                          for key in selected_ids - current)
             demand_rows = sum(key not in ready_ids for key in plan.selected_work_ids)
             overdue_rows = sum(item.is_overdue_prefill for item in plan._selected_items)
             scheduler_metrics["pool_overdue_prefill_selected"] += overdue_rows
@@ -4030,8 +4068,8 @@ class Decoding(ABC):
                       cpu_kv_deferred=len(items) - len(ready) - demand_rows, pool_demand=bool(demand_rows),
                       pool_demand_rows=demand_rows, device_ready_only=plan._device_ready_plan,
                       pool_overdue_prefill_selected=overdue_rows,
-                      pool_ready_deferred=sum(item.work_id not in current for item in ready),
-                      pool_next_selected=sum(key not in current for key in plan.selected_work_ids),
+                      pool_ready_deferred=len(ready_ids - current - selected_ids),
+                      pool_next_selected=len(selected_ids - current), pool_cold_backfill=backfilled,
                       pool_selected_generations=[(key, pools.members[key].generation.phase,
                                                   pools.members[key].generation.number)
                                                  for key in plan.selected_work_ids],
@@ -4816,6 +4854,7 @@ class Decoding(ABC):
                     method=pool_method,
                     kv_restore_mode="h1" if prefetch_requested else "demand_only",
                     scheduler="fifo" if pools.fifo else "wrr", continuous_batching=True, predicted_pool=True,
+                    h1_separate_budget=separate_h1,
                     batch_size=self.args.batch_size, effective_token_budget=self.args.token_budget,
                     pool_ready_first=pool_ready_first, pool_overdue_prefill_selected=0,
                     pool_capacity=pools.capacity, pool_prefill_admissions=0, pool_verify_admissions=0,
