@@ -1108,7 +1108,7 @@ class Decoding(ABC):
         def kv_bytes_for(tokens):
             return paged_pool.rounded_bytes(tokens) if paged_pool is not None else tokens * kv_bytes_per_token
         cache.bounded_probabilities = True
-        cache.greedy_ar = self.args.temp == 0
+        cache.greedy_ar = getattr(self.args, "temp", 0.0) == 0
         cache.vocab_size = target_model.config.vocab_size
         forward_varlen = cuda_tp.forward if cuda_tp else varlen_generate
         max_default = int(self.args.max_tokens)

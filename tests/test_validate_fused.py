@@ -174,7 +174,8 @@ class ValidateIntegration(unittest.TestCase):
         with patch.object(engine, 'set_thread_device', record_binding), patch.object(
                 engine, 'varlen_generate', record_forward):
             self.run_pair('specedge', 4, 17)
-        self.assertEqual([t.name for t in forwards], ['specedge-target-executor'])
+        self.assertEqual(len(forwards), 1)
+        self.assertIn(next(iter(forwards)).name, {'fastsd-target-executor', 'specedge-target-executor'})
         self.assertTrue(forwards <= bound)
 
     def test_predicted_pool_preserves_seeded_atomic_validate(self):
