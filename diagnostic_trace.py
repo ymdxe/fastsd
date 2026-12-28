@@ -49,7 +49,7 @@ class DiagnosticTrace:
             "cuda_span", "gpu_clock_origin", "plan_built", "target_batch_done",
             "target_queue", "kv_consumed", "kv_state", "kv_copy_submit", "trace_closing",
             "window_forward_done", "window_target_request_done", "window_kv_activity", "kv_rebalance",
-            "window_kv_io_start", "kv_io_host_wait",
+            "window_kv_io_start", "kv_io_host_wait", "kv_d2h_host",
             "prefetch_driven_dispatch",
         })):
             return

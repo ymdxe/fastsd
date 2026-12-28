@@ -8,7 +8,7 @@ import math
 from diagnostic_trace import trace as DIAG, request_meta as diag_req, item_meta as diag_item, queue_rows as diag_queues, backlog as diag_backlog
 import weakref
 import torch
-from .runtime import accelerator_runtime, is_accelerator, is_pinned_for, pinned_buffer_like
+from .runtime import accelerator_runtime, device_type, is_accelerator, is_pinned_for
 from .cache_views import dynamic_cache_from_views, transfer_views
 from .paged_kv import PageCapacityError, PagedHostCache, PagedKVCache
 from .cache_devices import kv_copy_group, kv_copy_stream, kv_layer_device, record_cache_consumer
@@ -252,8 +252,10 @@ class _SlabArena:
 
 
 class _Lease:
-    def __init__(self, tensors):
-        self.tensors, self.events = tensors, []
+    def __init__(self):
+        self.tensors, self.events = [], []
+        self.hits = self.misses = 0
+        self.collect_ns = self.alloc_ns = self.pin_ns = self.wrap_ns = 0
 
     def ready(self):
         return all(e.query() for e in self.events)
@@ -267,10 +269,6 @@ class PinnedBufferPool:
         self.bytes, self.closed = 0, False
         self.lock = threading.RLock()
 
-    @staticmethod
-    def _key(tensor):
-        return tuple(tensor.shape), tensor.dtype
-
     def collect(self):
         with self.lock:
             pending, self.pending = self.pending, []
@@ -281,20 +279,44 @@ class PinnedBufferPool:
                 for tensor in lease.tensors:
                     size = tensor.numel() * tensor.element_size()
                     if not self.closed and self.bytes + size <= self.max_bytes:
-                        self.free[self._key(tensor)].append(tensor)
+                        self.free[tensor.numel(), tensor.dtype].append(tensor)
                         self.bytes += size
 
-    def acquire(self, like, *, allocate=True):
-        self.collect()
+    def acquire(self, like, lease):
+        # Bucket by 64 tokens of this layer. A flat prefix stays contiguous
+        # even when head count > 1 and the last sequence bucket isn't full.
+        count = like.numel()
+        length = like.shape[-2]
+        capacity = ((length + 63) // 64 * 64 * (count // length)) if length >= 64 else count
+        if capacity * like.element_size() > self.max_bytes:
+            capacity = count
+        key = capacity, like.dtype
+        if not lease.tensors:
+            start = time.perf_counter_ns()
+            self.collect()
+            lease.collect_ns = time.perf_counter_ns() - start
         with self.lock:
-            bucket = self.free.get(self._key(like))
+            bucket = self.free.get(key)
             if bucket:
                 tensor = bucket.pop()
                 if not bucket:
-                    self.free.pop(self._key(like), None)
+                    del self.free[key]
                 self.bytes -= tensor.numel() * tensor.element_size()
-                return tensor
-        return pinned_buffer_like(like, self.device) if allocate else None
+                lease.hits += 1
+            else:
+                tensor = None
+        if tensor is None:
+            lease.misses += 1
+            npu = device_type(self.device) == "npu"
+            start = time.perf_counter_ns()
+            tensor = torch.empty(capacity, dtype=like.dtype, device="cpu", pin_memory=not npu)
+            lease.alloc_ns += time.perf_counter_ns() - start
+            if npu:
+                start = time.perf_counter_ns()
+                tensor = tensor.pin_memory(device="npu")
+                lease.pin_ns += time.perf_counter_ns() - start
+        lease.tensors.append(tensor)
+        return tensor.narrow(0, 0, count).view(like.shape)
 
     def release(self, lease, *, collect=True):
         with self.lock:
@@ -663,8 +685,22 @@ class CacheTransferManager:
         with self.gate:
             self.offload_submitting += 1
         try:
+            start = time.perf_counter_ns()
             ticket = self._prepare(snapshot, torch.device("cpu"), purpose)
+            prepared = time.perf_counter_ns()
             self._advance(ticket, all_chunks=True)
+            advanced = time.perf_counter_ns()
+            lease = getattr(ticket, "_pinned_lease", None)
+            if lease is not None:
+                stats = dict(pool_hits=lease.hits, pool_misses=lease.misses,
+                             collect_ns=lease.collect_ns, alloc_ns=lease.alloc_ns,
+                             pin_ns=lease.pin_ns, wrap_ns=lease.wrap_ns,
+                             prepare_ns=prepared - start, advance_ns=advanced - prepared)
+                with self.lock:
+                    for key, value in stats.items():
+                        self.metrics["d2h_" + key] += value
+                if DIAG.final_dir:
+                    DIAG.emit("kv_d2h_host", **DIAG.ticket_fields(ticket), **stats)
             return ticket
         finally:
             with self.gate:
@@ -744,7 +780,7 @@ class CacheTransferManager:
                 return cache.host_copy(copies)
             return dynamic_cache_from_views(copies, devices=devices)
 
-        pinned = []
+        lease = _Lease()
         storage_lease = None
         try:
             with self.lock:
@@ -814,17 +850,15 @@ class CacheTransferManager:
                     pair = []
                     for component, source in enumerate(layer):
                         if device.type == "cpu":
-                            target = self.pool.acquire(source)
-                            pinned.append(target)
+                            target = self.pool.acquire(source, lease)
                         else:
                             if speculative:
                                 target = gpu_targets[tensor_index]
                             elif not is_pinned_for(source, self.device):
                                 if ticket.producer_ready is not None:
                                     self._wait_for_io(ticket.producer_ready, "d2h", "demand_staging")
-                                staged = self.pool.acquire(source)
+                                staged = self.pool.acquire(source, lease)
                                 staged.copy_(source)
-                                pinned.append(staged)
                                 source = staged
                             if paged_targets is not None:
                                 target = paged_targets[layer_index][component]
@@ -855,10 +889,11 @@ class CacheTransferManager:
                             views.append((src.narrow(dim, 0, half), dst.narrow(dim, 0, half)))
                     copied.append(tuple(pair))
                 if paged_targets is None:
+                    wrap_start = time.perf_counter_ns()
                     ticket.destination_cache = wrap_copies(copied)
+                    lease.wrap_ns = time.perf_counter_ns() - wrap_start
             ticket.destination_cache._fastsd_valid_length = snapshot.valid_len
-            if pinned:
-                lease = _Lease(pinned)
+            if lease.tensors:
                 ticket._pinned_lease = lease
                 if device.type == "cpu":
                     ticket.destination_cache._fastsd_pinned_lease = lease
@@ -866,6 +901,8 @@ class CacheTransferManager:
                     # its last reference during forward. Queue reclamation only;
                     # pinned memory collection happens during idle maintenance.
                     weakref.finalize(ticket.destination_cache, self.pool.release, lease, collect=False)
+                    # The finalizer now owns the return, including failure paths.
+                    lease = None
             with self.lock:
                 self.pending.append(ticket)
                 self.metrics["copies"] += 1
@@ -880,8 +917,8 @@ class CacheTransferManager:
             with self.lock:
                 for source_storage in ticket._source_storage_leases:
                     source_storage.owners.discard(("dma-source", id(ticket)))
-            if pinned:
-                self.pool.release(_Lease(pinned))
+            if lease is not None and lease.tensors:
+                self.pool.release(lease)
             raise
 
     def _advance(self, ticket, *, all_chunks=False, byte_limit=None):
