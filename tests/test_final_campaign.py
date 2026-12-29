@@ -54,6 +54,51 @@ class FinalCampaignTests(unittest.TestCase):
         self.config_path = Path(temp.name) / "config.json"
         self.config_path.write_text(json.dumps(self.config))
 
+    def test_staggered_rr_global_identity_100_offers_and_shared_slot(self):
+        import queue
+        import time
+        from src.final_metrics import issue_open_loop
+        config = dict(self.config, arrival_distribution="staggered_rr", duration_s=600, warmup_s=0, base_rate_rps=1/6)
+        reference = None
+        for n in (8, 16, 32):
+            config["mechanism_drafts"] = n
+            split = [n//4, n//4, n//2, 0]
+            config["draft_splits"][str(n)] = split
+            plans, _ = build_plan(config, "four_methods", ["M1"], method_filter=["fastsd", "standard_sd"])
+            for row in plans:
+                self.assertEqual(row["request_split"], [25, 25, 50, 0])
+                env = launcher_environment(config, row, self.config_path.parent, self.config_path, "test")
+                self.assertEqual([env[f"N{i}_EDGE_BATCH_WORKERS"] for i in (1, 2, 3)], ["4", "4", "8"])
+                self.assertEqual(env["EDGE_MAX_INFLIGHT_PER_SLOT"], "1" if row["method"] == "standard_sd" else "2")
+                self.assertEqual((env["EDGE_BATCH_TOKEN_BUDGET"], env["EDGE_PIN_NUMA"]), ("4096", "1"))
+            directory = self.config_path.parent / str(n)
+            replicate("gsm8k", Path(row["dataset_source"]), directory, 1/6, 2026, split, rr_duration=600)
+            manifest = json_lines(directory / "all/gsm8k.jsonl")
+            self.assertEqual([r["scheduled_arrival_s"] for r in manifest], list(range(0, 600, 6)))
+            identity = [{k:v for k,v in r.items() if k != "final_proc_id"} for r in manifest]
+            if reference is None:
+                reference = identity
+            self.assertEqual(identity, reference)
+            self.assertEqual(len({r["question_sha256"] for r in manifest}), 100)
+        items = list(enumerate([dict(r, scheduled_arrival_s=0) for r in manifest]))
+        channel = queue.SimpleQueue()
+        turns = threading.Event(), threading.Event()
+        turns[0].set()
+        origin = time.monotonic()
+        a = issue_open_loop(directory, 0, items, origin, channel=channel, consumers=2, turns=turns)
+        b = issue_open_loop(directory, 0, items, origin, channel=channel, consumers=2, turns=turns[::-1], primary=False)
+        self.assertEqual(next(a)[0], 0)
+        with ThreadPoolExecutor(2) as pool:
+            second = pool.submit(list, b)
+            deadline = time.monotonic() + 3
+            while channel.qsize() < 101 and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertFalse(second.done())
+            self.assertEqual(len(json_lines(directory / "issued-0.jsonl")), 100)
+            first = list(a)
+            self.assertEqual([i for i,_ in first], list(range(2,100,2)))
+            self.assertEqual([i for i,_ in second.result()], list(range(1,100,2)))
+
     def test_shared_slot_lanes_publish_one_header_per_stream(self):
         start = threading.Barrier(8)
         directory = self.config_path.parent

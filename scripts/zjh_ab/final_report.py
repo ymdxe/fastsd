@@ -1011,6 +1011,21 @@ def collect_window(directory, spec, workload):
     start_rows = load_request_starts(directory, planned, errors)
     starts = {key: row["started_epoch_s"] for key, row in start_rows.items()}
 
+    if spec.get("arrival_distribution") == "staggered_rr":
+        for path in sorted((directory / "raw").glob("node*/issued-*.jsonl")):
+            for event in json_lines(path):
+                plan = planned.get(event["sample_id"])
+                if (not plan or "issued_s" in plan or plan["final_node"] != path.parent.name
+                        or plan["final_proc_id"] != event["proc_id"] or plan["campaign_index"] != event["campaign_index"]
+                        or not plan["scheduled_arrival_s"] <= event["issued_s"] < duration):
+                    errors.append(f"invalid issuance {event['sample_id']}")
+                    continue
+                plan["issued_s"] = event["issued_s"]
+        spec["n_issued"] = sum("issued_s" in plan for plan in planned.values())
+        spec["unique_questions"] = len({r["question_sha256"] for r in workload})
+        if spec["n_issued"] != len(planned):
+            errors.append(f"incomplete open-loop issuance: {spec['n_issued']}/{len(planned)}")
+
     records = []
     for request_id, plan in planned.items():
         offered = t0 + plan["scheduled_arrival_s"] if t0 is not None else None
@@ -1059,6 +1074,23 @@ def collect_window(directory, spec, workload):
     if central:
         csv_write(directory / "csv" / "draft_dispatch.csv", [{**run_keys, **row} for row in draft_stats.values()])
 
+    engines = []
+    for node, slots in enumerate(spec.get("draft_split", ()), 1):
+        if not slots or spec["method"] == "target_only":
+            continue
+        stats = [json_file(p) for p in sorted((directory / "raw" / f"node{node}").glob("edge_batch_stats_worker*.json"))]
+        engines.extend(dict(r, node=f"node{node}", **run_keys) for r in stats)
+        if spec.get("arrival_distribution") == "staggered_rr" and node <= 3:
+            count = spec[f"n{node}_edge_workers"]
+            if sorted(r["worker_idx"] for r in stats) != list(range(count)):
+                errors.append(f"node{node} missing physical engines")
+            for r in stats:
+                if (r["threads"] != spec[f"n{node}_edge_threads"] or r["token_budget"] != spec["edge_token_budget"]
+                        or r["max_inflight_per_slot"] != spec["edge_max_inflight_per_slot"]
+                        or bool((r["pin_info"] or {}).get("pinned")) != bool(spec["pin_numa"])):
+                    errors.append(f"node{node} engine {r['worker_idx']} resource mismatch")
+    csv_write(directory / "csv/edge_engines.csv", engines, fields=[*run_keys, "node", "worker_idx"])
+    spec.update(physical_engines=len(engines), active_engines=sum(r["batches_run"] > 0 for r in engines))
     target = directory / "target"
     scheduler = json_file(target / "scheduler_metrics.json").get("fastsd_scheduler", {})
     errors.extend(check_target_scheduler(spec, scheduler))
@@ -1293,7 +1325,7 @@ def collect_window(directory, spec, workload):
     summary["status"] = "complete" if summary["accepted"] else "partial"
     csv_write(directory / "csv" / "requests.csv", records,
               fields=[*run_keys, "request_id", "worker_gamma", "window_included", "snapshot_e2e_included", "stop_reason"])
-    csv_write(directory / "csv" / "workload.csv", [{**row, **run_keys} for row in workload])
+    csv_write(directory / "csv" / "workload.csv", [{**row, **run_keys} for row in planned.values()])
     csv_write(directory / "csv" / "target_events.csv", [{**row, **run_keys, "window_included": in_window(row["epoch_ns"] / 1e9)} for row in events])
     csv_write(directory / "csv" / "transfers.csv", [{**row, **run_keys} for row in copies],
               fields=[*run_keys, "direction", "bytes", "submitted_epoch_s", "window_included"])

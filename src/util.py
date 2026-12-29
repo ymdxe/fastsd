@@ -552,7 +552,8 @@ def parse_arguments(*, target_tokenizer_only=False):
     if args.edge_batch_wait_ms is None:
         args.edge_batch_wait_ms = 0.0 if args.edge_use_cpu else 5.0
     if args.edge_threads is None:
-        workers = max(1, min(args.num_drafts, args.edge_batch_workers))
+        workers = max(1, args.edge_batch_workers if args.arrival_distribution == "staggered_rr"
+                      else min(args.num_drafts, args.edge_batch_workers))
         args.edge_threads = max(1, torch.get_num_threads() // workers) if batched_cpu else 1
     if args.kv_prefetch_mb is None:
         args.kv_prefetch_mb = 1024 if args.kv_prefetch_implementation == "h1" else 64

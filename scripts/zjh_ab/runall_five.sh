@@ -38,7 +38,7 @@ n2-requests|N2_REQUESTS|node2 requests in shard mode
 n3-requests|N3_REQUESTS|node3 requests in shard mode
 n4-requests|N4_REQUESTS|node4 requests in shard mode
 arrival|ARRIVAL_RATE|arrival rate in req/s (default 1.6)
-arrival-distribution|ARRIVAL_DISTRIBUTION|poisson or immediate
+arrival-distribution|ARRIVAL_DISTRIBUTION|poisson, staggered_rr or immediate
 arrival-scope|ARRIVAL_SCOPE|per_node (five/ABBA) or total (arrival/lambda/final)
 arrival-seed|ARRIVAL_SEED|arrival seed (default 1234)
 ar-arrival|AR_ARRIVAL_RATE|override the AR baseline rate per node (default uses --arrival and --arrival-scope)
@@ -510,7 +510,13 @@ if [[ "$DATASET_ASSIGNMENT" != shard ]]; then
     drafts="${node}_DRAFTS"
     [[ "${!drafts}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || cli_error "$drafts must be a nonnegative integer"
   done
-  if [[ "$DATASET_PLACEMENT_JSON" != null ]]; then
+  if [[ "$ARRIVAL_DISTRIBUTION" == staggered_rr ]]; then
+    [[ "$WINDOW_MODE" == 1 && "$DATASET_ASSIGNMENT" == replicate && "$DATASET_PLACEMENT_JSON" == null && -n "${FASTSD_WINDOW_WORKLOAD:-}" ]] ||
+      cli_error 'use final_campaign.py --arrival-distribution staggered_rr for a shared static snapshot'
+    mixed_counts=$("$count_python" "$ROOT/scripts/zjh_ab/final_workload.py" staggered-counts "$ARRIVAL_RATE" "$DURATION_S" \
+      "$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS") || cli_error 'invalid staggered_rr counts'
+    read -r N1_REQUESTS N2_REQUESTS N3_REQUESTS N4_REQUESTS <<<"$mixed_counts"
+  elif [[ "$DATASET_PLACEMENT_JSON" != null ]]; then
     mixed_counts=$("$count_python" "$ROOT/scripts/zjh_ab/final_workload.py" placement-counts "$DATASET" "$DATASET_SOURCE" \
       "$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS" --placement-json "$DATASET_PLACEMENT_JSON") ||
       cli_error 'invalid dataset placement'
@@ -536,8 +542,8 @@ if [[ "${FINAL_METRICS:-0}" != 1 ]] && (( N1_DRAFTS < 1 || N2_DRAFTS < 1 || N3_D
 fi
 (( EDGE_THREADS > 0 && TOTAL_DRAFTS > 0 )) || cli_error 'EDGE_THREADS and TOTAL_DRAFTS must be positive'
 if [[ "$FINAL_METRICS" == 1 ]]; then
-  [[ "$DATASET" =~ ^(humaneval|gsm8k|sharegpt|longbench)$ && "$ARRIVAL_DISTRIBUTION" == poisson ]] ||
-    cli_error 'final metrics require a supported dataset and Poisson arrivals'
+  [[ "$DATASET" =~ ^(humaneval|gsm8k|sharegpt|longbench)$ && "$ARRIVAL_DISTRIBUTION" =~ ^(poisson|staggered_rr)$ ]] ||
+    cli_error 'final metrics require a supported dataset and Poisson or staggered_rr arrivals'
   for node in N1 N2 N3 N4; do
     drafts="${node}_DRAFTS" requests="${node}_REQUESTS"
     if (( ! WINDOW_MODE && (${!drafts} == 0) != (${!requests} == 0) )); then
@@ -682,7 +688,7 @@ esac
 [[ "${STOP_POLICY:-eos}" =~ ^(eos|dataset)$ ]] || cli_error 'stop policy must be eos or dataset'
 [[ "$VERIFY_METHOD" =~ ^(rejection|greedy)$ ]] || cli_error 'verify method must be rejection or greedy'
 [[ "$KV_PREFETCH_IMPLEMENTATION" =~ ^(h1|legacy)$ ]] || cli_error 'prefetch implementation must be h1 or legacy'
-[[ "$ARRIVAL_DISTRIBUTION" =~ ^(poisson|immediate)$ ]] || cli_error 'arrival distribution must be poisson or immediate'
+[[ "$ARRIVAL_DISTRIBUTION" =~ ^(poisson|staggered_rr|immediate)$ ]] || cli_error 'arrival distribution must be poisson or immediate'
 for setting in ARRIVAL_RATE AR_ARRIVAL_RATE TEMPERATURE TOP_P; do
   [[ "$setting" != AR_ARRIVAL_RATE || -n "$AR_ARRIVAL_RATE" ]] || continue
   [[ "${!setting}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$ ]] ||
@@ -792,6 +798,11 @@ if [[ "$N4_DRAFTS" != 0 ]]; then
   NODE_ARRIVAL_SEEDS+="/$N4_ARRIVAL_SEED"
 fi
 print_run_plan() {
+  if (( WINDOW_MODE )); then
+    printf 'deadlines=%s/%s/%s/%s edge_inflight=%s edge_token_budget=%s pin_numa=%s\n' \
+      "$FASTSD_REQUEST_TIMEOUT_S" "$EDGE_REQUEST_TIMEOUT_S" "$AR_REQUEST_TIMEOUT_S" "$SESSION_IDLE_TIMEOUT" \
+      "${EDGE_MAX_INFLIGHT_PER_SLOT:-default}" "${EDGE_BATCH_TOKEN_BUDGET:-2048}" "${EDGE_PIN_NUMA:-0}"
+  fi
   if (( MINDIE )); then
     printf 'dataset=%s target=%s devices=%s target_backend=npu\n' "$DATASET" "$GPU_HOST" "${TARGET_GPU:-unset}"
     printf 'target_service=mindie protocol=tgi target_url=%s target_port=%s client_workers=%s\n' \
@@ -1571,7 +1582,7 @@ start_edge() {
   launch_job "$host" "$py" "$repo" "$exp/$run/edge.job.json" "$exp/logs/${run}.edge.log" env \
     NODE3_PY="$py" MODELS="$edge_models_dir" DATASET_ASSIGNMENT="$DATASET_ASSIGNMENT" \
     TARGET_MODEL="$edge_target_model" DRAFT_MODEL="$model" \
-    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" EDGE_MAX_INFLIGHT_PER_SLOT="${EDGE_MAX_INFLIGHT_PER_SLOT:-}" EDGE_SEND_DELAY_MS="${EDGE_SEND_DELAY_MS:-0}" \
+    EXP_ROOT="$exp" RUN_NAME="$run" DATASET="$DATASET" DATA_PATH="$data" REQUESTS="$req_count" INSTANCES="$num_drafts" NUM_DRAFTS="$num_drafts" EDGE_THREADS="$edge_threads" EDGE_BATCH_SIZE="${EDGE_BATCH_SIZE:-}" EDGE_BATCH_WORKERS="$edge_batch_workers" EDGE_BATCH_TOKEN_BUDGET="${EDGE_BATCH_TOKEN_BUDGET:-2048}" EDGE_PIN_NUMA="${EDGE_PIN_NUMA:-0}" EDGE_MAX_INFLIGHT_PER_SLOT="${EDGE_MAX_INFLIGHT_PER_SLOT:-}" EDGE_SEND_DELAY_MS="${EDGE_SEND_DELAY_MS:-0}" \
     BATCH_SIZE="$BATCH_SIZE" GAMMA="$gamma" FASTSD_WORKER_GAMMAS="$worker_depths" TOKEN_BUDGET="$budget" MAX_TOKENS="$MAX_TOKENS" SEED="$SEED" \
     TEMPERATURE="$TEMPERATURE" TOP_K="$TOP_K" TOP_P="$TOP_P" DRAFT_TOP_K="$DRAFT_TOP_K" \
     VERIFY_METHOD="$VERIFY_METHOD" DRAFT_DTYPE="${DRAFT_DTYPE:-bfloat16}" STOP_POLICY="${STOP_POLICY:-eos}" \

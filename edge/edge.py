@@ -1245,6 +1245,8 @@ class EdgeRunner(Decoding):
         if requested < 0:
             raise ValueError("--edge_batch_workers must be >= 0")
         total = max(1, int(getattr(self.args, "num_drafts", 1)))
+        if os.environ.get("FASTSD_FINAL_METRICS") == "1" and self.args.arrival_distribution == "staggered_rr":
+            return max(1, requested)
         return max(1, min(total, requested if requested > 0 else 1))
 
     def _warmup_stateful_requests(
@@ -1715,6 +1717,11 @@ class EdgeRunner(Decoding):
             schedule_file = os.path.join(os.path.dirname(self._resolve_data_file()), f"arrivals-{proc_id}.json")
             with open(schedule_file, encoding="utf-8") as stream:
                 schedule = json.load(stream)
+            if self.args.arrival_distribution == "staggered_rr":
+                node = os.environ["FASTSD_FINAL_NODE"]
+                if any((r["final_node"], r["final_proc_id"]) != (node, proc_id) for r in schedule):
+                    raise ValueError(f"invalid staggered_rr ownership in {schedule_file}")
+                return [(i, {**samples[r["source_index"]], **r}) for i, r in enumerate(schedule)]
             if len(schedule) != len(samples):
                 raise ValueError(f"dataset and arrival plan disagree: {schedule_file}")
         else:
@@ -1839,6 +1846,8 @@ class EdgeRunner(Decoding):
                          self.args.seed + proc_id * self.args.warmup_requests + warmup_idx)
             final_metrics.record_worker_gamma(self.args.exp_name, proc_id, None)
             origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
+            if self.args.arrival_distribution == "staggered_rr":
+                indexed = final_metrics.issue_open_loop(self.args.exp_name, proc_id, indexed, origin)
             for index, sample in indexed:
                 scheduled = float(sample["scheduled_arrival_s"])
                 if not final_metrics.window_arrival_allowed(origin, scheduled):
@@ -2094,7 +2103,23 @@ class EdgeRunner(Decoding):
                 raise ValueError("FASTSD_COW_DRAFT cannot be combined with --edge_batch_size > 1")
             if BatchedDraftEngine is None or partition_proc_ids is None:
                 raise RuntimeError("src.batched_draft is required when --edge_batch_size > 1")
-            slices = partition_proc_ids(self.args.num_drafts, self._effective_edge_batch_workers())
+            engines = self._effective_edge_batch_workers()
+            slots = self.args.num_drafts
+            if engines > slots:
+                if engines != 2 * slots or max_inflight not in (1, 2):
+                    raise ValueError("shared slots require two engines per slot and one or two in-flight requests")
+                # Both copies must load before any shared slot signals ready.
+                arrival_barrier = ctx.Barrier(engines)
+                slices = [[i % slots] for i in range(engines)]
+                self._slot_queues = [ctx.Queue() for _ in range(slots)]
+                self._slot_turns = {}
+                if max_inflight == 1:
+                    for pid in range(slots):
+                        pair = (ctx.Event(), ctx.Event())
+                        pair[0].set()
+                        self._slot_turns[pid] = pair
+            else:
+                slices = partition_proc_ids(slots, engines)
             for worker_idx, proc_ids in enumerate(slices):
                 proc = ctx.Process(
                     target=self.run_draft_engine_process,
@@ -2210,6 +2235,9 @@ class EdgeRunner(Decoding):
             token_budget=int(getattr(self.args, "edge_batch_token_budget", 2048)),
             attention_backend="sdpa_per_sequence",
         )
+        if hasattr(self, "_slot_queues"):
+            os.environ["FASTSD_SHARED_SLOT"] = "1"
+            self._primary_engine = worker_idx < self.args.num_drafts
         errors: list[tuple[int, BaseException]] = []
         error_lock = threading.Lock()
         threads: list[threading.Thread] = []
@@ -2274,6 +2302,7 @@ class EdgeRunner(Decoding):
                     pass
 
         try:
+            _flush_stats()
             for pid in proc_ids:
                 thread = threading.Thread(
                     target=run_slot, args=(pid,), name=f"draft-slot-{pid}", daemon=True
@@ -2508,7 +2537,8 @@ class EdgeRunner(Decoding):
                     sampling_device=sampling_device, draft_engine=draft_engine,
                 )
             client.reset_transport_stats()
-            if final_run or (online_work is None and os.environ.get("FASTSD_WORKER_GAMMAS")):
+            primary = getattr(self, "_primary_engine", True)
+            if primary and (final_run or (online_work is None and os.environ.get("FASTSD_WORKER_GAMMAS"))):
                 final_metrics.record_worker_gamma(self.args.exp_name, proc_id, worker_gamma)
 
             if online_work is not None:
@@ -2522,7 +2552,9 @@ class EdgeRunner(Decoding):
             arrival_origin = None
             if central or arrival_offsets is not None:
                 if final_run:
-                    arrival_origin = final_metrics.await_measurement(self.args.exp_name, proc_id)
+                    if hasattr(self, "_slot_queues"):
+                        arrival_barrier.wait()
+                    arrival_origin = final_metrics.await_measurement(self.args.exp_name, proc_id, primary=primary)
                 elif arrival_barrier is not None:
                     arrival_barrier.wait()
                     if proc_id == 0:
@@ -2537,7 +2569,16 @@ class EdgeRunner(Decoding):
                 seed_everything(42 + proc_id)
             log_lock = nullcontext()
         processing_origin = arrival_origin if arrival_origin is not None else time.monotonic()
-        if lane_id == 0 and (central or arrival_offsets is not None):
+        if lane_id == 0 and final_run and self.args.arrival_distribution == "staggered_rr":
+            options = {}
+            if hasattr(self, "_slot_queues"):
+                turns = self._slot_turns.get(proc_id)
+                options = dict(channel=self._slot_queues[proc_id], consumers=2, primary=primary,
+                               turns=turns if primary or not turns else turns[::-1])
+                max_inflight = 1  # One lane per physical engine sharing the slot.
+            indexed_samples = final_metrics.issue_open_loop(self.args.exp_name, proc_id, indexed_samples,
+                                                           arrival_origin, **options)
+        elif lane_id == 0 and (central or arrival_offsets is not None):
             # Pace the source once per slot. Sleeping inside an admitted lane
             # would count a future arrival as runnable work and block refills.
             def released(items):

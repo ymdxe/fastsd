@@ -18,7 +18,7 @@ from scripts.zjh_ab.final_report import (
     WINDOW_TREND_FIELDS, add_snapshot_goodput, calibrate, campaign_report, collect, csv_write,
     json_file, json_lines, read_csv, read_lock,
 )
-from scripts.zjh_ab.final_workload import placement_counts, placement_inputs, read_dataset, replicate
+from scripts.zjh_ab.final_workload import placement_counts, placement_inputs, read_dataset, replicate, staggered_counts
 from src.final_metrics import SNAPSHOT_LOOKBACK_DEFAULT_S, TTFT_BASIS, WINDOW_DEFAULTS, validate_window
 from src.experiment_devices import parse_node4_draft_layout
 from src.experiment_gamma import resolve_gamma
@@ -124,7 +124,12 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
             if not math.isfinite(offered) or offered <= 0:
                 raise ValueError("offered rates must be finite and positive")
             placement_settings = {}
-            if placement is not None:
+            distribution = config.get("arrival_distribution", "poisson") if stage == "four_methods" else "poisson"
+            if distribution == "staggered_rr":
+                if full or placement is not None:
+                    raise ValueError("staggered_rr requires a snapshot with one global dataset")
+                requests = staggered_counts(split, offered, window["duration_s"])
+            elif placement is not None:
                 if assignment != "replicate":
                     raise ValueError("dataset placement requires static replicas with fixed worker ownership")
                 by_node, sources, datasets = placement_inputs(model["dataset"], source, split, placement)
@@ -154,7 +159,11 @@ def build_plan(config, stage, workload_ids=None, drafts_filter=None, method_filt
                         "dataset": model["dataset"], "target": model["target"], "draft": model["draft"],
                         "edge_batch_size": config.get("edge_batch_size"), "edge_send_delay_ms": config.get("edge_send_delay_ms"),
                         "dataset_source": str(source), "dataset_sha256": dataset_sha256,
-                        "dataset_assignment": assignment,
+                        "dataset_assignment": assignment, "arrival_distribution": distribution,
+                        "edge_max_inflight_per_slot": (1 if method in {"standard_sd", "target_only"} else
+                                                       config.get("edge_max_inflight_per_slot", 2 if distribution == "staggered_rr" else 4)),
+                        "edge_token_budget": config.get("edge_token_budget", 4096 if distribution == "staggered_rr" else 2048),
+                        "pin_numa": config.get("pin_numa", int(distribution == "staggered_rr")) if method != "target_only" else 0,
                         "dataset_size": dataset_size,
                         "cpu_model_expected": cpu["cpu_model"] if cpu else None,
                         "gamma": gamma, "batch_size": batch_size, "token_budget": token_budget,
@@ -271,13 +280,15 @@ def launcher_environment(config, row, report, spec_path, tag):
         "RUNALL_SUITE": "final", "FASTSD_FINAL_METRICS": "1", "FINAL_METHOD": row["method"],
         "FINAL_SPEC": str(spec_path), "RUN_TAG": tag, "REPORT_ROOT": str(report / "rounds"),
         "DATASET": row["dataset"], "DATASET_SOURCE": row["dataset_source"], "TOTAL_DRAFTS": str(row["drafts"]),
-        "TOTAL_REQUESTS": str(row["requests"]), "DATASET_ASSIGNMENT": row["dataset_assignment"], "ARRIVAL_DISTRIBUTION": "poisson", "ARRIVAL_SCOPE": "total",
+        "TOTAL_REQUESTS": str(row["requests"]), "DATASET_ASSIGNMENT": row["dataset_assignment"], "ARRIVAL_DISTRIBUTION": row["arrival_distribution"], "ARRIVAL_SCOPE": "total",
         "ARRIVAL_RATE": str(row["offered_rate_rps"]), "ARRIVAL_SEED": str(row["seed"]), "SEED": str(row["seed"]),
         "DIAG_GAMMA": str(row["gamma"]), "DIAG_BUDGET": str(row["token_budget"]),
         "DIAG_KV_BUDGET_MB": str(row["kv_budget_mib"] or 0), "KV_PREFETCH_MB": str(row["h1_prefetch_mib"]),
         "KV_PREFETCH_IMPLEMENTATION": str(config.get("kv_prefetch_implementation", "h1")),
         "SSH_CONTROL_DIR": str(config.get("ssh_control_dir", "/tmp/fastsd_ssh_ctl")),
         "EXPECTED_DRAFT_CPU_MODEL": row["cpu_model_expected"] or "",
+        "EDGE_MAX_INFLIGHT_PER_SLOT": str(row["edge_max_inflight_per_slot"]),
+        "EDGE_BATCH_TOKEN_BUDGET": str(row["edge_token_budget"]), "EDGE_PIN_NUMA": str(int(row["pin_numa"])),
         "EDGE_THREADS": str(row["edge_threads"]), "BATCH_SIZE": str(row["batch_size"]),
         "N1_EDGE_THREADS": str(row["n1_edge_threads"]), "N2_EDGE_THREADS": str(row["n2_edge_threads"]), "N3_EDGE_THREADS": str(row["n3_edge_threads"]),
         "N1_EDGE_BATCH_WORKERS": str(row["n1_edge_workers"]), "N2_EDGE_BATCH_WORKERS": str(row["n2_edge_workers"]), "N3_EDGE_BATCH_WORKERS": str(row["n3_edge_workers"]),
@@ -375,11 +386,11 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
     if stage == "four_methods":
         for settings in rows:
             assignment = settings["dataset_assignment"]
-            key = (settings["workload"], assignment)
+            key = (settings["workload"], assignment, settings["seed"])
             if key in shared_workloads:
                 continue
             workload_settings = {name: settings[name] for name in ("dataset", "dataset_sha256", "offered_rate_rps", "seed", "draft_split")}
-            for name in ("worker_dataset_map", "dataset_hashes"):
+            for name in ("worker_dataset_map", "dataset_hashes", "arrival_distribution", "duration_s"):
                 if name in settings:
                     workload_settings[name] = settings[name]
             workload_id = hashlib.sha256(json.dumps(workload_settings, sort_keys=True).encode()).hexdigest()[:12]
@@ -392,13 +403,14 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
                     prepared = Path(directory) / "workload"
                     replicate(settings["dataset"], Path(settings["dataset_source"]), prepared,
                               settings["offered_rate_rps"], settings["seed"], settings["draft_split"],
+                              rr_duration=settings["duration_s"] if settings["arrival_distribution"] == "staggered_rr" else None,
                               central=assignment == "central", placement=settings.get("dataset_placement"))
                     prepared.rename(shared)
     for row in rows:
         tag = f"{campaign}_{stage}_{row['workload']}_{row['config_id']}_r{row['repetition']}"
         dest = report / "rounds" / tag / f"{tag}_{row['method']}"
         if stage == "four_methods":
-            shared = shared_workloads[row["workload"], row["dataset_assignment"]]
+            shared = shared_workloads[row["workload"], row["dataset_assignment"], row["seed"]]
             manifest = shared / "all" / f"{row['dataset']}.jsonl"
             window_dirs.append((row["method"], dest))
         complete = read_csv(dest / "csv" / "runs.csv")
@@ -492,6 +504,11 @@ def main():
     parser.add_argument("--drafts", type=int, action="append", help="only run these draft counts (repeatable)")
     parser.add_argument("--keep-going", action="store_true")
     parser.add_argument("--arrival", type=float, help="global request arrival rate for four_methods")
+    parser.add_argument("--arrival-distribution", choices=("poisson", "staggered_rr"))
+    parser.add_argument("--edge-max-inflight-per-slot", type=int)
+    parser.add_argument("--edge-token-budget", type=int)
+    parser.add_argument("--pin-numa", type=int, choices=(0, 1))
+    parser.add_argument("--h1-budget-mb", type=int)
     parser.add_argument("--kv-budget-mb", type=int, help="shared target KV budget for four_methods (MiB)")
     parser.add_argument("--batch-size", type=int, help="maximum target batch size")
     parser.add_argument("--token-budget", type=int, help="forward tokens per batch (default 4096)")
@@ -515,6 +532,22 @@ def main():
                             help="post-window drain time excluded from the snapshot" if key == "grace_s" else None)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    if args.arrival_distribution:
+        config["arrival_distribution"] = args.arrival_distribution
+    if args.h1_budget_mb is not None:
+        if args.stage != "four_methods" or args.h1_budget_mb < 0:
+            parser.error("--h1-budget-mb requires four_methods and a nonnegative budget")
+        for workload in args.workload or ["M4"]:
+            config["workloads"][workload]["h1_prefetch_mib"] = args.h1_budget_mb
+    for key, env_key in (("edge_max_inflight_per_slot", "EDGE_MAX_INFLIGHT_PER_SLOT"),
+                         ("edge_token_budget", "EDGE_BATCH_TOKEN_BUDGET"), ("pin_numa", "EDGE_PIN_NUMA")):
+        value = getattr(args, key)
+        if value is None and os.environ.get(env_key):
+            value = int(os.environ[env_key])
+        if value is not None:
+            if (value not in (0, 1) if key == "pin_numa" else value < 1):
+                parser.error(f"invalid {key}")
+            config[key] = value
     if args.dataset_placement is not None:
         config["dataset_placement"] = json.loads(args.dataset_placement.read_text(encoding="utf-8"))
         for workload in config["workloads"].values():

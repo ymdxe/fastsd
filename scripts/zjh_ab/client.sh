@@ -210,7 +210,8 @@ ARGS=(
   --exp_name "$EXP_DIR"
 )
 if [[ -n "${EDGE_BATCH_SIZE:-}" ]]; then
-  ARGS+=(--edge_batch_size "$EDGE_BATCH_SIZE")
+  ARGS+=(--edge_batch_size "$EDGE_BATCH_SIZE" --edge_batch_token_budget "${EDGE_BATCH_TOKEN_BUDGET:-2048}")
+  if [[ "${EDGE_PIN_NUMA:-0}" == 1 ]]; then ARGS+=(--edge_pin_numa); fi
   if [[ -n "${EDGE_BATCH_WORKERS:-}" ]]; then
     ARGS+=(--edge_batch_workers "$EDGE_BATCH_WORKERS")
   fi

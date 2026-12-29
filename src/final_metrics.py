@@ -2,6 +2,7 @@
 import csv
 import json
 import os
+import queue
 import signal
 import socket
 import sys
@@ -41,7 +42,7 @@ def begin_window_request(directory, worker, sample, origin, *, started_epoch):
     """Admit an assigned request and persist its start before the first RPC."""
     if not window_arrival_allowed(origin, sample["scheduled_arrival_s"]):
         return False
-    with (Path(directory) / f"starts-{worker}.jsonl").open("a", encoding="utf-8") as stream:
+    with (Path(directory) / f"starts-{worker_file(worker)}.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(dict(sample_id=sample["sample_id"], node=os.environ["FASTSD_FINAL_NODE"],
                                      dataset=sample.get("dataset"), proc_id=worker, started_epoch_s=started_epoch,
                                      delivery_tracking=True)) + "\n")
@@ -55,10 +56,52 @@ def window_stop_status(error):
     return "failed"
 
 
-def await_measurement(directory, worker):
+def issue_open_loop(directory, worker, items, origin, *, channel=None, consumers=1, primary=True, turns=None):
+    """Issue independently of lane admission. Only indices cross engine boundaries."""
+    if channel is None:
+        channel = queue.SimpleQueue()
+
+    def publish():
+        try:
+            with (Path(directory) / f"issued-{worker}.jsonl").open("x", encoding="utf-8", buffering=1) as out:
+                for i, sample in items:
+                    offset = float(sample["scheduled_arrival_s"])
+                    if not window_arrival_allowed(origin, offset):
+                        break
+                    time.sleep(max(0, origin + offset - time.monotonic()))
+                    issued = time.monotonic() - origin
+                    channel.put(i)
+                    out.write(json.dumps(dict(sample_id=sample["sample_id"], campaign_index=sample["campaign_index"],
+                                              proc_id=worker, issued_s=issued)) + "\n")
+        finally:
+            for _ in range(consumers):
+                channel.put(None)
+
+    if primary:
+        threading.Thread(target=publish, name=f"issuer-{worker}", daemon=True).start()
+
+    def consume():
+        while True:
+            if turns:
+                turns[0].wait()
+                turns[0].clear()
+            i = channel.get()
+            try:
+                if i is None:
+                    return
+                yield items[i]
+            finally:
+                if turns:
+                    turns[1].set()
+
+    return consume()
+
+
+def await_measurement(directory, worker, *, primary=True):
     """Register a warmed worker and translate the common epoch to its local clock."""
     path = Path(directory)
-    (path / f"ready-{worker}").write_text(DELIVERY_READY, encoding="utf-8")
+    if primary:
+        (path / f"ready-{worker}").write_text(DELIVERY_READY, encoding="utf-8")
     deadline = time.monotonic() + float(os.environ.get("FASTSD_FINAL_GATE_TIMEOUT_S", "1800"))
     gate = path / "measurement-start"
     while time.monotonic() < deadline:
@@ -110,12 +153,17 @@ def _append_csv(path, fields, row, *, extrasaction="raise"):
         writer.writerow(row)
 
 
+def worker_file(worker):
+    # Multiple physical engines may consume a single logical slot.
+    return f"{worker}-{os.getpid()}" if os.environ.get("FASTSD_SHARED_SLOT") else str(worker)
+
+
 def record_request(directory, worker, record):
     row = {**record, "run_id": os.environ.get("FASTSD_FINAL_RUN_ID"),
            "node": os.environ.get("FASTSD_FINAL_NODE"), "raw_json": json.dumps(record)}
     if "verify_gamma_histogram" in record:
         row["verify_gamma_histogram"] = json.dumps(record["verify_gamma_histogram"], sort_keys=True)
-    _append_csv(Path(directory) / f"requests-{worker}.csv", REQUEST_FIELDS, row, extrasaction="ignore")
+    _append_csv(Path(directory) / f"requests-{worker_file(worker)}.csv", REQUEST_FIELDS, row, extrasaction="ignore")
 
 
 TOKEN_FIELDS = ("run_id", "node", "proc_id", "dataset", "sample_id", "elapsed_s", "output_position",
@@ -126,8 +174,8 @@ class TokenRecorder:
     """Persist output chunks as seen at the edge, including unfinished requests."""
 
     def __init__(self, directory, worker, sample, origin, *, worker_start):
-        self.path = Path(directory) / f"tokens-{worker}.csv"
-        self.progress_path = Path(directory) / f"progress-{worker}.jsonl"
+        self.path = Path(directory) / f"tokens-{worker_file(worker)}.csv"
+        self.progress_path = Path(directory) / f"progress-{worker_file(worker)}.jsonl"
         self.identity = dict(run_id=os.environ["FASTSD_FINAL_RUN_ID"], node=os.environ["FASTSD_FINAL_NODE"],
                              proc_id=worker, sample_id=sample["sample_id"], dataset=sample.get("dataset"),
                              worker_start_elapsed_s=worker_start - origin, ttft_basis=TTFT_BASIS)
