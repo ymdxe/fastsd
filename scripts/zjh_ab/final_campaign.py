@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Plan and execute the final FastSD campaign using runall_five on every round."""
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -264,6 +263,8 @@ def launcher_environment(config, row, report, spec_path, tag):
             env.update({key.upper(): str(config.get(key, default)) for key, default in WINDOW_DEFAULTS.items()})
         else:
             env.update({key.upper(): str(row[key]) for key in WINDOW_DEFAULTS})
+            env.update(FASTSD_REQUEST_TIMEOUT_S="4000", EDGE_REQUEST_TIMEOUT_S="4000",
+                       AR_REQUEST_TIMEOUT_S="4000", SESSION_IDLE_TIMEOUT="4000")
             env["SNAPSHOT_LOOKBACK_S"] = str(row["snapshot_lookback_s"])
         env["AR_ARRIVAL_RATE"] = ""
     env.update({
@@ -428,7 +429,8 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         env = launcher_environment(config, row, report, spec_path, tag)
         if stage == "four_methods":
             env["FASTSD_WINDOW_WORKLOAD"] = str(shared)
-        runtime_keys = ("GPU_HOST", "GPU_REPO", "GPU_PY", "GPU_EXP_ROOT", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE",
+        runtime_keys = ("FASTSD_REQUEST_TIMEOUT_S", "EDGE_REQUEST_TIMEOUT_S", "AR_REQUEST_TIMEOUT_S",
+                        "SESSION_IDLE_TIMEOUT", "GPU_HOST", "GPU_REPO", "GPU_PY", "GPU_EXP_ROOT", "TARGET_GPU", "TARGET_TP_GPUS", "TARGET_TP_SIZE",
                         "TARGET_ON_N2", "TARGET_BACKEND", "TARGET_ATTENTION_BACKEND", "TARGET_COMPILE", "NPU_TARGET_DEVICE", "NPU_PROXY_JUMP", "N4_TARGET_URL",
                         "RUNALL_CONTROLLER", "N1_HOST", "N1_REPO", "N1_PY", "N2_HOST", "N3_HOST",
                         "N4_HOST", "N4_REPO", "N4_PY", "N4_DRAFT_DEVICES", "N4_DRAFT_LAYOUT",
@@ -630,6 +632,7 @@ def main():
             execute_stage(config, stage, report, args.workload, dry_run=True, drafts_filter=args.drafts, method_filter=args.method)
         return 0
     report.mkdir(parents=True, exist_ok=True)
+    import fcntl
     with (report / "controller.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

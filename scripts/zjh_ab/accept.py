@@ -864,7 +864,7 @@ def main():
     args = parser.parse_args()
 
     if args.window or args.full:
-        from scripts.zjh_ab.final_report import json_file, window_accepted
+        from scripts.zjh_ab.final_report import audit_window, json_file, read_csv, window_accepted
 
         if args.window and not (180 <= args.duration_s <= 2700 and 0 <= args.warmup_s < args.duration_s):
             parser.error("require 180 <= duration-s <= 2700 and 0 <= warmup-s < duration-s")
@@ -876,6 +876,11 @@ def main():
                 candidates = sorted(source.glob("*/window_summary.json")) or [source / "window_summary.json"]
             for path in candidates:
                 summary = json_file(path)
+                if summary.get("stage") == "four_methods":
+                    root = path.parent
+                    scheduler = json_file(root / "target/scheduler_metrics.json").get("fastsd_scheduler", {})
+                    audit_window(summary, read_csv(root / "csv/requests.csv"), read_csv(root / "csv/worker_gammas.csv"),
+                                 scheduler, read_csv(root / "csv/gpu_samples.csv"))
                 full = summary.get("measurement_mode") == "full"
                 ok = bool(summary) and args.full == full and window_accepted(summary)
                 if args.window:
@@ -885,7 +890,8 @@ def main():
                             if summary.get("measurement_mode") == "token_snapshot"
                             else f"n_ok={summary.get('n_ok', 0)}")
                 print(f"[{'OK' if ok else 'FAIL'}] {path.parent.name} {measured} "
-                      f"n_missing={summary.get('n_missing')} truncated={summary.get('truncated')}")
+                      f"failed_count={summary.get('failed_count')} first_hard_error={summary.get('first_hard_error')} "
+                      f"errors={summary.get('validation_errors')} n_missing={summary.get('n_missing')} truncated={summary.get('truncated')}")
         if args.json_output:
             Path(args.json_output).write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
         return int(any(not row["accepted"] for row in summaries))

@@ -452,6 +452,7 @@ case "${MEASUREMENT_MODE:-}" in
 esac
 if (( ! FULL_MODE )) && [[ -n "${DURATION_S:-}${WARMUP_S:-}${GRACE_S:-}${MAX_ROUND_S:-}${SNAPSHOT_LOOKBACK_S:-}" || "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
   WINDOW_MODE=1
+  source "$ROOT/scripts/zjh_ab/phase_env.sh"
   if [[ "${FINAL_METHOD:-}" == fastsd_central_queue ]]; then
     DATASET_ASSIGNMENT=central
   else

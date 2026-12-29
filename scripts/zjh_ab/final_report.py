@@ -31,7 +31,7 @@ COHORT_TREND_FIELDS = tuple(
     for metric in ("throughput_tok_s", "ttft_p95_ms", "tpot_p95_ms", "e2e_p95_ms")
 )
 WINDOW_TREND_FIELDS = (
-    "method", "measurement_mode", "status", "reason", "duration_s", "n_planned", "n_missing",
+    "method", "measurement_mode", "status", "reason", "duration_s", "n_planned", "n_missing", "failed_count", "first_hard_error",
     "throughput_req_s", "io_stall_source", "snapshot_start_s", "snapshot_at_s", "snapshot_lookback_s", "snapshot_reached",
     "n_snapshot_tokens", "n_snapshot_completed", "n_ok", *COHORT_TREND_FIELDS,
     "client_delivered_tokens", "client_delivery_throughput_tok_s", "client_tokens_from_unfinished_requests",
@@ -484,7 +484,74 @@ def rapl_totals(host_rows, start, stop):
     return result
 
 
+def request_error(row):
+    raw = json.loads(row.get("raw_json") or "{}")
+    for source in (raw, row):
+        if (source.get("status") in {"timeout", "failed", "request_error", "error"}
+                or source.get("stop_reason") in {"request_error", "request_timeout"}
+                or source.get("error_type") or source.get("error")):
+            return f"{source.get('error_type') or source.get('status')}: {source.get('error') or source.get('stop_reason') or 'request error'}"[:400]
+    return None
+
+
+def audit_window(summary, records, workers, scheduler, samples):
+    errors = summary.setdefault("validation_errors", [])
+    start, end = summary.get("window_start_epoch_s"), summary.get("window_stop_epoch_s")
+    failures = []
+    for row in records:
+        at = number(row.get("completion_epoch_s"))
+        if (at is not None and start is not None and end is not None
+                and not (start <= at < end or (summary.get("measurement_mode") == "full" and at == end))):
+            continue
+        error = request_error(row)
+        if error:
+            failures.append((at or 0, f"{row['sample_id']}: {error}"))
+    summary.update(failed_count=len(failures), first_hard_error=min(failures)[1] if failures else None)
+    if failures:
+        errors.append(f"{len(failures)} failed requests, first: {summary['first_hard_error']}")
+    if summary.get("stage") != "four_methods":
+        return
+    if len(records) != summary["n_planned"]:
+        errors.append("missing request rows")
+    if not summary.get("target_trace_complete"):
+        errors.append("incomplete target trace")
+    if summary["method"] not in {"target_only", "ar", "mindie"}:
+        expected = {(f"node{i}", str(pid)): str(summary["worker_gamma_map"][f"node{i}"][str(pid)])
+                    for i, count in enumerate(summary["draft_split"], 1) for pid in range(count)}
+        observed = {(r["node"], str(r["proc_id"])): str(r["worker_gamma"]) for r in workers}
+        if summary.get("gamma_assignment_mismatch"):
+            errors.append("runtime gamma assignment differs from plan")
+        if observed != expected or len(workers) != len(expected) or any(r["run_id"] != summary["run_id"] for r in workers):
+            errors.append(f"worker gamma mismatch: expected {len(expected)} workers, got {len(workers)}")
+    tp = scheduler.get("target_tp") or {}
+    size = int(summary.get("runtime_env", {}).get("TARGET_TP_SIZE") or 1)
+    if size > 1:
+        ranks = tp.get("worker_ranks", [])
+        devices = {str(i) for i in scheduler.get("target_npu_indices", [])}
+        sampled = {str(r["gpu_index"]) for r in samples if number(r.get("power_w")) is not None
+                   and number(r.get("utilization_gpu_pct")) is not None
+                   and start is not None and end is not None and start <= float(r["timestamp_epoch_s"]) < end}
+        if (tp.get("size") != size or not tp.get("rank0_forwards")
+                or sorted(r["rank"] for r in ranks) != list(range(1, size))
+                or any(r["forwards"] != tp["rank0_forwards"] for r in ranks)
+                or len(devices) != size or not devices <= sampled):
+            errors.append(f"incomplete TP{size} rank forwards or accelerator samples")
+    for label, value, limit in (
+        ("batch", summary.get("target_peak_batch_size"), summary["batch_size"]),
+        ("tokens", summary.get("target_peak_batch_tokens"), summary["token_budget"]),
+        ("effective tokens", scheduler.get("effective_token_budget"), summary["token_budget"]),
+        ("resident KV", summary.get("target_peak_gpu_kv_bytes"), summary["kv_budget_mib"] * 2**20),
+        ("configured KV", scheduler.get("validate_kv_budget_bytes"), summary["kv_budget_mib"] * 2**20),
+        ("H1", scheduler.get("prefetch_reserved_bytes_peak"), summary["h1_prefetch_mib"] * 2**20 // size),
+        ("configured H1", scheduler.get("kv_prefetch_budget_mib"), summary["h1_prefetch_mib"]),
+    ):
+        if value is not None and value > limit:
+            errors.append(f"{label} exceeds limit: {value} > {limit}")
+
+
 def window_accepted(summary):
+    if summary.get("failed_count") or summary.get("round_failed") or summary.get("accepted") is False:
+        return False
     if summary.get("measurement_mode") == "full" and not (
             summary.get("n_ok") == summary.get("n_planned") and (summary.get("duration_s") or 0) > 0
             and not any(summary.get(k) for k in ("truncated", "n_missing", "n_timeout", "n_cancelled"))):
@@ -949,14 +1016,18 @@ def collect_window(directory, spec, workload):
         offered = t0 + plan["scheduled_arrival_s"] if t0 is not None else None
         if request_id in observations:
             row = dict(observations[request_id])
-            if row["status"] == "ok" and successful(row):
+            if request_error(row):
+                timed_out = row["status"] == "timeout"
+                row.update(status="timeout" if timed_out else "failed", success=False,
+                           stop_reason="request_timeout" if timed_out else "request_error")
+            elif row["status"] == "ok" and successful(row):
                 row["stop_reason"] = row.get("stop_reason") or "completed"
-            elif row["status"] == "timeout":
-                row.update(stop_reason="request_timeout", success=False)
             elif row["status"] == "missing":
                 row.update(stop_reason=row.get("stop_reason") or "not_started", success=False)
             else:
-                row.update(status="cancelled", stop_reason=row.get("stop_reason") or "request_error", success=False)
+                if row["status"] != "cancelled" or row.get("stop_reason") not in {
+                        "snapshot_reached", "duration_reached", "grace_expired", "max_round_reached"}:
+                    row.update(status="failed", stop_reason="request_error", success=False)
         elif request_id in starts:
             stop_reason = "incomplete" if full else "grace_expired"
             if hard_limited:
@@ -1213,6 +1284,7 @@ def collect_window(directory, spec, workload):
         )
     summary.update(headline_latencies)
     summary.update(window_latencies({metric: values(observed_ok, metric) for metric in ("queue_wait_ms", "arrival_lag_ms")}))
+    audit_window(summary, records, read_csv(directory / "csv/worker_gammas.csv"), scheduler, samples)
     summary["accepted"] = window_accepted(summary)
     summary["round_failed"] = not summary["accepted"] or bool(failure and failure != "max_round_reached")
     summary["reason"] = failure or (None if summary["accepted"] else
@@ -1235,6 +1307,8 @@ def collect_window(directory, spec, workload):
 
 def collect(directory, spec, workload):
     runtime_gamma = json_file(directory / "gamma_assignment.json")
+    if runtime_gamma and spec.get("worker_gamma_map") and spec["worker_gamma_map"] != runtime_gamma["worker_gamma_map"]:
+        spec = {**spec, "gamma_assignment_mismatch": True}
     spec = {**spec, **runtime_gamma}
     if runtime_gamma:
         spec["gamma"] = runtime_gamma["gamma_policy"]["default"]

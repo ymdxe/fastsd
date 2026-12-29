@@ -21,6 +21,22 @@ from src.specedge_scheduler import WorkerInbox, run_dynamic_fifo
 
 
 class FinalCampaignTests(unittest.TestCase):
+    def test_reaudit_rejects_hidden_failure_missing_gamma_rank_and_oversized_batch(self):
+        from scripts.zjh_ab.final_report import audit_window
+        summary = dict(stage="four_methods", method="fastsd", n_planned=3, run_id="r",
+                       window_start_epoch_s=10, window_stop_epoch_s=20, target_trace_complete=True,
+                       draft_split=[1], worker_gamma_map={"node1": {"0": 2}}, runtime_env={"TARGET_TP_SIZE": "2"},
+                       batch_size=1, token_budget=8192, target_peak_batch_size=2, kv_budget_mib=1536,
+                       h1_prefetch_mib=2048)
+        failure = dict(sample_id="bad", status="cancelled", completion_epoch_s=19,
+                       raw_json=json.dumps({"status": "failed", "error": "HTTP 422"}))
+        audit_window(summary, [failure, dict(failure, completion_epoch_s=20),
+                               dict(status="cancelled", stop_reason="snapshot_reached")], [], {}, [])
+        self.assertEqual(summary["failed_count"], 1)
+        self.assertIn("HTTP 422", summary["first_hard_error"])
+        for error in ("gamma mismatch", "TP2", "batch exceeds"):
+            self.assertIn(error, str(summary["validation_errors"]))
+
     def setUp(self):
         self.config = dict(models_root="/models", priority_workloads=["M2", "M4"], mechanism_drafts=128,
             workloads={f"M{i}": dict(target=target, draft=draft, dataset=dataset, main_requests=164)
@@ -550,8 +566,10 @@ class FinalCampaignTests(unittest.TestCase):
             (trace / "trace-summary-1.json").write_text('{"written": 1}')
             csv_write(trace / "events-1.csv", [dict(raw_json=json.dumps(dict(kind="window_forward_done",
                        epoch_ns=1100 * 10**9, batch_size=2, batch_tokens=12)))])
-            self.assertEqual(collect(run, spec, plan), 0)
+            self.assertEqual(collect(run, spec, plan), 1)
             summary = json.loads((run / "window_summary.json").read_text())
+            self.assertEqual(summary["failed_count"], 1)
+            self.assertIn("request_timeout", summary["first_hard_error"])
             self.assertEqual((summary["n_ok"], summary["n_missing"], summary["n_timeout"], summary["n_cancelled"]), (2, 1, 1, 1))
             self.assertEqual(summary["throughput_tok_s"], 20 / 840)
             self.assertEqual(summary["target_peak_batch_tokens"], 12)
