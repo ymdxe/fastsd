@@ -470,8 +470,7 @@ def execute_stage(config, stage, report, workload_ids, dry_run=False, keep_going
         failed = bool(result.returncode)
         if stage == "four_methods":
             summary = json_file(dest / "window_summary.json")
-            failed = bool(summary.get("round_failed", failed)) or (
-                row.get("measurement_mode") == "full" and bool(result.returncode))
+            failed = failed or bool(summary.get("round_failed"))
             status.update(round_failed=failed, reason=summary.get("reason"),
                           truncated=summary.get("truncated"), truncate_reason=summary.get("truncate_reason"))
         csv_write(specs / f"{tag}.status.csv", [status])

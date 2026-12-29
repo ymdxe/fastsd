@@ -881,6 +881,8 @@ def main():
                     scheduler = json_file(root / "target/scheduler_metrics.json").get("fastsd_scheduler", {})
                     audit_window(summary, read_csv(root / "csv/requests.csv"), read_csv(root / "csv/worker_gammas.csv"),
                                  scheduler, read_csv(root / "csv/gpu_samples.csv"))
+                if summary.get("validation_errors"):
+                    summary["validation_errors"] = list(dict.fromkeys(summary["validation_errors"]))
                 full = summary.get("measurement_mode") == "full"
                 ok = bool(summary) and args.full == full and window_accepted(summary)
                 if args.window:

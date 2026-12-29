@@ -236,6 +236,8 @@ def sample_host(directory, parent_pid, interval=1):
              "logical_cpus": os.cpu_count(), "affinity_cpus": sorted(os.sched_getaffinity(0)),
              "kernel": os.uname().release}
     previous = None
+    ticks_per_s = os.sysconf("SC_CLK_TCK")
+    draft_cpu = {}
     stopping = False
 
     def stop(_signal, _frame):
@@ -244,7 +246,7 @@ def sample_host(directory, parent_pid, interval=1):
 
     signal.signal(signal.SIGTERM, stop)
     fields = ("run_id", "node", "timestamp_epoch_s", "timestamp_monotonic_s", "cpu_util_pct",
-              "cpu_load1", "mem_total_kib", "mem_available_kib", "rapl_json")
+              "cpu_load1", "draft_cpu_s", "draft_processes", "mem_total_kib", "mem_available_kib", "rapl_json")
     with (directory / "hardware.csv").open("x", newline="") as hardware:
         writer = csv.DictWriter(hardware, start)
         writer.writeheader()
@@ -254,6 +256,16 @@ def sample_host(directory, parent_pid, interval=1):
         writer.writeheader()
         while os.getppid() == parent_pid:
             now_epoch, now_mono = time.time(), time.monotonic()
+            # Linux process stat includes CPU time of all threads in this engine.
+            for file in directory.glob("edge_batch_stats_worker*.json"):
+                stats = json.loads(file.read_text())
+                pid = stats["pid"]
+                try:
+                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                except FileNotFoundError:
+                    draft_cpu[pid] = stats["process_cpu_s"]
+                else:
+                    draft_cpu[pid] = (int(fields[11]) + int(fields[12])) / ticks_per_s
             memory = read_pairs("/proc/meminfo")
             cpu = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
             total, idle = sum(cpu), cpu[3] + cpu[4]
@@ -265,7 +277,8 @@ def sample_host(directory, parent_pid, interval=1):
                     for p in packages}
             writer.writerow(dict(run_id=run_id, node=node, timestamp_epoch_s=now_epoch,
                                  timestamp_monotonic_s=now_mono, cpu_util_pct=util,
-                                 cpu_load1=os.getloadavg()[0],
+                                 cpu_load1=os.getloadavg()[0], draft_processes=len(draft_cpu),
+                                 draft_cpu_s=sum(draft_cpu.values()) if draft_cpu else None,
                                  mem_total_kib=memory.get("MemTotal", "").split()[0] if memory else None,
                                  mem_available_kib=memory.get("MemAvailable", "").split()[0] if memory else None,
                                  rapl_json=json.dumps(rapl) if rapl else None))

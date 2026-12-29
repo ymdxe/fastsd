@@ -511,7 +511,7 @@ if [[ "$DATASET_ASSIGNMENT" != shard ]]; then
     [[ "${!drafts}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || cli_error "$drafts must be a nonnegative integer"
   done
   if [[ "$ARRIVAL_DISTRIBUTION" == staggered_rr ]]; then
-    [[ "$WINDOW_MODE" == 1 && "$DATASET_ASSIGNMENT" == replicate && "$DATASET_PLACEMENT_JSON" == null && -n "${FASTSD_WINDOW_WORKLOAD:-}" ]] ||
+    [[ "$WINDOW_MODE" == 1 && "$DATASET_ASSIGNMENT" == replicate && "$DATASET_PLACEMENT_JSON" == null && ( "$PLAN_ONLY" == 1 || -n "${FASTSD_WINDOW_WORKLOAD:-}" ) ]] ||
       cli_error 'use final_campaign.py --arrival-distribution staggered_rr for a shared static snapshot'
     mixed_counts=$("$count_python" "$ROOT/scripts/zjh_ab/final_workload.py" staggered-counts "$ARRIVAL_RATE" "$DURATION_S" \
       "$N1_DRAFTS" "$N2_DRAFTS" "$N3_DRAFTS" "$N4_DRAFTS") || cli_error 'invalid staggered_rr counts'
@@ -911,6 +911,7 @@ print_run_plan() {
   else
     printf 'node_arrival_rates=%s node_arrival_seeds=%s\n' "$NODE_ARRIVAL_RATES" "$NODE_ARRIVAL_SEEDS"
     local samples_per_draft="${DATASET_SIZE:-sharded}"
+    [[ "$ARRIVAL_DISTRIBUTION" != staggered_rr ]] || samples_per_draft=global_manifest
     [[ "$DATASET_PLACEMENT_JSON" == null ]] || samples_per_draft=by_worker_dataset
     printf 'dataset_assignment=%s samples_per_draft=%s round_timeout=%s\n' \
       "$DATASET_ASSIGNMENT" "$samples_per_draft" "$ROUND_TIMEOUT"

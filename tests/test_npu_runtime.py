@@ -254,6 +254,20 @@ class NPURuntimeTests(unittest.TestCase):
             backend.OutOfMemoryError = torch.OutOfMemoryError
             self.assertTrue(is_device_oom(RuntimeError("NPU out of memory"), "npu:1"))
 
+    def test_hbm_and_power_share_one_snapshot_across_logical_ranks(self):
+        from scripts.monitor_gpu_power import _query_npu
+        table = """| 5  910B3 | OK | 102.0 47 0 / 0 |
+| 0 | 0000:02:00.0 | 15 0 / 0 3427 / 65536 |
+| 6  910B3 | OK | 93.5 44 0 / 0 |
+| 0 | 0000:41:00.0 | 12 0 / 0 33426/65536 |"""
+        with patch("scripts.monitor_gpu_power.subprocess.run", return_value=SimpleNamespace(stdout=table)) as query:
+            rows, errors, _ = _query_npu("npu-smi", 3, {0: (5, 0), 1: (6, 0)})
+        self.assertFalse(errors)
+        self.assertEqual(query.call_count, 1)
+        self.assertEqual([(r.index, r.power_w, r.utilization_pct, r.memory_used_mib) for r in rows],
+                         [(0, 102, 15, 3427), (1, 93.5, 12, 33426)])
+        self.assertEqual(rows[0].wall_time, rows[1].wall_time)
+
     def test_visibility_and_chip_mapping(self):
         self.assertEqual(resolve_npu_indices("npu:1", env={"ASCEND_RT_VISIBLE_DEVICES": "3,7"}), (7,))
         self.assertEqual(resolve_nvml_gpu_indices("npu:0"), ())

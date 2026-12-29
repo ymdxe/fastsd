@@ -130,6 +130,22 @@ class ValidateIntegration(unittest.TestCase):
                 (r['draft_output'][-r['gamma']:], r['draft_prob_block'], s['accepted'], s['final_token'])
                 for r, s in rounds]
 
+    def test_logical_verify_trace_counts_each_reply_once(self):
+        import csv
+        from diagnostic_trace import DiagnosticTrace
+        for mode in ("fastsd", "specedge", "standard_sd"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                with patch.dict(os.environ, {"FASTSD_FINAL_TRACE_DIR": directory}):
+                    trace = DiagnosticTrace()
+                with patch.object(engine, "DIAG", trace):
+                    metrics, _, rounds = self.run_pair(mode, 4, 17, predicted_pool=mode == "fastsd")
+                trace.close()
+                with trace.path.open(encoding="utf-8") as stream:
+                    events = [json.loads(row["raw_json"]) for row in csv.DictReader(stream) if row["kind"] == "logical_verify"]
+                self.assertEqual(len(events), len(rounds))
+                self.assertEqual(sum(e["accepted_tokens"] for e in events), metrics["accepted_total"])
+                self.assertEqual(sum(e["proposed_tokens"] for e in events), metrics["drafted_total"])
+
     def test_standard_sd_one_slot_holds_session_between_rpcs(self):
         with tempfile.TemporaryDirectory() as temp:
             args = arguments('standard_sd', temp, 2)

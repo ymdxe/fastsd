@@ -511,6 +511,11 @@ def audit_window(summary, records, workers, scheduler, samples):
         errors.append(f"{len(failures)} failed requests, first: {summary['first_hard_error']}")
     if summary.get("stage") != "four_methods":
         return
+    if summary.get("http_error_count"):
+        rpc = summary["first_http_error"]
+        if not summary["first_hard_error"]:
+            summary["first_hard_error"] = f"{rpc['route']} HTTP {rpc['status']}"
+        errors.append(f"{summary['http_error_count']} HTTP errors, first: {rpc['route']} HTTP {rpc['status']}")
     if len(records) != summary["n_planned"]:
         errors.append("missing request rows")
     if not summary.get("target_trace_complete"):
@@ -521,10 +526,16 @@ def audit_window(summary, records, workers, scheduler, samples):
         observed = {(r["node"], str(r["proc_id"])): str(r["worker_gamma"]) for r in workers}
         if summary.get("gamma_assignment_mismatch"):
             errors.append("runtime gamma assignment differs from plan")
+        if any(r.get("worker_gamma") and str(r["worker_gamma"]) != expected.get((r["node"], str(r["proc_id"]))) for r in records):
+            errors.append("request gamma differs from worker policy")
         if observed != expected or len(workers) != len(expected) or any(r["run_id"] != summary["run_id"] for r in workers):
             errors.append(f"worker gamma mismatch: expected {len(expected)} workers, got {len(workers)}")
+    if summary.get("max_tokens") and any((number(r.get("generated_tokens")) or 0) > summary["max_tokens"] for r in records):
+        errors.append("generated tokens exceed max_tokens")
     tp = scheduler.get("target_tp") or {}
     size = int(summary.get("runtime_env", {}).get("TARGET_TP_SIZE") or 1)
+    if summary.get("workload") == "M2" and summary.get("runtime_env", {}).get("TARGET_BACKEND") == "npu" and size != 2:
+        errors.append("M2 requires two NPU ranks")
     if size > 1:
         ranks = tp.get("worker_ranks", [])
         devices = {str(i) for i in scheduler.get("target_npu_indices", [])}
@@ -591,6 +602,7 @@ def collect_token_events(directory, spec, planned, records, errors, *, validate_
                     or (spec.get("worker_dataset_map") and row.get("dataset") != plan["dataset"])
                     or (spec.get("ttft_basis") and row.get("ttft_basis") != spec["ttft_basis"])
                     or elapsed is None or position is None or tokens is None or not 0 < tokens <= spec.get("max_tokens", 1_000_000)
+                    or position > spec.get("max_tokens", 1_000_000)
                     or not tokens.is_integer() or position != previous_position + tokens
                     or (previous_at is not None and elapsed < previous_at)
                     or (previous_position == 0 and (latency is None or latency < 0 or gap is not None
@@ -776,6 +788,7 @@ def collect_window_diagnostics(directory, spec, run_keys, records, starts, event
                  for index, count in enumerate(spec.get("draft_split", ()), 1) if count)
     samples = []
     by_node = []
+    draft_samples, rpc_events = [], []
     for node, root in roots.items():
         host_rows = read_csv(root / "host_samples.csv")
         samples.extend({**row, **run_keys, "node": node, "diagnostic_window_included": included(number(row.get("timestamp_epoch_s")))}
@@ -789,7 +802,29 @@ def collect_window_diagnostics(directory, spec, run_keys, records, starts, event
                      if seconds and observed else None)
         started = (sum(row["node"] == node and included(starts.get(row["sample_id"])) for row in records)
                    if seconds and node != "target" and any(root.glob("starts-*.jsonl")) else None)
-        by_node.append({**run_keys, "node": node, "preflight_load1": number(loads.get(node)),
+        drafts = [dict(r, **run_keys, node=node, window_included=included(float(r["timestamp_epoch_s"])))
+                  for file in sorted(root.glob("draft-samples-*.csv")) for r in read_csv(file)]
+        wire = [dict(r, **run_keys, node=node, window_included=included(r["timestamp_epoch_s"]))
+                for file in sorted(root.glob("rpc-*.jsonl")) for r in json_lines(file)]
+        draft_samples.extend(drafts)
+        rpc_events.extend(wire)
+        regular, proactive = (sum(int(r[k]) for r in drafts if r["window_included"])
+                              for k in ("regular_tokens", "proactive_tokens"))
+        cpu = [r for r in measured if number(r.get("draft_cpu_s")) is not None]
+        cpu_s = float(cpu[-1]["draft_cpu_s"]) - float(cpu[0]["draft_cpu_s"]) if len(cpu) > 1 else None
+        quota = None
+        if cpu_s is not None:
+            number_id = node.removeprefix("node")
+            quota = ((float(cpu[-1]["timestamp_epoch_s"]) - float(cpu[0]["timestamp_epoch_s"]))
+                     * spec.get(f"n{number_id}_edge_threads", spec["edge_threads"])
+                     * int(cpu[0]["draft_processes"]))
+        by_node.append({**run_keys, "node": node,
+                        "regular_tokens": regular, "proactive_tokens": proactive,
+                        "edge_new_tok_s": ratio(regular + proactive, seconds) if drafts else None,
+                        "draft_cpu_s": cpu_s, "draft_cpu_quota_ratio": ratio(cpu_s, quota) if cpu_s is not None else None,
+                        "request_bytes": sum(r["request_bytes"] for r in wire if r["window_included"]),
+                        "response_bytes": sum(r["response_bytes"] for r in wire if r["window_included"]),
+                        "preflight_load1": number(loads.get(node)),
                         "cpu_samples": len(util), "cpu_util_avg_pct": statistics.fmean(util) if util else None,
                         "cpu_util_p95_pct": percentile(util, .95), "cpu_load1_avg": statistics.fmean(load) if load else None,
                         "n_started": started, "n_completed": completed,
@@ -797,6 +832,10 @@ def collect_window_diagnostics(directory, spec, run_keys, records, starts, event
     csv_write(directory / "csv" / "host_samples.csv", samples,
               fields=[*run_keys, "node", "timestamp_epoch_s", "cpu_util_pct", "diagnostic_window_included"])
     csv_write(directory / "csv" / "diagnostic_nodes.csv", by_node)
+    csv_write(directory / "csv/draft_samples.csv", draft_samples, fields=[*run_keys, "node", "timestamp_epoch_s",
+              "engine", "regular_tokens", "proactive_tokens", "greedy_probes", "window_included"])
+    csv_write(directory / "csv/rpc_events.csv", rpc_events, fields=[*run_keys, "node", "timestamp_epoch_s",
+              "route", "request_id", "retry", "kind", "request_bytes", "response_bytes", "status", "window_included"])
 
     measured = [row for row in events if included(row["epoch_ns"] / 1e9)] if trace_complete else []
     plans = [row for row in measured if row["kind"] == "plan_built" and row.get("plan_kind") in
@@ -810,7 +849,11 @@ def collect_window_diagnostics(directory, spec, run_keys, records, starts, event
     skipped = values(plans, "token_budget_skip_count")
     selected_counts = [len(row["selected"]) for row in plans if isinstance(row.get("selected"), list)]
     deficits = [row for row in rebalances if (number(row.get("deficit_bytes")) or 0) > 0]
+    failed_http = [r for r in rpc_events if r["window_included"] and r["kind"] == "response"
+                   and r["status"] >= 400]
     return dict(
+        http_error_count=len(failed_http),
+        first_http_error=(min(failed_http, key=lambda r: r["timestamp_epoch_s"]) if failed_http else None),
         diagnostic_window_start_epoch_s=start, diagnostic_window_end_epoch_s=stop,
         diagnostic_window_s=seconds,
         diagnostic_forward_count=len(forwards) if seconds and trace_complete else None,
@@ -1314,9 +1357,31 @@ def collect_window(directory, spec, workload):
             prefetch_ready_wait_s=sum(values([row for row in waits if row.get("stage") == "prefetch_ready"],
                                             "measurement_overlap_s")) if summary["io_stall_s"] is not None else None,
         )
+    verifies = [r for r in measured_events if r["kind"] == "logical_verify"]
+    if trace_complete and verifies:
+        summary.update(logical_verify_count=len(verifies),
+                       window_accepted_tokens=sum(r["accepted_tokens"] for r in verifies),
+                       window_proposed_tokens=sum(r["proposed_tokens"] for r in verifies))
     summary.update(headline_latencies)
     summary.update(window_latencies({metric: values(observed_ok, metric) for metric in ("queue_wait_ms", "arrival_lag_ms")}))
+    if spec.get("stage") == "four_methods" and failure:
+        errors.append(f"round failure: {failure}")
     audit_window(summary, records, read_csv(directory / "csv/worker_gammas.csv"), scheduler, samples)
+    if spec.get("arrival_distribution") == "staggered_rr":
+        if spec["method"] != "target_only" and not verifies:
+            errors.append("missing logical verify trace")
+        if spec.get("runtime_env", {}).get("TARGET_BACKEND") == "npu":
+            sampled = {str(r["gpu_index"]) for r in samples if in_window(number(r.get("timestamp_epoch_s")))
+                       and all(number(r.get(k)) is not None for k in ("power_w", "memory_used_mib", "utilization_gpu_pct"))}
+            if not sampled or not set(summary["energy_device_indices"]) <= sampled:
+                errors.append("missing NPU power, AI Core or HBM samples")
+        for node in read_csv(directory / "csv/diagnostic_nodes.csv"):
+            if node["node"] == "target" or not number(node["n_started"]):
+                continue
+            if not number(node["request_bytes"]):
+                errors.append(f"{node['node']} missing RPC bytes")
+            if spec["method"] != "target_only" and number(node["draft_cpu_s"]) is None:
+                errors.append(f"{node['node']} missing draft process CPU samples")
     summary["accepted"] = window_accepted(summary)
     summary["round_failed"] = not summary["accepted"] or bool(failure and failure != "max_round_reached")
     summary["reason"] = failure or (None if summary["accepted"] else

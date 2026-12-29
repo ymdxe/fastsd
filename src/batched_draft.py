@@ -129,6 +129,7 @@ class BatchedDraftEngine:
         token_budget: int = 2048,
         attention_backend: str = "sdpa_per_sequence",
         max_decode_only_streak: int = 4,
+        on_samples: Callable[[int, int, int], None] | None = None,
     ) -> None:
         if int(max_batch_size) < 1:
             raise ValueError("max_batch_size must be >= 1")
@@ -142,6 +143,7 @@ class BatchedDraftEngine:
         self.max_batch_size = int(max_batch_size)
         self.wait_s = float(wait_ms) / 1000.0
         self.token_budget = int(token_budget)
+        self.on_samples = on_samples
         self.max_decode_only_streak = max(1, int(max_decode_only_streak))
 
         self._use_varlen = supports_varlen_model(model)
@@ -660,6 +662,7 @@ class BatchedDraftEngine:
         finished_rounds = 0
         finished_round_steps = 0
         cache_hits = 0
+        cached_samples = []
 
         def finish_or_continue_round(
             req: _ActiveRound,
@@ -742,6 +745,7 @@ class BatchedDraftEngine:
                         req.future.set_exception(exc)
                 else:
                     cache_hits += 1
+                    cached_samples.append(req)
                     if isinstance(req, _ActiveRound):
                         finish_or_continue_round(req, tok, q_row, seq_len, 0, 0.0, 0.0, 1, now_pre)
                     elif not req.future.done():
@@ -757,6 +761,8 @@ class BatchedDraftEngine:
             generators.append(req.generator)
             seq_lens.append(seq_len)
 
+        if self.on_samples and cached_samples:
+            self._record_samples(cached_samples)
         if not to_run:
             if cache_hits or continuing or finished_rounds:
                 with self._cv:
@@ -809,6 +815,8 @@ class BatchedDraftEngine:
         process_s = time.process_time() - process_start
         finished_t = time.monotonic()
         elapsed_s = max(0.0, finished_t - started)
+        if self.on_samples:
+            self._record_samples(to_run)
         batch_wait_s = 0.0
         for req, out, residual, slot_key, seq_len in zip(
             to_run, outputs, residuals, slot_keys, seq_lens, strict=True
@@ -854,6 +862,12 @@ class BatchedDraftEngine:
                 self._max_observed_batch = batch_size
             for req in reversed(continuing):
                 self._normal_decode.appendleft(req)
+
+    def _record_samples(self, requests):
+        # Cache reuse alone never enters the sampler. A new draw from cached q does.
+        normal = sum(not r.proactive and r.sample_next for r in requests)
+        ahead = sum(r.proactive and r.sample_next for r in requests)
+        self.on_samples(normal, ahead, len(requests) - normal - ahead)
 
 
 class _ProxyPastKV:

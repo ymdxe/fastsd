@@ -1,6 +1,6 @@
 import argparse
 import concurrent.futures
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import glob
 import json
 import multiprocessing as mp
@@ -436,6 +436,7 @@ class EdgeClient:
         clock_uncertainty_limit_ms: float = 10.0,
         clock_recovery_log: str | None = None,
         simulated_transfer_delay_ms: float = 0.0,
+        rpc_directory: str | None = None,
     ):
         self.server_url = server_url.rstrip("/")
         self.timeout = timeout
@@ -460,6 +461,10 @@ class EdgeClient:
         self._identity_lock = threading.Lock()
         self._client_id = uuid.uuid4().hex
         self._request_sequences = {}
+        self._wire_log = None
+        if rpc_directory:
+            self._wire_log = open(os.path.join(rpc_directory, f"rpc-{self._client_id}.jsonl"),
+                                  "x", encoding="utf-8", buffering=1)
         self._retry_count = 0
         self._replayed_count = 0
         self._last_error = None
@@ -556,6 +561,29 @@ class EdgeClient:
             requests.exceptions.ChunkedEncodingError, RemoteDisconnected, ProtocolError))
             for exc in errors)
 
+    @contextmanager
+    def _wire_attempt(self, path, payload=None, size=0, retry=0):
+        """One send plus received body deltas, including streams interrupted at cutoff."""
+        if self._wire_log is None:
+            yield None
+            return
+        request_id = payload["request_id"] if payload else uuid.uuid4().hex
+        identity = dict(route=path, request_id=request_id, retry=retry,
+                        task_id=payload.get("task_id") if payload else None)
+
+        def emit(kind, request_bytes=0, response_bytes=0, status=None):
+            row = dict(identity, timestamp_epoch_s=time.time(), kind=kind, request_bytes=request_bytes,
+                       response_bytes=response_bytes, status=status)
+            with self._stats_lock:
+                self._wire_log.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+        emit("send", request_bytes=size)
+        try:
+            yield emit
+        except Exception as exc:
+            emit("failed", status=type(exc).__name__)
+            raise
+
     def _post(self, path: str, payload: Dict[str, Any], *,
               session_attr: str = "session") -> Dict[str, Any]:
         self._identify_request(path, payload)
@@ -570,11 +598,13 @@ class EdgeClient:
             try:
                 if self.simulated_transfer_delay_ms:
                     time.sleep(self.simulated_transfer_delay_ms / 1000.0)
-                response = getattr(self, session_attr).post(
-                    url, data=body, headers={"Content-Type": "application/json"},
-                    timeout=self.timeout)
-                # Force body consumption inside the retry boundary as well.
-                response_bytes = len(response.content)
+                with self._wire_attempt(path, payload, len(body), retry_count) as wire:
+                    response = getattr(self, session_attr).post(
+                        url, data=body, headers={"Content-Type": "application/json"},
+                        timeout=self.timeout)
+                    response_bytes = len(response.content)
+                    if wire:
+                        wire("response", response_bytes=response_bytes, status=response.status_code)
                 break
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -630,7 +660,10 @@ class EdgeClient:
         url = f"{self.server_url}/health"
         if self.simulated_transfer_delay_ms:
             time.sleep(self.simulated_transfer_delay_ms / 1000.0)
-        response = self.session.get(url, timeout=self.timeout)
+        with self._wire_attempt("/health") as wire:
+            response = self.session.get(url, timeout=self.timeout)
+            if wire:
+                wire("response", response_bytes=len(response.content), status=response.status_code)
         with self._stats_lock:
             self._response_bytes += len(response.content)
             self._rpc_count += 1
@@ -673,9 +706,11 @@ class EdgeClient:
         edge_send_time_ns = time.time_ns()
         if self.simulated_transfer_delay_ms:
             time.sleep(self.simulated_transfer_delay_ms / 1000.0)
-        with self.session.post(f"{self.server_url}{path}", data=body,
-                               headers={"Content-Type": "application/json"},
-                               timeout=self.timeout, stream=True) as response:
+        with self._wire_attempt(path, payload, len(body)) as wire, self.session.post(
+                f"{self.server_url}{path}", data=body, headers={"Content-Type": "application/json"},
+                timeout=self.timeout, stream=True) as response:
+            if wire and response.status_code >= 400:
+                wire("response", response_bytes=len(response.content), status=response.status_code)
             response.raise_for_status()
             if response.headers.get("Content-Type", "").split(";", 1)[0] != "application/x-ndjson":
                 raise RuntimeError("AR timing requires an NDJSON token stream")
@@ -683,6 +718,8 @@ class EdgeClient:
             for line in response.iter_lines(chunk_size=chunk_size):
                 received_at = time.monotonic()
                 response_bytes += len(line) + 1
+                if wire:
+                    wire("chunk", response_bytes=len(line) + 1, status=response.status_code)
                 if not line:
                     continue
                 event = json.loads(line)
@@ -703,6 +740,8 @@ class EdgeClient:
                     result.update(edge_send_time_ns=edge_send_time_ns, edge_receive_time_ns=time.time_ns())
                 else:
                     raise RuntimeError("Unexpected AR stream event")
+            if wire:
+                wire("response", status=response.status_code)
         with self._stats_lock:
             self._response_bytes += response_bytes
         if result is None:
@@ -739,16 +778,17 @@ class EdgeClient:
             self._last_clock_calibration = calibration
             try:
                 for _ in range(max(1, int(samples))):
-                    edge_before = time.time_ns()
                     # GET has an empty application body. Count every attempt,
                     # including a probe which later fails at transport level.
                     with self._stats_lock:
                         self._rpc_count += 1
                         self._clock_sync_rpc_count += 1
-                    response = self.session.get(
-                        f"{self.server_url}/clock/sync", timeout=self.timeout
-                    )
-                    edge_after = time.time_ns()
+                    with self._wire_attempt("/clock/sync") as wire:
+                        edge_before = time.time_ns()
+                        response = self.session.get(f"{self.server_url}/clock/sync", timeout=self.timeout)
+                        edge_after = time.time_ns()
+                        if wire:
+                            wire("response", response_bytes=len(response.content), status=response.status_code)
                     with self._stats_lock:
                         self._response_bytes += len(response.content)
                     response.raise_for_status()
@@ -917,6 +957,8 @@ class EdgeClient:
     def close(self) -> None:
         self.session.close()
         self.timing_session.close()
+        if self._wire_log:
+            self._wire_log.close()
 
     def prefill_arrival(
         self,
@@ -1361,7 +1403,8 @@ class EdgeRunner(Decoding):
         return ordered[idx]
 
     def _metrics_path(self, proc_id: int) -> str:
-        return os.path.join(self.args.exp_name, f"edge_metrics_proc{proc_id}.jsonl")
+        suffix = f"-{os.getpid()}" if hasattr(self, "_slot_queues") else ""
+        return os.path.join(self.args.exp_name, f"edge_metrics_proc{proc_id}{suffix}.jsonl")
 
     @staticmethod
     def _truncate_at_eos(prefix: torch.Tensor, eos_token_id: int | List[int] | None, start_idx: int) -> tuple[torch.Tensor, bool]:
@@ -1825,6 +1868,7 @@ class EdgeRunner(Decoding):
                                   temperature=self.args.temp, top_k=self.args.top_k, top_p=self.args.top_p)
         else:
             client = EdgeClient(self.args.server_url, timeout=self.args.request_timeout,
+                                rpc_directory=self.args.exp_name,
                                 simulated_transfer_delay_ms=getattr(self.args, "simulated_transfer_delay_ms", 0.0))
 
         def generate(prompt, task_id, seed, recorder=None):
@@ -2223,8 +2267,18 @@ class EdgeRunner(Decoding):
         draft_top_k = int(getattr(self.args, "draft_top_k", 64))
         draft_cache_top_k = draft_top_k if verify_method == "rejection" else self.args.top_k
         draft_cache_top_p = 0.0 if verify_method == "rejection" else self.args.top_p
+        samples_log = None
+        if os.environ.get("FASTSD_FINAL_METRICS") == "1":
+            samples_log = open(os.path.join(self.args.exp_name, f"draft-samples-{worker_idx}.csv"),
+                               "x", encoding="utf-8", buffering=1)
+            samples_log.write("timestamp_epoch_s,engine,regular_tokens,proactive_tokens,greedy_probes\n")
+
+        def record_samples(normal, proactive, probes):
+            samples_log.write(f"{time.time()},{worker_idx},{normal},{proactive},{probes}\n")
+
         engine = BatchedDraftEngine(
             draft_model,
+            on_samples=record_samples if samples_log else None,
             vocab_size=self.args.vocab_size,
             temperature=self.args.temp,
             top_k=draft_cache_top_k,
@@ -2278,7 +2332,7 @@ class EdgeRunner(Decoding):
                 return
             stats.update(
                 worker_idx=int(worker_idx),
-                pid=os.getpid(),
+                pid=os.getpid(), process_cpu_s=time.process_time(),
                 device=device,
                 threads=int(torch.get_num_threads()),
                 proc_ids=list(proc_ids),
@@ -2335,6 +2389,8 @@ class EdgeRunner(Decoding):
                         pass
                 os._exit(0)
             engine.close(timeout=30.0)
+            if samples_log:
+                samples_log.close()
             if install_sigterm and prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -2476,6 +2532,7 @@ class EdgeRunner(Decoding):
             self.args.server_url,
             timeout=self.args.request_timeout,
             simulated_transfer_delay_ms=getattr(self.args, "simulated_transfer_delay_ms", 0.0),
+            rpc_directory=self.args.exp_name if final_run else None,
             timing_priority=bool(
                 getattr(self.args, "enable_latency_priority", False)
                 and self.args.server_sched_mode == "fastsd"

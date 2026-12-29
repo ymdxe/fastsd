@@ -2848,6 +2848,10 @@ class Decoding(ABC):
                                         proposed=int(req["gamma"]), request=req,
                                         verify_s=service, queue_s=max(0, elapsed - service)))
                                     scheduler_metrics["gamma_rounds"] = gamma_control.rounds
+                                if DIAG.final_dir:
+                                    DIAG.emit("logical_verify", task_id=req.get("task_id"), prefix_len=req["prefix_len"],
+                                              accepted_tokens=int(payload["accepted"]) - int(req["prefix_len"]),
+                                              proposed_tokens=int(req["gamma"]))
                                 payload["request_e2e_ms"] = elapsed * 1000.0
                                 if payload.get("stop_reason") == "eos":
                                     eos_releases.add(req["proc_id"])
@@ -4427,6 +4431,9 @@ class Decoding(ABC):
             item.io_stall.add(response)
 
         def finish_logical_verify(item, response):
+            if DIAG.final_dir:
+                DIAG.emit("logical_verify", task_id=item.request.get("task_id"), prefix_len=item.base_prefix_len,
+                          accepted_tokens=item.accepted_so_far, proposed_tokens=item.total_tokens)
             service = (getattr(item, "forward_gpu_ms_total", 0.0) if compute_stream is not None
                        else item.verify_ms_total) / 1000.0
             elapsed = max(0.0, time.monotonic() - item.request.get("server_enqueue_monotonic", time.monotonic()))

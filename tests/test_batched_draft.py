@@ -453,6 +453,25 @@ class BatchedDraftTests(unittest.TestCase):
         self.assertTrue(stream.exhausted)
         self.assertEqual(sorted(seen), list(range(40)))
 
+    def test_rpc_body_bytes_survive_inflight_and_http_failure(self):
+        from edge.edge import EdgeClient
+        import requests
+        with tempfile.TemporaryDirectory() as folder:
+            client = EdgeClient("http://localhost", rpc_directory=folder)
+            log = next(Path(folder).glob("rpc-*.jsonl"))
+            def fail(url, data, **kwargs):
+                sent = json.loads(log.read_text())
+                self.assertEqual((sent["kind"], sent["request_bytes"]), ("send", len(data)))
+                response = requests.Response()
+                response.status_code, response._content = 422, b"bad KV"
+                return response
+            with patch.object(client.session, "post", side_effect=fail), self.assertRaises(requests.HTTPError):
+                client._post("/verify", {"task_id": "x"})
+            client.close()
+            sent, received = map(json.loads, log.read_text().splitlines())
+            self.assertEqual(sent["request_id"], received["request_id"])
+            self.assertEqual((received["response_bytes"], received["status"]), (6, 422))
+
     def test_eval_argument_guards(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             with patch.object(sys, "argv", ["test", "--exp_name", temp, "--edge_batch_size", "1", "--edge_max_inflight_per_slot", "2"]):
@@ -636,9 +655,11 @@ class BatchedDraftTests(unittest.TestCase):
             return out
 
         handle = model.lm_head.register_forward_hook(hook)
+        samples = []
         try:
             with BatchedDraftEngine(
                 model, vocab_size=32, temperature=0.85, top_k=4, top_p=0.0,
+                on_samples=lambda *counts: samples.append(counts),
                 exact_top_k=True, max_batch_size=4, wait_ms=0.0, token_budget=256,
             ) as engine:
                 proxy_a = BatchedKVCacheProxy(engine, "a", generator=make_generator(111, "cpu"))
@@ -684,6 +705,9 @@ class BatchedDraftTests(unittest.TestCase):
                 same_x, empty_rows = proxy_b.generate_with_probs(got_out_b, 0)
                 self.assertEqual(same_x.tolist(), got_out_b.tolist())
                 self.assertEqual(empty_rows.shape, (0, 32))
+                proxy_b.generate_with_probs(got_out_b, 1, proactive=True, sample_next=False)
+                proxy_a.generate_with_probs(got_hit, 1, proactive=True)
+                self.assertEqual(tuple(map(sum, zip(*samples))), (9, 1, 1))
                 proxy_a.reset()
                 proxy_b.reset()
         finally:

@@ -621,6 +621,47 @@ class FinalCampaignTests(unittest.TestCase):
             self.assertTrue(summary["truncated"])
             self.assertEqual(summary["truncate_reason"], "max_round_reached")
 
+    def test_formal_open_loop_inflight_telemetry(self):
+        root = self.config_path.parent
+        raw = root / "raw/node1"
+        raw.mkdir(parents=True)
+        trace = root / "target/final_trace"
+        trace.mkdir(parents=True)
+        spec = dict(stage="four_methods", arrival_distribution="staggered_rr", dataset_assignment="replicate",
+                    run_id="test", config_id="x", method="standard_sd", duration_s=600, warmup_s=0, grace_s=20,
+                    max_round_s=1800, requests=1, snapshot_lookback_s=600, draft_split=[1,0,0,0],
+                    worker_gamma_map={"node1":{"0":2}}, batch_size=1, token_budget=8192, kv_budget_mib=1536,
+                    h1_prefetch_mib=512, edge_threads=8, n1_edge_workers=1, n1_edge_threads=8, pin_numa=1,
+                    edge_max_inflight_per_slot=1, edge_token_budget=4096)
+        plan = [dict(sample_id="a", request_id="a", final_node="node1", final_proc_id=0, campaign_index=0,
+                     scheduled_arrival_s=0, question_sha256="a")]
+        key = dict(sample_id="a", proc_id=0, node="node1", run_id="test")
+        (root / "measurement-start").write_text("1000")
+        (root / "window-stop-epoch").write_text("1600")
+        (root / "snapshot-stop-triggered").touch()
+        (raw / "issued-0.jsonl").write_text(json.dumps(dict(key, issued_s=.01, campaign_index=0)))
+        (raw / "starts-0.jsonl").write_text(json.dumps(dict(key, started_epoch_s=1001)))
+        csv_write(raw / "worker-gamma-0.csv", [dict(key, worker_gamma=2)])
+        (raw / "edge_batch_stats_worker0.json").write_text(json.dumps(dict(worker_idx=0, threads=8, batches_run=1,
+            token_budget=4096, max_inflight_per_slot=1, pin_info={"pinned":True})))
+        csv_write(raw / "tokens-0.csv", [dict(key, elapsed_s=2, output_position=1, output_tokens=1, ttft_ms=1000)])
+        csv_write(raw / "host_samples.csv", [dict(timestamp_epoch_s=x, draft_processes=1, draft_cpu_s=y)
+                                               for x,y in [(1001,3),(1002,7)]])
+        csv_write(raw / "draft-samples-0.csv", [dict(timestamp_epoch_s=t,engine=0,regular_tokens=2,
+                                                      proactive_tokens=1,greedy_probes=1) for t in (1002,1600)])
+        (raw / "rpc-one.jsonl").write_text("\n".join(json.dumps(dict(timestamp_epoch_s=t, kind=k,
+            request_bytes=u, response_bytes=v, status=200)) for t,k,u,v in [(1002,"send",50,0),(1600,"response",0,10)]))
+        (trace / "trace-summary-1.json").write_text('{"written":1}')
+        csv_write(trace / "events-1.csv", [dict(raw_json=json.dumps(dict(kind="logical_verify",
+            epoch_ns=1002*10**9,accepted_tokens=1,proposed_tokens=2)))])
+        (root / "target/scheduler_metrics.json").write_text('{"fastsd_scheduler":{"metrics_status":"complete"}}')
+        self.assertEqual(collect(root, spec, plan), 0)
+        result = json.loads((root / "window_summary.json").read_text())
+        self.assertEqual((result["n_issued"],result["n_ok"],result["window_accepted_tokens"]), (1,0,1))
+        node, = [r for r in read_csv(root / "csv/diagnostic_nodes.csv") if r["node"] == "node1"]
+        self.assertEqual((node["request_bytes"],node["response_bytes"]), ("50","0"))
+        self.assertEqual((float(node["draft_cpu_quota_ratio"]), float(node["edge_new_tok_s"])), (.5,3/600))
+
     def test_snapshot_measures_inflight_output_and_excludes_drain(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)

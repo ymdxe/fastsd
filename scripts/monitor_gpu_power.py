@@ -43,7 +43,6 @@ from typing import Iterable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.gpu_device_mapping import npu_smi_chip_map
-from src.gpu_energy import read_npu_metric
 
 QUERY_FIELDS = (
     "index",
@@ -197,25 +196,34 @@ def _integrate(samples: Iterable[GpuSample], gap_limit_s: float) -> tuple[float,
 
 
 def _query_npu(binary, timeout_s, chips):
-    started = time.monotonic()
-    rows, errors = [], []
-    for index, (card, chip) in sorted(chips.items()):
-        readings = {}
-        power_start = time.monotonic()
-        power_wall_start = time.time()
-        for kind in ("power", "usages"):
-            try:
-                readings[kind] = read_npu_metric(card, chip, kind, binary=binary, timeout_s=timeout_s)
-            except (ValueError, subprocess.SubprocessError, OSError) as exc:
-                errors.append(f"npu-smi {kind} device {index}: {exc}")
-            if kind == "power":
-                # Timestamp the power query itself. Reading usage can take another CLI call.
-                power_offset = (time.monotonic() - power_start) / 2
-        timestamp = datetime.fromtimestamp(power_wall_start + power_offset).astimezone().isoformat()
-        rows.append(GpuSample(0, power_start + power_offset, timestamp, index,
-                              f"NPU {card}/{chip}", readings.get("power"), readings.get("usages"),
-                              None, None, (time.monotonic() - started) * 1000.0))
-    return rows, errors, (time.monotonic() - started) * 1000.0
+    # A single table snapshot gives exact HBM MiB, unlike integer "usages" percentages.
+    started, wall = time.monotonic(), time.time()
+    try:
+        output = subprocess.run([binary, "info"], capture_output=True, text=True,
+                                check=True, timeout=timeout_s).stdout
+    except (subprocess.SubprocessError, OSError) as exc:
+        return [], [str(exc)], (time.monotonic() - started) * 1000
+    elapsed = time.monotonic() - started
+    timestamp = datetime.fromtimestamp(wall + elapsed / 2).astimezone().isoformat()
+    selected = {pair: index for index, pair in chips.items()}
+    rows = []
+    card = None
+    for line in output.splitlines():
+        cells = line.strip().strip("|").split("|")
+        if len(cells) != 3:
+            continue
+        identity, bus, metrics = (cell.replace("/", " / ").split() for cell in cells)
+        if not identity or not identity[0].isdecimal():
+            continue
+        if len(identity) > 1:
+            card = int(identity[0])
+            power, temp = map(_number, metrics[:2])
+        elif (card, int(identity[0])) in selected and bus and ":" in bus[0] and len(metrics) >= 7:
+            chip = int(identity[0])
+            index = selected.pop((card, chip))
+            rows.append(GpuSample(0, started + elapsed / 2, timestamp, index, f"NPU {card}/{chip}",
+                                  power, _number(metrics[0]), _number(metrics[-3]), temp, elapsed * 1000))
+    return rows, [f"missing NPU {card}/{chip} in info table" for card, chip in selected], elapsed * 1000
 
 
 def write_npu_campaign_energy(samples_path, scheduler_path, output):
