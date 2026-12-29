@@ -522,7 +522,10 @@ class BatchedDraftTests(unittest.TestCase):
                 def __getitem__(self, key):
                     return reply_queue(key)
 
+            ended = set()
+
             def rpc(sid: str, payload: dict) -> dict:
+                self.assertNotIn(sid, ended, "continued a target-released session")
                 if payload.get("task_type") == "verify":
                     # Brief delay lets sibling lanes overlap concurrently.
                     time.sleep(0.015)
@@ -530,6 +533,10 @@ class BatchedDraftTests(unittest.TestCase):
                 source.put(dict(payload, proc_id=sid))
                 resp = q.get(timeout=15.0)
                 self.assertNotIn("error", resp, f"cloud error: {resp}")
+                if payload.get("task_id") == "s0-0":
+                    # A target-only EOS differs from the draft EOS (31).
+                    resp.update(stop_reason="eos", final_token=30)
+                    ended.add(sid)
                 return resp
 
             tokenizer = SimpleNamespace(
@@ -584,6 +591,7 @@ class BatchedDraftTests(unittest.TestCase):
             self.assertEqual(len(created_engines), 1)
             self.assertEqual(created_engines[0]._kv._past_key_values, {}, "KV leaked in batched engine")
             self.assertEqual(tracker.total_opened, 8)
+            self.assertEqual(len(ended), 1)
             self.assertGreaterEqual(tracker.max_concurrent, 3, "expected >1 inflight lane per slot")
 
             for pid in (0, 1):

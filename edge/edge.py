@@ -1339,9 +1339,6 @@ class EdgeRunner(Decoding):
                     final = torch.tensor([[int(response["final_token"])]], device=draft.device, dtype=draft.dtype)
                     warmup_output = torch.cat((draft[:, :accepted], final), dim=1)
                     warmup_output = warmup_output[:, :input_ids.shape[1] + int(self.args.warmup_max_new_tokens)]
-                    warmup_output, _ = self._truncate_at_eos(
-                        warmup_output, getattr(self.args, "eos_token_ids", tokenizer.eos_token_id), input_ids.shape[1]
-                    )
                     if not 0 < warmup_output.shape[1] - input_ids.shape[1] <= int(self.args.warmup_max_new_tokens):
                         raise RuntimeError("Warmup output violated its token cap")
             finally:
@@ -3183,9 +3180,9 @@ class EdgeRunner(Decoding):
 
                     prefix = torch.cat((x[:, :accepted], final_token_tensor), dim=1)
                     prefix = prefix[:, :max_len]
-                    prefix, hit_eos = self._truncate_at_eos(
-                        prefix, getattr(self.args, "eos_token_ids", tokenizer.eos_token_id), prefix_len
-                    )
+                    # Verify already clips the suffix at the target EOS and releases
+                    # its KV. Draft and target generation configs may disagree.
+                    hit_eos = target_eos
                     output_at = time.monotonic() if token_recorder is not None or first_token_time is None else None
                     if first_token_time is None and prefix.shape[1] > input_ids.shape[1]:
                         first_token_time = output_at
