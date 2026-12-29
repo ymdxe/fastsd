@@ -62,10 +62,10 @@ class CpuDraftKV:
             width = max(lens)
             mask = None
             if min(lens) != width:
-                # Convert once per forward, not once per decoder layer. Mask
-                # stale tails from both rollback and physical-row reuse.
-                invalid = torch.arange(width) >= torch.tensor(lens)[:, None]
-                mask = torch.zeros(len(indices), width).masked_fill_(invalid, -torch.inf)[:, None, None, :]
+                # SDPA True means visible. Older CPU builds reject FP32 masks
+                # for BF16 queries. Exclude stale tails after rollback/reuse.
+                valid = torch.arange(width) < torch.tensor(lens)[:, None]
+                mask = valid[:, None, None, :]
             self.groups.append((slice(start, start + len(indices)), width, mask))
         self.decode_batches += 1
         self.grouped_batches += len(self.groups) < len(pids)
