@@ -64,8 +64,8 @@ def wait_priority_term(lamda, elapsed_s):
 
 
 FASTSD_VERIFY_WRR_ORDER = (
-    "short", "short", "short", "short", "short", "short",
-    "mid", "mid", "mid", "long",
+    "short", "short", "short",
+    "mid", "mid", "long",
 )
 FASTSD_QUEUE_ORDER = ("SV", "SP", "MV", "MP", "LV", "LP")
 FASTSD_VISIT_QUEUE_ORDER = {

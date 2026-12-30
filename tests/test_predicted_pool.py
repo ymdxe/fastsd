@@ -258,8 +258,8 @@ class PoolTests(unittest.TestCase):
                     for i in range(10)]
             refresh(pool, prompt, *rows)
             plan = schedule(pool, budget=budget, validate_kv_budget=kv)
-            self.assertEqual(plan.next_wrr_cursor, 9)
-            self.assertEqual(plan.slots_consumed, 9)
+            self.assertEqual(plan.next_wrr_cursor, 5)
+            self.assertEqual(plan.slots_consumed, 5)
             pool.started(plan)
             commit_admission_plan(plan)
             retry = schedule(pool, budget=budget, validate_kv_budget=kv, cursor=plan.next_wrr_cursor)

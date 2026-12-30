@@ -94,11 +94,11 @@ class FastSDSchedulerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_logit_position(0, 0)
 
-    def test_build_fixed_wrr_order_uses_631_ratio(self):
+    def test_build_fixed_wrr_order_uses_321_ratio(self):
         order = build_fixed_wrr_order()
-        self.assertEqual(len(order), 10)
-        self.assertEqual(order.count("short"), 6)
-        self.assertEqual(order.count("mid"), 3)
+        self.assertEqual(len(order), 6)
+        self.assertEqual(order.count("short"), 3)
+        self.assertEqual(order.count("mid"), 2)
         self.assertEqual(order.count("long"), 1)
 
     def test_switch_to_prefill_requires_six_underutilized_verify_opportunities(self):
