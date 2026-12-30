@@ -871,17 +871,27 @@ class CacheTransferManager:
                                     target = torch.empty_like(source, device=layer_device)
                         pair.append(target)
                         tensor_index += 1
-                        # Valid views only, never unused preallocated capacity.
+                        # Demand and offload submit the entire ticket at once.
+                        # Copy each valid K/V view directly like H1: splitting
+                        # sequence ranges across heads creates strided copies.
+                        if speculative:
+                            split_bytes = min(self.chunk_bytes, self.speculative_chunk_bytes)
+                        elif (devices and self.device.type == "npu" and
+                              (source if device.type == "cpu" else target).device != self.device):
+                            # Peer DMA uses a temporary primary-device staging buffer.
+                            split_bytes = self.chunk_bytes
+                        else:
+                            ticket.chunks.append((source, target))
+                            continue
                         views = [(source, target)]
                         while views:
                             src, dst = views.pop()
-                            split_bytes = (min(self.chunk_bytes, self.speculative_chunk_bytes)
-                                           if speculative else self.chunk_bytes)
                             if src.numel() * src.element_size() <= split_bytes:
                                 ticket.chunks.append((src, dst))
                                 continue
-                            dim = max(range(src.ndim), key=lambda d: src.shape[d])
-                            if src.shape[dim] <= 1:
+                            # Keep whole heads until a single head exceeds the cap.
+                            dim = next((i for i, n in enumerate(src.shape) if n > 1), None)
+                            if dim is None:
                                 raise ValueError("chunk budget must fit at least one KV element")
                             half = src.shape[dim] >> 1
                             views.append((src.narrow(dim, half, src.shape[dim] - half),

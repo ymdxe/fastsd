@@ -2,12 +2,16 @@
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from src.cache_transfer import PinnedBufferPool, _Lease
+from src.cache_protocol import CacheSnapshot
 from src.cache_residency import CPU_RESIDENT, GPU_RESIDENT, ResidencyManager
+from src.cache_transfer import CacheTransferManager, PinnedBufferPool, _Lease, _SlabArena
+from src.cache_views import dynamic_cache_from_views
 
 
 class ClaimTests(unittest.TestCase):
@@ -64,6 +68,69 @@ class ClaimTests(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    @patch.object(torch.Tensor, "pin_memory", lambda tensor, device: tensor)
+    @patch("src.cache_transfer.is_pinned_for", lambda tensor, device: True)
+    def test_valid_prefix_roundtrip_across_four_mib(self):
+        # Only substitute device allocation and stream timing. Real CPU tensors
+        # exercise the transfer tickets, copy_ calls, and pinned lease fences.
+        waits = []
+        recorded = []
+
+        class Fence(threading.Event):
+            query = threading.Event.is_set
+
+            def record(self, stream):
+                recorded.append(self)
+
+        empty_like = torch.empty_like
+        manager = CacheTransferManager("cuda:0")
+        manager.pool = PinnedBufferPool(128 << 20, device="npu")
+        manager.runtime = SimpleNamespace(
+            Stream=lambda device: SimpleNamespace(wait_event=waits.append),
+            stream=nullcontext, Event=lambda enable_timing: Fence())
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            storage = torch.empty((2, 1, 32, 2048, 128), dtype=dtype)
+            storage.view(torch.uint8).random_(256)
+            for length in (480, 512, 513, 544, 1624, 2022):
+                with self.subTest(dtype=dtype, length=length):
+                    pair = storage[:, :, :, :length].unbind()
+                    cache = dynamic_cache_from_views([pair])
+                    # Indexed CPU keeps the two endpoints distinct for _prepare.
+                    down = manager._prepare(CacheSnapshot.capture(cache), torch.device("cpu:0"), "offload")
+                    manager._advance(down, all_chunks=True)
+                    with patch("torch.empty_like", lambda t, device: empty_like(t)):
+                        up = manager.submit_h2d(down.destination_cache)
+                    self.assertIs(waits.pop(), down.copy_done)
+                    lease = down.destination_cache._fastsd_pinned_lease
+                    self.assertEqual(lease.events, recorded[-2:])
+                    for ticket in (down, up):
+                        self.assertEqual(ticket.next_chunk, 2)
+                        self.assertEqual(ticket.submitted_bytes, 2 * pair[0].nbytes)
+                        self.assertEqual(ticket.destination_cache.get_seq_length(), length)
+                        for expected, actual in zip(pair, ticket.destination_cache.to_legacy_cache()[0], strict=True):
+                            self.assertTrue(torch.equal(expected.view(torch.uint8), actual.view(torch.uint8)))
+                    down.copy_done.set()
+                    manager.poll_completed()
+                    self.assertFalse(lease.ready())
+                    up.copy_done.set()
+                    manager.poll_completed()
+                    self.assertTrue(lease.ready())
+                    del ticket, down, up, lease
+        manager.close()
+
+    @patch("src.cache_transfer.is_pinned_for", lambda tensor, device: True)
+    def test_throttled_prefetch_splits_heads_before_sequence(self):
+        manager = CacheTransferManager("cuda:0", chunk_bytes=4096, speculative_chunk_bytes=2048)
+        src = torch.randn(1, 4, 128, 4)
+        cache = dynamic_cache_from_views([(src, -src)])
+        manager.gpu_arena = _SlabArena(torch.empty(2 * src.nbytes, dtype=torch.uint8))
+        ticket = manager._prepare(CacheSnapshot.capture(cache), manager.device, "prefetch")
+        self.assertEqual([tuple(a.shape) for a, _ in ticket.chunks], [(1, 1, 128, 4)] * 8)
+        manager.retire(ticket)
+        manager.poll_completed()
+        self.assertEqual(manager.speculative_bytes, 0)
+        manager.close()
+
     @patch.object(torch.Tensor, "pin_memory", lambda tensor, device: tensor)
     def test_backing_capacity_and_both_copy_fences(self):
         for heads, width, dtype in [(8, 128, torch.bfloat16), (32, 64, torch.float16),
